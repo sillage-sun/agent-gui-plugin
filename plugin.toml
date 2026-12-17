@@ -1,4 +1,4 @@
-id = "openidea.agent-gui"
+id = "alice.agent-gui"
 name = "Agent GUI"
 version = "0.1.0"
 description = """A chat panel for terminal coding agents inside OpenIDEA.
@@ -108,7 +108,7 @@ id = "generate-commit-message"
 title = "Agent GUI: Generate Commit Message"
 category = "Agent GUI"
 icon = "icons/commit-message.svg"
-when = "!plugin.openidea.agent-gui.commitBusy"
+when = "!plugin.alice.agent-gui.commitBusy"
 
 # The busy-state button shown in the same toolbar spot while the generation
 # runs. `icon = "loading"` is the host's in-progress marker; the host keeps the
@@ -119,7 +119,7 @@ id = "generate-commit-message-busy"
 title = "Agent GUI: Generate Commit Message"
 category = "Agent GUI"
 icon = "loading"
-when = "plugin.openidea.agent-gui.commitBusy"
+when = "plugin.alice.agent-gui.commitBusy"
 
 [[contributes.menus]]
 menu = "editor.context"
@@ -149,12 +149,12 @@ command = "send-file-path"
 [[contributes.menus]]
 menu = "commit.message"
 command = "generate-commit-message"
-when = "!plugin.openidea.agent-gui.commitBusy"
+when = "!plugin.alice.agent-gui.commitBusy"
 
 [[contributes.menus]]
 menu = "commit.message"
 command = "generate-commit-message-busy"
-when = "plugin.openidea.agent-gui.commitBusy"
+when = "plugin.alice.agent-gui.commitBusy"
 
 [[contributes.keymaps]]
 command = "send-selection"
