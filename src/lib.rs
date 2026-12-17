@@ -172,7 +172,11 @@ impl Run {
 #[derive(Default)]
 pub struct AgentGui {
     project: Option<String>,
-    state: Option<ProjectState>,
+    /// Per-project panel state, keyed by project root. The plugin instance is
+    /// shared by every project window, so keeping one cached state meant a
+    /// newly opened project still showed the previous project's chat list.
+    states: std::collections::BTreeMap<String, ProjectState>,
+    /// The open chat of the active project (the one the panel shows).
     chat: Option<Chat>,
     /// Chats that are not the one on screen but still have a turn running (or
     /// were left mid-turn). They are pumped alongside the visible chat, so
@@ -807,31 +811,73 @@ impl AgentGui {
         store::save_detection(&cache);
     }
 
-    /// The project root, once. The panel is per window, so this is the
-    /// project whose chats are shown.
+    /// The invoking window's project. The plugin instance is shared across
+    /// projects, so the project is re-read on every call and a change swaps
+    /// the active project's cached state for the new one's.
     fn ensure_project(&mut self, ctx: &Invocation) -> Result<String, Error> {
-        if let Some(project) = &self.project {
-            return Ok(project.clone());
-        }
         let project = ctx
             .project()
             .ok_or_else(|| Error::Invalid("open a project first".into()))?;
         let root = project.root()?;
-        self.project = Some(root.clone());
+        if self.project.as_deref() != Some(root.as_str()) {
+            self.switch_project(&root);
+        }
         Ok(root)
+    }
+
+    /// Makes `root` the active project: saves the old project's state and open
+    /// chat, then drops the view caches that belong to it so the next snapshot
+    /// loads the new project's own chat list and conversation. Running turns
+    /// keep their own project and are pumped independently.
+    fn switch_project(&mut self, root: &str) {
+        if let Some(old) = self.project.take() {
+            if old != root {
+                self.save_state(&old);
+                self.save_chat(&old);
+            }
+        }
+        self.project = Some(root.to_owned());
+        self.chat = None;
+        self.files = None;
+        // Idle background chats of the old project are already in storage;
+        // running ones stay so the pump can keep writing to them.
+        let runs = &self.runs;
+        self.background.retain(|id, _| runs.contains_key(id));
+    }
+
+    /// A project closed in its window: if it is the active project, forget the
+    /// cached view state and tell the page to clear the old project's
+    /// conversation and history. The page then asks for a snapshot until the
+    /// next project's arrives.
+    fn on_project_closed(&mut self, root: &str) {
+        let Some(active) = self.project.clone() else {
+            return;
+        };
+        if !same_root(&active, root) {
+            return;
+        }
+        self.save_state(&active);
+        self.save_chat(&active);
+        self.project = None;
+        self.states.remove(&active);
+        self.chat = None;
+        self.files = None;
+        self.tabs.clear();
+        let runs = &self.runs;
+        self.background.retain(|id, _| runs.contains_key(id));
+        self.send_to_page(&json!({ "op": "project-closed" }));
     }
 
     /// Records a chat in the project's list. The chat a turn belongs to is
     /// normally the open one, but the panel's second window shows a chat of its
     /// own: a turn there must not make that chat the main panel's open one.
-    fn record_chat(&mut self, chat: &Chat) {
+    fn record_chat(&mut self, project: &str, chat: &Chat) {
         let background = self.tabs.contains(&chat.id);
-        if let Some(state) = &mut self.state {
-            if background {
-                state.touch_meta(chat);
-            } else {
-                state.touch(chat);
-            }
+        let state = self.ensure_state(project);
+        if background {
+            state.touch_meta(chat);
+        } else {
+            state.touch(chat);
         }
     }
 
@@ -942,10 +988,9 @@ impl AgentGui {
     }
 
     fn ensure_state(&mut self, project: &str) -> &mut ProjectState {
-        if self.state.is_none() {
-            self.state = Some(store::load_state(project));
-        }
-        self.state.as_mut().expect("state just loaded")
+        self.states
+            .entry(project.to_owned())
+            .or_insert_with(|| store::load_state(project))
     }
 
     fn ensure_chat(&mut self, project: &str) -> &mut Chat {
@@ -962,14 +1007,14 @@ impl AgentGui {
                 &state.permission.clone(),
             );
             let _ = store::save_chat(project, &mut chat);
-            self.state.as_mut().unwrap().touch(&chat);
+            self.ensure_state(project).touch(&chat);
             self.chat = Some(chat);
         }
         self.chat.as_mut().expect("chat just created")
     }
 
     fn save_state(&mut self, project: &str) {
-        if let Some(state) = &self.state {
+        if let Some(state) = self.states.get(project) {
             let _ = store::save_state(project, state);
         }
     }
@@ -1285,11 +1330,13 @@ impl AgentGui {
             .filter(|format| !format.is_empty())
             .map(str::to_owned)
             .or_else(|| {
-                self.state
-                    .as_ref()
-                    .and_then(|state| state.api_formats.get(agent.id).cloned())
+                self.ensure_state(&project)
+                    .api_formats
+                    .get(agent.id)
+                    .cloned()
             });
-        let turn_provider = self.provider_with_id(agent.id, provider_choice, picked_format.as_deref());
+        let turn_provider =
+            self.provider_with_id(&project, agent.id, provider_choice, picked_format.as_deref());
         let route_provider = turn_provider
             .as_ref()
             .map(|route| route.provider.id.clone());
@@ -1384,7 +1431,7 @@ impl AgentGui {
         // The transcript is used below for the prompt and the run's ids; a full
         // clone of it here was a second copy of up to 300 messages per send, so
         // the live chat is borrowed until the run takes it.
-        self.record_chat(&chat);
+        self.record_chat(&project, &chat);
         self.save_state(&project);
         let _ = store::save_chat(&project, &mut chat);
         // The turn's chat is now owned by the run; the page shows it when it is
@@ -1655,12 +1702,12 @@ impl AgentGui {
 /// or one read from storage. Taking the visible chat out of `self.chat` lets a
 /// turn run for a chat that is not on screen.
     fn take_chat(&mut self, project: &str, id: &str) -> Option<Chat> {
-        // Only the matching chat is taken. Taking the visible one and dropping
-        // it on a mismatch (which `if let Some(chat) = self.chat.take() &&
-        // chat.id == id` did) threw away the transcript the panel was showing
-        // whenever a turn belonged to another chat — the second window's turn
-        // made the main panel's conversation disappear.
-        if self.chat.as_ref().is_some_and(|open| open.id == id) {
+        // Only the matching chat is taken, and only when it belongs to the
+        // active project: a chat held on screen for another project must not
+        // be handed to this project's turn.
+        if self.project.as_deref() == Some(project)
+            && self.chat.as_ref().is_some_and(|open| open.id == id)
+        {
             return self.chat.take();
         }
         if let Some(chat) = self.background.remove(id) {
@@ -1669,10 +1716,14 @@ impl AgentGui {
         store::load_chat(project, id)
     }
 
-    /// Returns a chat to the panel: on screen if it is the open one, else kept
-    /// for its running turn (or dropped when it has nothing to add).
-    fn restore_chat(&mut self, chat: Chat) {
-        if self.chat.as_ref().is_some_and(|open| open.id == chat.id) || self.chat.is_none() {
+    /// Returns a chat to the panel: on screen if it is the open one of the
+    /// active project, else kept for its running turn (or dropped when it has
+    /// nothing to add).
+    fn restore_chat(&mut self, project: &str, chat: Chat) {
+        let active = self.project.as_deref() == Some(project);
+        if active
+            && (self.chat.as_ref().is_some_and(|open| open.id == chat.id) || self.chat.is_none())
+        {
             self.chat = Some(chat);
         } else if self.runs.contains_key(&chat.id) {
             self.background.insert(chat.id.clone(), chat);
@@ -1791,10 +1842,11 @@ impl AgentGui {
             state.permission = permission.id().into();
         }
         self.save_state(&pending.project);
-        let visible_match = self
-            .chat
-            .as_ref()
-            .is_some_and(|chat| chat.id == pending.chat_id);
+        let visible_match = self.project.as_deref() == Some(pending.project.as_str())
+            && self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.id == pending.chat_id);
         if visible_match {
             if let Some(chat) = self.chat.as_mut() {
                 chat.permission = permission.id().into();
@@ -1897,7 +1949,7 @@ impl AgentGui {
             // The list entry only needs four fields, so it is recorded from the
             // live chat instead of a full clone of the transcript (up to 300
             // messages) per finished turn.
-            self.record_chat(chat);
+            self.record_chat(project, chat);
         }
         // Save before restoring: the chat then has the turn's final state wherever
         // the panel shows it from.
@@ -1917,7 +1969,7 @@ impl AgentGui {
         }
         let chat_title = owned.as_ref().map(|chat| chat.title.clone()).unwrap_or_default();
         if let Some(chat) = owned {
-            self.restore_chat(chat);
+            self.restore_chat(project, chat);
         }
         self.save_state(project);
         // A finished turn cannot answer a permission dialog any more: drop its
@@ -2010,7 +2062,7 @@ impl AgentGui {
                 Err(error) => {
                     let message_id = run.message_id.clone();
                     self.runs.insert(chat_id.to_owned(), run);
-                    self.restore_chat(chat);
+                    self.restore_chat(&project, chat);
                     self.finish_run(
                         &project,
                         chat_id,
@@ -2146,7 +2198,7 @@ impl AgentGui {
 
         let Some(message) = chat.messages.iter_mut().find(|m| m.id == message_id) else {
             self.runs.insert(chat_id.to_owned(), run);
-            self.restore_chat(chat);
+            self.restore_chat(&project, chat);
             return;
         };
         let poll_at = epoch_ms();
@@ -2561,7 +2613,7 @@ impl AgentGui {
             run.saved_len = text_len;
             // `record_chat` only reads the chat's list fields, so the list entry
             // is updated from the live transcript without cloning it.
-            self.record_chat(&chat);
+            self.record_chat(&project, &chat);
             let _ = store::save_chat(&project, &mut chat);
         }
         if ended {
@@ -2606,13 +2658,13 @@ impl AgentGui {
             // The turn's chat goes back to the panel first; `finish_run` finds
             // it there (or in storage) to write the final status.
             self.runs.insert(chat_id.clone(), run);
-            self.restore_chat(chat);
+            self.restore_chat(&project, chat);
             let status = if error.is_some() { "error" } else { "done" };
             let message = error.unwrap_or_default();
             self.finish_run(&project, &chat_id, &message_id, status, &message, true);
         } else {
             self.runs.insert(chat_id.clone(), run);
-            self.restore_chat(chat);
+            self.restore_chat(&project, chat);
         }
     }
 
@@ -2670,7 +2722,7 @@ impl AgentGui {
             &state.permission.clone(),
         );
         let _ = store::save_chat(&project, &mut chat);
-        self.state.as_mut().unwrap().touch(&chat);
+        self.ensure_state(&project).touch(&chat);
         // The chat being left stays reachable (and keeps its turn running).
         if let Some(open) = self.chat.take() {
             self.background.insert(open.id.clone(), open);
@@ -2753,9 +2805,9 @@ impl AgentGui {
             None => return,
         };
         found.title = title.chars().take(80).collect();
-        self.record_chat(&found);
+        self.record_chat(&project, &found);
         let _ = store::save_chat(&project, &mut found);
-        self.restore_chat(found);
+        self.restore_chat(&project, found);
         self.save_state(&project);
         self.snapshot(json!({}));
     }
@@ -3059,13 +3111,14 @@ impl AgentGui {
     /// reject.
     fn provider_with_id(
         &self,
+        project: &str,
         agent_id: &str,
         chosen: Option<&str>,
         picked_format: Option<&str>,
     ) -> Option<RouteProvider> {
         let chosen = chosen
             .map(str::to_owned)
-            .or_else(|| self.state.as_ref()?.providers.get(agent_id).cloned())?;
+            .or_else(|| self.states.get(project)?.providers.get(agent_id).cloned())?;
         let provider = store::load_providers().into_iter().find(|p| p.id == chosen)?;
         let formats = agents::spec(agent_id)?.provider_formats;
         // The dialect is resolved against both sides: a gateway marked as
@@ -3576,7 +3629,7 @@ impl AgentGui {
         } else {
             stored_provider.filter(|p| !p.trim().is_empty())
         };
-        let route = self.provider_with_id(agent.id, provider_id.as_deref(), stored_format.as_deref());
+        let route = self.provider_with_id(&project, agent.id, provider_id.as_deref(), stored_format.as_deref());
         let detected_program = self
             .detected
             .as_ref()
@@ -3948,7 +4001,8 @@ impl AgentGui {
     /// Replaces a chat's placeholder title with the generated one, unless the
     /// user renamed it in the meantime or the chat was deleted.
     fn apply_generated_title(&mut self, project: &str, chat_id: &str, expected: &str, title: &str) {
-        let visible = self.chat.as_ref().is_some_and(|open| open.id == chat_id);
+        let active = self.project.as_deref() == Some(project);
+        let visible = active && self.chat.as_ref().is_some_and(|open| open.id == chat_id);
         let background = self.background.contains_key(chat_id);
         let mut slot: Option<Chat> = if visible {
             self.chat.take()
@@ -4219,9 +4273,7 @@ impl AgentGui {
         let mut providers = store::load_providers();
         providers.retain(|p| p.id != id);
         let _ = store::save_providers(&providers);
-        if let Some(state) = &mut self.state {
-            state.providers.retain(|_, value| value != id);
-        }
+        self.ensure_state(&project).providers.retain(|_, value| value != id);
         self.save_state(&project);
         self.snapshot(json!({}));
     }
@@ -4900,6 +4952,12 @@ impl AgentGui {
                     // panel and post before this page's frame is listening. The
                     // action is replayed until the page acknowledges its `seq`.
                     self.replay_pending_compose();
+                } else {
+                    // The window has no project open (between closing one and
+                    // opening another): tell the page quietly instead of a
+                    // toast, so it can keep asking until the new project's
+                    // snapshot arrives.
+                    self.send_to_page(&json!({ "op": "project-none" }));
                 }
                 Ok(())
             }
@@ -5144,6 +5202,9 @@ impl AgentGui {
 
 impl Plugin for AgentGui {
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+        // Tells the panel when its project closes, so it can drop the old
+        // project's conversation and history and wait for the new one.
+        let _ = host::subscribe(openidea_plugin::EventKind::ProjectClosed);
         Ok(())
     }
 
@@ -5259,8 +5320,8 @@ impl Plugin for AgentGui {
 
     fn handle_events(&mut self, events: &[openidea_plugin::Event], _ctx: &Invocation) {
         for event in events {
-            if let openidea_plugin::Event::Timer(id) = event {
-                match id.as_str() {
+            match event {
+                openidea_plugin::Event::Timer(id) => match id.as_str() {
                     JOB_TIMER => {
                         self.pump_job();
                         self.pump_model_fetch();
@@ -5272,7 +5333,11 @@ impl Plugin for AgentGui {
                     VERSION_TIMER => self.pump_versions(),
                     COMMIT_TIMER => self.pump_commit(),
                     _ => {}
+                },
+                openidea_plugin::Event::ProjectClosed(root) => {
+                    self.on_project_closed(root);
                 }
+                _ => {}
             }
         }
     }
@@ -5308,6 +5373,18 @@ impl Views for AgentGui {
 register_plugin!(AgentGui, views);
 
 // ---------------------------------------------------------------- helpers
+
+/// Whether two project roots name the same directory. The host reports paths
+/// in IPC form, but a trailing separator or Windows slash style can differ.
+fn same_root(a: &str, b: &str) -> bool {
+    let norm = |path: &str| path.replace('\\', "/").trim_end_matches('/').to_owned();
+    let (a, b) = (norm(a), norm(b));
+    if a.contains(':') || b.contains(':') {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
 
 fn schedule_job() {
     if let Err(error) = host::schedule(JOB_TIMER, 300) {
@@ -7478,7 +7555,7 @@ mod tests {
             &format!(r#"{{"op":"send","text":"in the window","agent":"opencode","chatId":"{float_chat}"}}"#),
         );
         assert_eq!(
-            gui.state.as_ref().and_then(|state| state.active.clone()).as_deref(),
+            gui.states.get("/project").and_then(|state| state.active.clone()).as_deref(),
             Some(main_chat.as_str()),
             "a turn in the second window moved the main panel's open chat"
         );
@@ -7615,7 +7692,7 @@ mod tests {
         // Focusing a tab moves only the id the panel restores on reopen.
         drive(&mut gui, &format!(r#"{{"op":"tab-focus","id":"{second_tab_chat}"}}"#));
         assert_eq!(
-            gui.state.as_ref().and_then(|state| state.active.clone()).as_deref(),
+            gui.states.get("/project").and_then(|state| state.active.clone()).as_deref(),
             Some(second_tab_chat.as_str()),
             "the focused tab is the conversation the panel restores"
         );
@@ -8374,6 +8451,97 @@ mod provider_tests {
         assert_eq!(chat.messages[0].text, "first edited");
         assert_ne!(chat.messages[0].id, first_user);
         assert_eq!(chat.messages[1].role, "assistant");
+    }
+
+    #[test]
+    fn switching_project_loads_that_projects_chats() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+                .expect("the view accepts its own messages");
+        };
+        let last_snapshot = || -> Value {
+            let messages = mock.view_messages();
+            let last = messages.last().expect("a snapshot answered");
+            serde_json::from_str(&last.1).unwrap()
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"new-chat"}"#);
+        let project_chat = last_snapshot()["chat"]["id"].as_str().unwrap().to_owned();
+
+        // Another project must show its own (empty) history and conversation.
+        mock.set_project_root(Some("/other"));
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let other = last_snapshot();
+        assert_eq!(other["project"], json!("/other"));
+        let other_chat = other["chat"]["id"].as_str().unwrap().to_owned();
+        assert_ne!(other_chat, project_chat, "a new project starts its own chat");
+        assert!(
+            !other["chats"]
+                .as_array()
+                .expect("chats is a list")
+                .iter()
+                .any(|chat| chat["id"] == json!(project_chat)),
+            "the old project's chat must not appear in the new project's history: {}",
+            other["chats"]
+        );
+
+        // Switching back restores the first project's list and open chat.
+        mock.set_project_root(Some("/project"));
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let back = last_snapshot();
+        assert_eq!(back["project"], json!("/project"));
+        assert_eq!(back["chat"]["id"], json!(project_chat));
+        assert!(
+            back["chats"]
+                .as_array()
+                .expect("chats is a list")
+                .iter()
+                .any(|chat| chat["id"] == json!(project_chat)),
+            "the first project's chat list is still there: {}",
+            back["chats"]
+        );
+    }
+
+    #[test]
+    fn a_closed_project_clears_the_panel_and_waits_for_the_next_one() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+                .expect("the view accepts its own messages");
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"new-chat"}"#);
+
+        Plugin::handle_events(
+            &mut gui,
+            &[openidea_plugin::Event::ProjectClosed("/project".into())],
+            &mock.invocation(),
+        );
+        let closed: Value = serde_json::from_str(&mock.view_messages().last().unwrap().1).unwrap();
+        assert_eq!(closed["op"], json!("project-closed"));
+        assert!(gui.project.is_none(), "the closed project is no longer active");
+
+        // Between projects a ready answers quietly, not with an error toast.
+        mock.set_project_root(None);
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let none: Value = serde_json::from_str(&mock.view_messages().last().unwrap().1).unwrap();
+        assert_eq!(none["op"], json!("project-none"));
+
+        // The next project gets a snapshot of its own.
+        mock.set_project_root(Some("/next"));
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let next: Value = serde_json::from_str(&mock.view_messages().last().unwrap().1).unwrap();
+        assert_eq!(next["op"], json!("snapshot"));
+        assert_eq!(next["project"], json!("/next"));
     }
 
     #[test]
