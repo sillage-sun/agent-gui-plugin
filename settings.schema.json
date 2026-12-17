@@ -1,0 +1,23 @@
+{
+  "properties": {
+    "defaultAgent": {
+      "type": "string",
+      "title": "Default agent",
+      "description": "Agent id used for new chats: claude, codebuddy, codex, dsh, opencode, pi, zcode.",
+      "default": "dsh"
+    },
+    "permissionMode": {
+      "type": "string",
+      "title": "Default permission mode",
+      "description": "ask: the agent asks before running tools. workspace-write / accept-edits: file edits are approved automatically. full: nothing asks (dangerous).",
+      "enum": ["ask", "workspace-write", "full"],
+      "default": "workspace-write"
+    },
+    "maxOutputKb": {
+      "type": "number",
+      "title": "Reply limit (KiB)",
+      "description": "Longest single reply kept from an agent, in KiB.",
+      "default": 512
+    }
+  }
+}

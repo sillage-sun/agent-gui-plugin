@@ -1,0 +1,1838 @@
+//! Conversations kept in the plugin's storage, one record per chat.
+//!
+//! Storage survives restarts and idle reclaim, so the panel reopens on the
+//! same conversation. Values are JSON; the transcript is capped so one chat
+//! cannot use up the 64 MiB budget on its own.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const MAX_CHATS_PER_PROJECT: usize = 40;
+const MAX_MESSAGES: usize = 300;
+const MAX_TOOL_OUTPUT: usize = 16 * 1024;
+const MAX_MESSAGE_TEXT: usize = 200 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tool {
+    pub id: String,
+    pub name: String,
+    pub input: String,
+    #[serde(default)]
+    pub output: String,
+    /// `running`, `completed` or `error`.
+    #[serde(default)]
+    pub status: String,
+    /// Which stretch of tool calls this call belongs to. Calls made with no
+    /// reply text between them carry the same number and group under one
+    /// heading in the panel, so a run of commands reads as one step. Each call
+    /// keeps its own row inside that stretch (its own finish marker), so a
+    /// finished command's ✓ is never replaced by the next command's spinner.
+    /// When the reply moves, the next call opens a new stretch. `None` on a
+    /// call stored before the field existed: it gets a row of its own rather
+    /// than joining a stretch it never ran with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+}
+
+/// One model a provider serves, with the details the panel needs to render it
+/// and to know what the CLI can ask of it. The model's name is the only
+/// required field; the rest may come from the API, a known-model preset, or
+/// the user.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModel {
+    pub name: String,
+    /// Context window in tokens, when known.
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    /// Longest single output in tokens, when known.
+    #[serde(default)]
+    pub max_output: Option<u32>,
+    /// Thinking levels this model supports (off, low, medium, high, max).
+    /// Empty means the panel offers its default set.
+    #[serde(default)]
+    pub thinking: Vec<String>,
+    /// Disabled models stay configured but are not offered in the picker.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Old providers stored models as plain strings; accept both shapes so a
+/// saved configuration from an earlier version keeps working.
+fn deserialize_models<'de, D>(deserializer: D) -> Result<Vec<ProviderModel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(name) if !name.trim().is_empty() => Some(ProviderModel {
+                name,
+                enabled: true,
+                ..ProviderModel::default()
+            }),
+            serde_json::Value::String(_) => None,
+            other => serde_json::from_value::<ProviderModel>(other).ok(),
+        })
+        .filter(|model| !model.name.trim().is_empty())
+        .collect())
+}
+
+fn default_api_format() -> String {
+    "openai-chat-completions".into()
+}
+
+/// A shared endpoint configuration: one API base URL, one key, and the models
+/// it serves. Agents select a provider instead of repeating the same values.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    /// The key itself is kept in plugin storage; it never reaches the page
+    /// after being saved, and the page only shows whether it is set.
+    #[serde(default)]
+    pub api_key: String,
+    /// The API dialect the endpoint speaks (openai-chat-completions,
+    /// openai-responses, anthropic-messages, google-generative-ai,
+    /// google-interactions).
+    #[serde(default = "default_api_format")]
+    pub api_format: String,
+    /// Further dialects the same endpoint also serves. A local gateway or a
+    /// proxy commonly speaks several at once — OpenAI Responses on
+    /// `/v1/responses` and Anthropic Messages on `/v1/messages` — and without
+    /// this an agent that only parses one of them could not use the provider at
+    /// all, which is what made Claude Code unable to reach a router configured
+    /// for OpenAI. The first entry stays the primary format used to fetch models.
+    #[serde(default)]
+    pub extra_formats: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_models")]
+    pub models: Vec<ProviderModel>,
+    /// Whether agents may select this configuration. Disabling keeps the key,
+    /// the endpoint and the model list in place while taking it out of every
+    /// picker, which is what "turn this off for now" means without deleting it.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl Provider {
+    /// Every API dialect this endpoint serves: its primary format plus any
+    /// extra ones the user marked.
+    pub fn formats(&self) -> Vec<&str> {
+        std::iter::once(self.api_format.as_str())
+            .chain(self.extra_formats.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Whether this configuration may be used at all: a disabled one keeps its
+    /// settings but is offered nowhere, so turning it off is reversible without
+    /// deleting the key.
+    pub fn is_usable(&self) -> bool {
+        self.enabled
+    }
+
+    /// Whether an agent that parses `agent_formats` can talk to this endpoint.
+    ///
+    /// An empty list means the CLI takes no provider at all — its auth is its
+    /// own account login — so no endpoint is served for it.
+    pub fn serves(&self, agent_formats: &[&str]) -> bool {
+        self.is_usable()
+            && !agent_formats.is_empty()
+            && self
+                .formats()
+                .iter()
+                .any(|format| agent_formats.contains(format))
+    }
+
+    /// The dialect this endpoint is used over for an agent that parses
+    /// `agent_formats`, or `None` when the two share none.
+    ///
+    /// A gateway may speak more than one dialect, so the order is deliberate:
+    /// the format the user picked for this agent wins while it is one the agent
+    /// parses, then the provider's primary format, then any extra one. That
+    /// keeps an untouched setup on the provider's own format while still
+    /// letting a Codex tab talk over Responses and a ZCode tab over Anthropic
+    /// Messages from the same entry.
+    pub fn dialect_for(&self, agent_formats: &[&str], picked: Option<&str>) -> Option<String> {
+        if !self.serves(agent_formats) {
+            return None;
+        }
+        let compatible = |format: &str| agent_formats.contains(&format);
+        if let Some(picked) = picked.filter(|picked| !picked.is_empty()) {
+            if self.formats().contains(&picked) && compatible(picked) {
+                return Some(picked.to_owned());
+            }
+        }
+        if compatible(&self.api_format) {
+            return Some(self.api_format.clone());
+        }
+        self.extra_formats
+            .iter()
+            .find(|format| compatible(format.as_str()))
+            .cloned()
+    }
+}
+
+/// One file a turn changed, for the chat's change card.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub path: String,
+    /// `added`, `modified`, `deleted` or `renamed`.
+    pub status: String,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub removed: u32,
+    /// Whether this instance holds the file's pre-image, so the page may offer
+    /// "compare" and "revert". The text itself is kept beside the chat (see
+    /// `change_text`), not in the transcript, so a chat reopened in a fresh
+    /// plugin instance still compares and reverts without carrying the files'
+    /// contents into every snapshot.
+    #[serde(default)]
+    pub can_diff: bool,
+    #[serde(default)]
+    pub can_revert: bool,
+}
+
+/// What one turn consumed, as the agent reported it.
+///
+/// Kept on the message so the panel can show it after the fact and a reopened
+/// chat still has it. The counts are the turn's own: a CLI that reports per
+/// API call is summed by the plugin, one that reports whole-turn totals
+/// replaces them (see `parsers::Usage::whole_turn`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnUsage {
+    /// Prompt tokens billed at the full rate (no cache).
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    /// Reasoning tokens, already included in `output`.
+    #[serde(default)]
+    pub reasoning: u64,
+    /// The whole prompt the latest request sent, as that dialect counts it.
+    ///
+    /// Not always `input + cache_read + cache_write`: Anthropic's `input`
+    /// excludes the cache, ZCode's and the AI SDK's counts include it. The
+    /// parser fills this in, so the panel never has to re-derive the total and
+    /// risk counting the cache twice.
+    #[serde(default)]
+    pub prompt: u64,
+    /// Prompt size of the latest request: the context this turn left behind.
+    #[serde(default)]
+    pub context: u64,
+    /// The model's window, when the agent named it.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// Wall-clock time the turn took, in milliseconds.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    /// Time spent actually generating output (first token to last token of each
+    /// model step, with tool waits between steps excluded), in milliseconds.
+    /// The speed figure is output tokens over this window, so waiting on tools
+    /// does not drag it down.
+    #[serde(default)]
+    pub decode_ms: u64,
+    /// Time from the turn starting to its first output token, in milliseconds.
+    #[serde(default)]
+    pub ttft_ms: u64,
+}
+
+impl TurnUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input == 0
+            && self.output == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.prompt == 0
+            && self.context == 0
+    }
+}
+
+/// One stretch of a reply, in the order it happened: a reasoning round, a
+/// stretch of reply text, or a group of tool calls. A turn that thinks, writes,
+/// runs tools and thinks again keeps each stretch here, so the panel can draw
+/// a separate fold or bubble per round instead of one fold above one bubble.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Segment {
+    /// `thinking`, `text` or `tools`.
+    pub kind: String,
+    /// The stretch's text; empty for `tools`.
+    #[serde(default)]
+    pub text: String,
+    /// For `tools`: the `Tool::group` the calls in this stretch carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+}
+
+/// One step of an agent's plan/todo list, normalized across the CLIs that
+/// report one: Claude Code / CodeBuddy's TodoWrite and structured TaskCreate /
+/// TaskUpdate, Codex's update_plan, and ZCode/OpenCode's todo tools all land in
+/// this shape so the panel can draw one list for every agent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    #[serde(default)]
+    pub id: String,
+    pub content: String,
+    /// `pending`, `in_progress`, `completed`, `skipped` or `failed`.
+    #[serde(default = "default_todo_status")]
+    pub status: String,
+    /// Task ids this step waits on, when the agent reports them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+}
+
+fn default_todo_status() -> String {
+    "pending".into()
+}
+
+/// One subagent a turn launched (Claude Code's Agent/Task tool, Codex's
+/// spawn_agent/collab activity, OpenCode/Pi/ZCode's task tool). Kept on the
+/// chat so the panel can list running and finished subagents, and so a
+/// reopened conversation still shows them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Subagent {
+    /// The tool call id that launched it (the stable key of the row).
+    pub id: String,
+    /// The runtime agent/thread id, when the CLI names one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_id: String,
+    /// Agent type (`Explore`, `Plan`, a Codex nickname…).
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub prompt: String,
+    /// `running`, `completed` or `error`.
+    #[serde(default = "default_subagent_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub tools: u64,
+    /// True for background agents whose launch result only acknowledges the
+    /// start; they stay running until a task notification settles them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
+}
+
+fn default_subagent_status() -> String {
+    "running".into()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    /// `user` or `assistant`.
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub thinking: String,
+    /// The reply as ordered stretches. `text` and `thinking` above stay the
+    /// concatenation of their kinds, for prompts, usage checks and older
+    /// readers; this list is what the panel draws block by block. Chats saved
+    /// before the field existed read empty and the panel falls back to one
+    /// fold above one bubble.
+    #[serde(default)]
+    pub segments: Vec<Segment>,
+    #[serde(default)]
+    pub tools: Vec<Tool>,
+    /// Files this turn changed, when the agent's tool calls name them.
+    #[serde(default)]
+    pub changes: Vec<Change>,
+    /// Tokens this turn used, when the agent reported them.
+    #[serde(default)]
+    pub usage: Option<TurnUsage>,
+    pub ts: u64,
+    /// `streaming`, `done`, `error` or `cancelled`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: String,
+    /// The agent that produced this reply, recorded when the turn starts. A
+    /// chat whose agent was switched keeps each earlier reply attributed to the
+    /// agent that actually wrote it — without this the panel fell back to the
+    /// chat's current agent and relabelled every past answer.
+    #[serde(default)]
+    pub agent: String,
+}
+
+impl Message {
+    pub fn user(id: String, text: String) -> Self {
+        Self {
+            id,
+            role: "user".into(),
+            text,
+            thinking: String::new(),
+            segments: Vec::new(),
+            tools: Vec::new(),
+            changes: Vec::new(),
+            usage: None,
+            ts: now(),
+            status: "done".into(),
+            error: String::new(),
+            agent: String::new(),
+        }
+    }
+
+    pub fn assistant(id: String) -> Self {
+        Self {
+            id,
+            role: "assistant".into(),
+            text: String::new(),
+            thinking: String::new(),
+            segments: Vec::new(),
+            tools: Vec::new(),
+            changes: Vec::new(),
+            usage: None,
+            ts: now(),
+            status: "streaming".into(),
+            error: String::new(),
+            agent: String::new(),
+        }
+    }
+
+    /// Keeps one message within its size caps.
+    pub fn trim(&mut self) {
+        truncate(&mut self.text, MAX_MESSAGE_TEXT);
+        truncate(&mut self.thinking, MAX_MESSAGE_TEXT);
+        for tool in &mut self.tools {
+            truncate(&mut tool.input, MAX_TOOL_OUTPUT);
+            truncate(&mut tool.output, MAX_TOOL_OUTPUT);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chat {
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub permission: String,
+    /// The model this conversation asks for, when the CLI takes one.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The thinking effort this conversation asks for.
+    #[serde(default)]
+    pub thinking: Option<String>,
+    /// The agent's own session id, to resume the conversation with it.
+    #[serde(default)]
+    pub native_session: Option<String>,
+    /// The provider the native session was created under (`None`: the CLI's own
+    /// login). A CLI pins a thread to the provider that made it — Codex refuses
+    /// to resume one under a different provider ("Cannot change this thread's
+    /// model provider from `openai` to `agent-gui`") — so a changed provider
+    /// starts a new thread instead of resuming that one.
+    #[serde(default)]
+    pub native_provider: Option<String>,
+    pub updated: u64,
+    pub messages: Vec<Message>,
+    /// The latest plan/todo list the agent reported in this chat.
+    #[serde(default)]
+    pub todos: Vec<TodoItem>,
+    /// The subagents launched in this chat, newest last.
+    #[serde(default)]
+    pub subagents: Vec<Subagent>,
+}
+
+impl Chat {
+    pub fn new(id: String, agent: &str, permission: &str) -> Self {
+        Self {
+            id,
+            title: "New chat".into(),
+            agent: agent.to_owned(),
+            permission: permission.to_owned(),
+            model: None,
+            thinking: None,
+            native_session: None,
+            native_provider: None,
+            updated: now(),
+            messages: Vec::new(),
+            todos: Vec::new(),
+            subagents: Vec::new(),
+        }
+    }
+
+    pub fn trim(&mut self) {
+        if self.messages.len() > MAX_MESSAGES {
+            let drop = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(..drop);
+        }
+        for message in &mut self.messages {
+            message.trim();
+        }
+        // Keep the side lists bounded too: the panel shows recent tasks and
+        // subagents, and an unbounded list would ride every snapshot and save.
+        if self.todos.len() > 100 {
+            let drop = self.todos.len() - 100;
+            self.todos.drain(..drop);
+        }
+        if self.subagents.len() > 50 {
+            let drop = self.subagents.len() - 50;
+            self.subagents.drain(..drop);
+        }
+        for subagent in &mut self.subagents {
+            truncate(&mut subagent.prompt, 4 * 1024);
+            truncate(&mut subagent.result, 4 * 1024);
+        }
+    }
+
+    /// The title of the first user message, condensed to a short title.
+    ///
+    /// Modelled on DeepSeek Harness's deterministic fallback: the first
+    /// eligible human message is cleaned of terminal/control sequences and
+    /// Markdown framing, polite filler is dropped, and the result is capped to
+    /// a handful of words and 40 UTF-8 bytes. A model-backed title may replace
+    /// it later, but this fallback is always available and costs nothing.
+    pub fn auto_title(&mut self) {
+        if self.title != "New chat" {
+            return;
+        }
+        if let Some(first) = self.messages.iter().find(|m| m.role == "user") {
+            let title = fallback_title(&first.text);
+            if !title.is_empty() {
+                self.title = title;
+            }
+        }
+    }
+}
+
+/// The deterministic fallback title for a question, used only when the
+/// AI-written title cannot be produced (no provider/CLI, timeout, empty reply).
+pub fn fallback_title(question: &str) -> String {
+    let title = derive_title(question);
+    if !title.is_empty() {
+        title
+    } else if !question.trim().is_empty() {
+        "Chat".into()
+    } else {
+        String::new()
+    }
+}
+
+/// Accepted title cap, in UTF-8 bytes (DeepSeek's `maxTitleBytes`).
+pub const TITLE_MAX_BYTES: usize = 80;
+/// Deterministic fallback caps (DeepSeek's `fallbackMaxWords`/`fallbackMaxBytes`).
+const TITLE_FALLBACK_MAX_WORDS: usize = 5;
+const TITLE_FALLBACK_MAX_BYTES: usize = 40;
+
+/// Removes terminal escape sequences, non-whitespace C0/C1 controls and
+/// directional/invisible controls, keeping line structure for callers that
+/// need it. Mirrors DeepSeek Harness's `normalizeSessionTitle` cleaning.
+fn strip_control_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{001B}' => match chars.peek().copied() {
+                Some(']') => {
+                    // OSC: terminated by BEL, ESC backslash, or end of input.
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{0007}' {
+                            break;
+                        }
+                        if next == '\u{001B}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    // CSI: parameters/intermediates, then a final byte @-~.
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{0040}'..='\u{007E}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    // Two-byte ESC sequence.
+                    chars.next();
+                }
+                None => {}
+            },
+            '\u{009D}' => {
+                // C1 OSC.
+                for next in chars.by_ref() {
+                    if next == '\u{0007}' {
+                        break;
+                    }
+                    if next == '\u{001B}' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            '\u{009B}' => {
+                // C1 CSI.
+                for next in chars.by_ref() {
+                    if ('\u{0040}'..='\u{007E}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            c if is_stripped_control(c) || is_directional_control(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_stripped_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+    )
+}
+
+fn is_directional_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A terminal-safe, single-line title, cleaned and normalized like DeepSeek's
+/// `normalizeSessionTitle` (without truncation).
+pub fn clean_title_text(input: &str) -> String {
+    collapse_whitespace(&strip_control_sequences(input))
+}
+
+/// Truncates to a UTF-8 byte budget without splitting a code point.
+pub fn truncate_title_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+/// Removes the leading Markdown block marker from one line.
+fn strip_markdown_prefix(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(|c: char| {
+            matches!(c, '#' | '>' | '-' | '*' | '+') || c.is_whitespace()
+        });
+        // Ordered-list marker: "1. " / "1) ".
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let after = &rest[digits..];
+            if let Some(tail) = after.strip_prefix('.').or_else(|| after.strip_prefix(')'))
+                && (tail.starts_with(' ') || tail.is_empty())
+            {
+                rest = tail;
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    rest
+}
+
+/// Drops polite / question-word filler at the start of a prompt so the title
+/// starts with the task itself.
+fn strip_leading_filler(input: &str) -> String {
+    const EN: &[&str] = &[
+        "please help me ",
+        "please help ",
+        "can you help me ",
+        "could you help me ",
+        "would you help me ",
+        "help me ",
+        "i would like you to ",
+        "i want you to ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "i would like to ",
+        "i want to ",
+        "i need to ",
+        "how do i ",
+        "how can i ",
+        "how to ",
+        "what is ",
+        "what are ",
+        "why is ",
+        "why does ",
+        "why do ",
+        "please ",
+    ];
+    const ZH: &[&str] = &[
+        "麻烦帮我", "请帮我", "能不能帮我", "可以帮我", "我想让你", "麻烦", "请", "帮我",
+        "能不能", "可以", "我想", "我需要", "如何", "怎么", "怎样", "为什么", "为啥",
+    ];
+    let mut text = input.trim().to_owned();
+    for _ in 0..4 {
+        let mut changed = false;
+        let lower = text.to_ascii_lowercase();
+        for &prefix in EN {
+            if lower.starts_with(prefix) && text.len() > prefix.len() {
+                text = text[prefix.len()..].trim_start().to_owned();
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for &prefix in ZH {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                let rest = rest.trim_start();
+                if !rest.is_empty() {
+                    text = rest.to_owned();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    text
+}
+
+/// Keeps the first sentence/clause up to a sentence terminator.
+fn first_sentence(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        match *ch {
+            '。' | '！' | '？' | '；' | '\n' | '\r' => {
+                return chars[..index].iter().collect::<String>().trim().to_owned();
+            }
+            '.' | '!' | '?' | ';' => {
+                let next = chars.get(index + 1).copied();
+                if next.is_none_or(|n| n.is_whitespace()) {
+                    return chars[..index].iter().collect::<String>().trim().to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    input.trim().to_owned()
+}
+
+fn strip_trailing_punctuation(input: &str) -> String {
+    input
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | '!' | '?' | ';' | ':' | '。' | '，' | '！' | '？' | '；' | '：' | '、' | '…'
+            ) || c.is_whitespace()
+        })
+        .trim()
+        .to_owned()
+}
+
+fn drop_trailing_connector(title: &str) -> String {
+    const EN: &[&str] = &[
+        "and", "or", "but", "to", "of", "in", "on", "for", "with", "the", "a", "an", "is",
+        "are", "was", "were", "be", "that", "this", "it", "at", "by", "from", "as", "into",
+        "about",
+    ];
+    let mut words: Vec<&str> = title.split_whitespace().collect();
+    while words.len() > 1 {
+        let last = words.last().copied().unwrap_or_default();
+        if EN.iter().any(|word| last.eq_ignore_ascii_case(*word)) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    let mut joined = words.join(" ");
+    while joined.chars().count() > 1 {
+        let last = joined.chars().last().unwrap_or_default();
+        if matches!(
+            last,
+            '的' | '了' | '和' | '与' | '并' | '及' | '把' | '将' | '被' | '在' | '是'
+        ) {
+            joined.pop();
+            joined = joined.trim_end().to_owned();
+        } else {
+            break;
+        }
+    }
+    joined
+}
+
+/// Caps a title to a word budget and a UTF-8 byte budget, preferring a word
+/// boundary for spaced languages and dropping a trailing connector word left by
+/// the cut.
+fn limit_title(input: &str, max_words: usize, max_bytes: usize) -> String {
+    let spaced = input.contains(char::is_whitespace);
+    let (mut title, truncated) = if spaced {
+        let words: Vec<&str> = input.split_whitespace().collect();
+        let cut = words.len() > max_words;
+        let joined = words.into_iter().take(max_words).collect::<Vec<_>>().join(" ");
+        (joined, cut)
+    } else {
+        (input.to_owned(), false)
+    };
+    let mut byte_truncated = false;
+    if title.len() > max_bytes {
+        byte_truncated = true;
+        let cut = truncate_title_utf8(&title, max_bytes);
+        // Back up to the last space so an English word is not cut in half.
+        if spaced {
+            title = match cut.rfind(' ') {
+                Some(space) if space > 0 => cut[..space].to_owned(),
+                _ => cut,
+            };
+        } else {
+            title = cut;
+        }
+    }
+    if truncated || byte_truncated {
+        title = drop_trailing_connector(&title);
+    }
+    strip_trailing_punctuation(&title)
+}
+
+/// Derives a short, clean title from the first question. DeepSeek Harness's
+/// deterministic fallback in spirit: control-safe, Markdown-framed input is
+/// reduced to its first meaningful line, filler is dropped, and the result is
+/// capped at 5 words / 40 UTF-8 bytes.
+pub fn derive_title(question: &str) -> String {
+    let clean = strip_control_sequences(question);
+    let mut in_fence = false;
+    let mut chosen = String::new();
+    for raw in clean.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let line = strip_markdown_prefix(trimmed);
+        if line.trim().is_empty() {
+            continue;
+        }
+        chosen = line.trim().to_owned();
+        break;
+    }
+    if chosen.is_empty() {
+        chosen = clean_title_text(question);
+    }
+    let title = collapse_whitespace(&chosen)
+        .trim_matches('`')
+        .trim()
+        .to_owned();
+    let title = strip_leading_filler(&title);
+    let title = first_sentence(&title);
+    let title = strip_trailing_punctuation(&title);
+    if title.is_empty() {
+        return String::new();
+    }
+    limit_title(&title, TITLE_FALLBACK_MAX_WORDS, TITLE_FALLBACK_MAX_BYTES)
+}
+
+/// Takes a title from model output: the first non-empty line, without asterisk
+/// emphasis that wraps the whole line, cleaned and capped to 80 bytes. Mirrors
+/// DeepSeek Harness's `titleFromOutput` + `normalizeSessionTitle`.
+pub fn normalize_title_output(text: &str) -> String {
+    let cleaned = strip_control_sequences(text);
+    let line = cleaned
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let line = strip_emphasis_wrapper(line);
+    let title = clean_title_text(line);
+    truncate_title_utf8(&title, TITLE_MAX_BYTES).trim_end().to_owned()
+}
+
+fn strip_emphasis_wrapper(line: &str) -> &str {
+    let leading = line.chars().take_while(|c| *c == '*').count();
+    if leading == 0 || leading > 3 {
+        return line;
+    }
+    let trailing = line.chars().rev().take_while(|c| *c == '*').count();
+    if trailing != leading || line.chars().count() <= leading * 2 {
+        return line;
+    }
+    let inner_end = line.len() - trailing;
+    if !line.is_char_boundary(leading) || !line.is_char_boundary(inner_end) {
+        return line;
+    }
+    let inner = &line[leading..inner_end];
+    let marker = &line[..leading];
+    if inner.trim().is_empty() || inner.contains(marker) {
+        return line;
+    }
+    inner
+}
+
+/// Per-project panel state: the chat list and which chat is open.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectState {
+    pub chats: Vec<ChatMeta>,
+    pub active: Option<String>,
+    pub agent: String,
+    pub permission: String,
+    /// The model last chosen per agent, so switching back remembers it.
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, String>,
+    /// The provider id each agent uses.
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<String, String>,
+    /// The API dialect each agent sends its provider over, when the user picked
+    /// one by hand. A gateway may speak several dialects; an agent that can
+    /// parse more than one of them keeps this choice, so the same provider can
+    /// serve two CLIs over different wire formats. Missing or empty means the
+    /// provider's primary format is used, which is what an untouched setup does.
+    #[serde(default)]
+    pub api_formats: std::collections::BTreeMap<String, String>,
+    /// The thinking effort last chosen (low / medium / high).
+    #[serde(default)]
+    pub thinking: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMeta {
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub updated: u64,
+    pub messages: usize,
+}
+
+impl Default for ProjectState {
+    fn default() -> Self {
+        Self {
+            chats: Vec::new(),
+            active: None,
+            agent: "dsh".into(),
+            permission: "workspace-write".into(),
+            models: std::collections::BTreeMap::new(),
+            providers: std::collections::BTreeMap::new(),
+            api_formats: std::collections::BTreeMap::new(),
+            thinking: None,
+        }
+    }
+}
+
+impl ProjectState {
+    /// Records a chat as the open one. The main panel's chat is the one this
+    /// state remembers, so it is only for a chat that panel is showing.
+    pub fn touch(&mut self, chat: &Chat) {
+        self.touch_meta(chat);
+        self.active = Some(chat.id.clone());
+    }
+
+    /// Records a chat's list entry — title, time, count — without making it the
+    /// open one. A turn in the panel's second window updates the list this way:
+    /// it must not move the main panel's open chat out from under it.
+    pub fn touch_meta(&mut self, chat: &Chat) {
+        self.upsert_meta(ChatMeta {
+            id: chat.id.clone(),
+            title: chat.title.clone(),
+            agent: chat.agent.clone(),
+            updated: chat.updated,
+            messages: chat.messages.len(),
+        });
+    }
+
+    /// Adds or replaces a list entry, newest first, capped at the project's
+    /// chat count.
+    fn upsert_meta(&mut self, meta: ChatMeta) {
+        self.chats.sort_by(|a, b| b.updated.cmp(&a.updated));
+        match self.chats.iter_mut().find(|c| c.id == meta.id) {
+            Some(existing) => *existing = meta,
+            None => self.chats.insert(0, meta),
+        }
+        if self.chats.len() > MAX_CHATS_PER_PROJECT {
+            self.chats.truncate(MAX_CHATS_PER_PROJECT);
+        }
+    }
+}
+
+/// A short, stable key for a project root: FNV-1a, hex.
+#[allow(dead_code)]
+pub fn project_key(root: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in root.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn state_key(project: &str) -> String {
+    format!("agent-gui/state/{project}")
+}
+
+fn chat_key(project: &str, chat: &str) -> String {
+    format!("agent-gui/chat/{project}/{chat}")
+}
+
+pub fn load_state(project: &str) -> ProjectState {
+    crate::host::storage::get(&state_key(project))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_state(project: &str, state: &ProjectState) -> Result<(), crate::Error> {
+    let json = serde_json::to_string(state).map_err(|e| crate::Error::Failed(e.to_string()))?;
+    crate::host::storage::set(&state_key(project), &json)
+}
+
+pub fn load_chat(project: &str, chat: &str) -> Option<Chat> {
+    crate::host::storage::get(&chat_key(project, chat))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+}
+
+pub fn save_chat(project: &str, chat: &mut Chat) -> Result<(), crate::Error> {
+    chat.trim();
+    let json = serde_json::to_string(chat).map_err(|e| crate::Error::Failed(e.to_string()))?;
+    crate::host::storage::set(&chat_key(project, &chat.id), &json)
+}
+
+pub fn delete_chat(project: &str, chat: &str) {
+    let _ = crate::host::storage::delete(&chat_key(project, chat));
+    // The change texts kept beside the chat go with it.
+    if let Ok(keys) = crate::host::storage::keys(&change_text_prefix(project, chat)) {
+        for key in keys {
+            let _ = crate::host::storage::delete(&key);
+        }
+    }
+}
+
+/// The before/after text of each changed file, stored beside the chat rather
+/// than inside it: the transcript is sent to the page on every snapshot, and
+/// a file's contents do not belong in that payload. `(message, path)` keys the
+/// entry, matching the in-memory ledger.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChangeText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// A side larger than this is not kept: one huge generated file must not bloat
+/// the store. The live ledger still holds it for this instance; after a reload
+/// only the text that fit is available.
+pub const MAX_CHANGE_TEXT: usize = 64 * 1024;
+
+fn change_text_prefix(project: &str, chat: &str) -> String {
+    // `::` cannot occur in a message id (it is a JSON id) nor in a path's key
+    // form, so a prefix match on the chat id is unambiguous.
+    format!("agent-gui/change-text/{project}/{chat}::")
+}
+
+fn change_text_key(project: &str, chat: &str, key: &(String, String)) -> String {
+    format!("{}{}::{}", change_text_prefix(project, chat), key.0, key.1)
+}
+
+/// Adds or replaces one change's text. A side over the cap is dropped, and the
+/// entry removed when nothing is left to store.
+pub fn save_change_text(project: &str, chat: &str, key: &(String, String), text: &ChangeText) {
+    let fits = |side: &Option<String>| {
+        side.as_ref().filter(|text| text.len() <= MAX_CHANGE_TEXT).cloned()
+    };
+    let entry = ChangeText { before: fits(&text.before), after: fits(&text.after) };
+    let storage_key = change_text_key(project, chat, key);
+    if entry.before.is_none() && entry.after.is_none() {
+        let _ = crate::host::storage::delete(&storage_key);
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(&entry) {
+        let _ = crate::host::storage::set(&storage_key, &json);
+    }
+}
+
+/// One change's saved text, or `None` when this instance never stored any.
+pub fn load_change_text(project: &str, chat: &str, key: &(String, String)) -> Option<ChangeText> {
+    crate::host::storage::get(&change_text_key(project, chat, key))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .filter(|entry: &ChangeText| entry.before.is_some() || entry.after.is_some())
+}
+
+pub fn forget_change_text(project: &str, chat: &str, key: &(String, String)) {
+    let _ = crate::host::storage::delete(&change_text_key(project, chat, key));
+}
+
+/// `state` as the page sees it.
+pub fn state_json(project: &str, state: &ProjectState) -> serde_json::Value {
+    json!({
+        "op": "state",
+        "project": project,
+        "agent": state.agent,
+        "permission": state.permission,
+        // The chosen thinking level is a stored preference too; without it here
+        // the composer's choice silently reset to the default on every reopen.
+        "thinking": state.thinking,
+        "active": state.active,
+        "models": state.models,
+        "providers": state.providers,
+        "apiFormats": state.api_formats,
+        "chats": state.chats,
+    })
+}
+
+fn truncate(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str("\n… (truncated)");
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_keys_are_stable_and_short() {
+        assert_eq!(project_key("/a/b"), project_key("/a/b"));
+        assert_ne!(project_key("/a/b"), project_key("/a/c"));
+        assert_eq!(project_key("/a/b").len(), 16);
+    }
+
+    #[test]
+    fn titles_come_from_the_first_user_line() {
+        let mut chat = Chat::new("c1".into(), "dsh", "ask");
+        chat.messages.push(Message::user(
+            "m1".into(),
+            "\n  Fix the login bug\nmore".into(),
+        ));
+        chat.auto_title();
+        assert_eq!(chat.title, "Fix the login bug");
+    }
+
+    #[test]
+    fn titles_are_condensed_cleaned_and_bounded() {
+        // Polite filler and question wording are dropped, trailing punctuation
+        // goes, and a long question is capped at five words / 40 bytes.
+        assert_eq!(derive_title("Please help me fix the login bug?"), "fix the login bug");
+        assert_eq!(
+            derive_title("How do I implement a parser that handles nested JSON and errors?"),
+            "implement a parser that handles"
+        );
+        // A Markdown heading and a fenced code block are skipped; the first
+        // real line names the task.
+        assert_eq!(
+            derive_title("```json\n{\"a\":1}\n```\n## Add a parser\nmore"),
+            "Add a parser"
+        );
+        // Terminal colour codes and directional controls never reach the title.
+        assert_eq!(derive_title("\u{1b}[31mFix bug\u{1b}[0m \u{202e}now"), "Fix bug now");
+        // Chinese keeps its language; filler is dropped and the byte budget
+        // keeps the result short without splitting a character.
+        let zh = derive_title("帮我分析一下这个项目的结构，并说明主要模块");
+        assert_eq!(zh, "分析一下这个项目的结构");
+        assert!(zh.len() <= 40);
+        assert_eq!(
+            derive_title("帮我写一个函数用来解析JSON文件并处理错误"),
+            "写一个函数用来解析JSON文件"
+        );
+        assert!(derive_title("   ").is_empty());
+    }
+
+    #[test]
+    fn model_titles_take_the_first_line_without_emphasis() {
+        assert_eq!(normalize_title_output("\n**Fix login bug**\nExtra commentary"), "Fix login bug");
+        assert_eq!(normalize_title_output("Add parser\r\nmore"), "Add parser");
+        assert_eq!(normalize_title_output("`Fix bug`"), "`Fix bug`");
+        let long = "a".repeat(200);
+        assert_eq!(normalize_title_output(&long).len(), TITLE_MAX_BYTES);
+        // A partial asterisk line is kept as written.
+        assert_eq!(normalize_title_output("a * b"), "a * b");
+    }
+
+    #[test]
+    fn trimming_keeps_the_newest_messages() {
+        let mut chat = Chat::new("c1".into(), "dsh", "ask");
+        for i in 0..(MAX_MESSAGES + 10) {
+            chat.messages
+                .push(Message::user(format!("m{i}"), format!("message {i}")));
+        }
+        chat.trim();
+        assert_eq!(chat.messages.len(), MAX_MESSAGES);
+        assert_eq!(chat.messages.first().unwrap().text, "message 10");
+    }
+
+    #[test]
+    fn a_version_cache_keeps_unlisted_versions_and_can_record_a_failure() {
+        let entry = VersionEntry {
+            at: 10,
+            versions: vec!["2.0.1".into(), "2.0.0".into()],
+            error: None,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: VersionEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.versions.len(), 2);
+        assert!(back.error.is_none());
+        // An error entry keeps its timestamp and reason.
+        let failed = serde_json::from_str::<VersionEntry>(
+            r#"{"at":5,"versions":[],"error":"HTTP 404: nope"}"#,
+        )
+        .unwrap();
+        assert_eq!(failed.error.as_deref(), Some("HTTP 404: nope"));
+        assert_eq!(failed.at, 5);
+    }
+
+    #[test]
+    fn a_detection_cache_round_trips_and_ignores_unknown_fields() {
+        let cache = DetectionCache {
+            at: 42,
+            agents: vec![AgentProbe {
+                id: "dsh".into(),
+                installed: true,
+                version: Some("0.2.2-rc.5".into()),
+                models: vec!["deepseek-chat".into()],
+                program: None,
+            }],
+        };
+        let json = serde_json::to_string(&cache).unwrap();
+        let back: DetectionCache = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.at, 42);
+        assert_eq!(back.agents[0].version.as_deref(), Some("0.2.2-rc.5"));
+        // A cache written before a field existed still loads.
+        let old = serde_json::from_str::<DetectionCache>(
+            r#"{"at":1,"agents":[{"id":"pi","installed":false}]}"#,
+        )
+        .unwrap();
+        assert!(!old.agents[0].installed);
+        assert!(old.agents[0].version.is_none());
+    }
+
+    #[test]
+    fn old_provider_json_with_plain_model_names_still_loads() {
+        let json = r#"[{"id":"p1","name":"DeepSeek","baseUrl":"https://api.deepseek.com","apiKey":"sk","models":["deepseek-chat","deepseek-reasoner"]}]"#;
+        let providers: Vec<Provider> = serde_json::from_str(json).unwrap();
+        assert_eq!(providers[0].api_format, "openai-chat-completions");
+        assert_eq!(providers[0].models.len(), 2);
+        assert_eq!(providers[0].models[0].name, "deepseek-chat");
+        assert!(providers[0].models[0].enabled);
+        // A configuration saved before the field existed stays on.
+        assert!(providers[0].enabled);
+    }
+
+    #[test]
+    fn structured_models_round_trip() {
+        let provider = Provider {
+            id: "p1".into(),
+            name: "P".into(),
+            base_url: "https://api.example.com".into(),
+            api_key: "sk".into(),
+            api_format: "anthropic-messages".into(),
+            extra_formats: Vec::new(),
+            models: vec![ProviderModel {
+                name: "claude-sonnet-4-5".into(),
+                context_window: Some(200_000),
+                max_output: Some(32_000),
+                thinking: vec!["low".into(), "high".into()],
+                enabled: false,
+            }],
+            enabled: true,
+        };
+        let json = serde_json::to_string(&[provider]).unwrap();
+        let back: Vec<Provider> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back[0].api_format, "anthropic-messages");
+        assert_eq!(back[0].models[0].context_window, Some(200_000));
+        assert!(!back[0].models[0].enabled);
+    }
+
+    #[test]
+    fn a_turns_prompt_survives_the_round_trip() {
+        // The prompt total is dialect-specific (Anthropic excludes the cache,
+        // ZCode includes it), so it must be stored rather than re-derived:
+        // a reopened chat would otherwise fall back to summing the parts.
+        let usage = TurnUsage {
+            input: 1_000,
+            output: 200,
+            cache_read: 12_000,
+            cache_write: 0,
+            reasoning: 40,
+            prompt: 12_000,
+            context: 12_200,
+            context_window: Some(131_072),
+            elapsed_ms: 4_200,
+            decode_ms: 2_600,
+            ttft_ms: 450,
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        assert!(json.contains("\"prompt\":12000"), "{json}");
+        let back: TurnUsage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.prompt, 12_000);
+        assert_eq!(back, usage);
+    }
+
+    #[test]
+    fn an_old_turn_without_a_prompt_still_reads() {
+        // Chats saved before the field existed: `prompt` defaults to zero and
+        // the panel falls back to summing the parts.
+        let json = r#"{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"reasoning":0,"context":12,"contextWindow":null,"elapsedMs":900}"#;
+        let back: TurnUsage = serde_json::from_str(json).unwrap();
+        assert_eq!(back.prompt, 0);
+        assert_eq!(back.context, 12);
+    }
+
+    #[test]
+    fn a_gateway_can_serve_more_than_one_api_dialect() {
+        // The real case: a local router configured for OpenAI Responses that
+        // also answers `/v1/messages`. Claude Code parses only Anthropic
+        // Messages, so before `extra_formats` the configuration switch was
+        // hidden for it and no custom model could be used at all.
+        let mut provider = Provider {
+            id: "router".into(),
+            name: "router".into(),
+            base_url: "http://127.0.0.1:3065/v1".into(),
+            api_key: "sk".into(),
+            api_format: "openai-responses".into(),
+            extra_formats: Vec::new(),
+            models: Vec::new(),
+            enabled: true,
+        };
+        assert!(provider.serves(&["openai-responses"]));
+        assert!(
+            !provider.serves(&["anthropic-messages"]),
+            "not offered to Claude Code until Anthropic is marked"
+        );
+        provider.extra_formats = vec!["anthropic-messages".into()];
+        assert!(
+            provider.serves(&["anthropic-messages"]),
+            "Claude Code can use the gateway once it is marked"
+        );
+        assert_eq!(
+            provider.formats(),
+            ["openai-responses", "anthropic-messages"],
+            "the primary format stays first"
+        );
+        // An agent with no declared formats takes no provider at all (its auth is
+        // its own account login), so nothing is served.
+        assert!(!provider.serves(&[]));
+        // Extra formats survive a storage round trip.
+        let json = serde_json::to_string(&provider).unwrap();
+        let back: Provider = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.extra_formats, ["anthropic-messages"]);
+        // A provider saved before this field existed reads as primary-only.
+        let old: Provider =
+            serde_json::from_str(r#"{"id":"p","name":"P","apiFormat":"openai-responses"}"#)
+                .unwrap();
+        assert!(old.extra_formats.is_empty());
+    }
+
+    #[test]
+    fn the_dialect_a_turn_uses_follows_the_users_pick_then_the_primary_format() {
+        // A gateway serving several dialects lets each agent talk over a
+        // different one, which is the whole point of the per-agent format
+        // choice: Codex over Responses, ZCode over Anthropic Messages, from one
+        // entry.
+        let provider = Provider {
+            id: "router".into(),
+            name: "router".into(),
+            base_url: "http://127.0.0.1:3065/v1".into(),
+            api_key: "sk".into(),
+            api_format: "openai-responses".into(),
+            extra_formats: vec!["anthropic-messages".into()],
+            models: Vec::new(),
+            enabled: true,
+        };
+        // No pick: the provider's primary format, as an untouched setup does.
+        assert_eq!(
+            provider.dialect_for(&["openai-responses", "anthropic-messages"], None),
+            Some("openai-responses".into())
+        );
+        // A pick both sides speak wins over the primary format.
+        assert_eq!(
+            provider.dialect_for(
+                &["openai-responses", "anthropic-messages"],
+                Some("anthropic-messages")
+            ),
+            Some("anthropic-messages".into())
+        );
+        // An agent that parses only one dialect always gets that one, even when
+        // a stale pick names another (a format the agent no longer accepts).
+        assert_eq!(
+            provider.dialect_for(&["anthropic-messages"], Some("openai-responses")),
+            Some("anthropic-messages".into())
+        );
+        // A pick naming a format the provider does not serve is ignored rather
+        // than written into a request it would fail.
+        assert_eq!(
+            provider.dialect_for(&["openai-responses"], Some("google-generative-ai")),
+            Some("openai-responses".into())
+        );
+        // No shared dialect means no route at all.
+        assert_eq!(provider.dialect_for(&["google-generative-ai"], None), None);
+    }
+
+    #[test]
+    fn the_chosen_api_format_is_stored_per_agent() {
+        // The map is keyed by agent, so two CLIs can use one gateway over two
+        // dialects without either pick leaking into the other.
+        let mut state = ProjectState::default();
+        state.api_formats.insert("codex".into(), "openai-responses".into());
+        state
+            .api_formats
+            .insert("zcode".into(), "anthropic-messages".into());
+        let json = serde_json::to_string(&state).unwrap();
+        let back: ProjectState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.api_formats.get("codex").map(String::as_str), Some("openai-responses"));
+        assert_eq!(back.api_formats.get("zcode").map(String::as_str), Some("anthropic-messages"));
+        // A state written before the field existed reads as no picks at all,
+        // which keeps every agent on the provider's primary format.
+        let old: ProjectState =
+            serde_json::from_str(r#"{"chats":[],"active":null,"agent":"dsh","permission":"ask"}"#)
+                .unwrap();
+        assert!(old.api_formats.is_empty());
+    }
+
+    #[test]
+    fn a_disabled_provider_is_offered_to_no_agent() {
+        // Turning a configuration off is the reversible alternative to
+        // deleting it: its endpoint, key and models stay, but no agent may
+        // pick it — and an agent that had picked it falls back to its own
+        // configuration until it is turned on again.
+        let mut provider = Provider {
+            id: "p".into(),
+            name: "P".into(),
+            base_url: "https://api.example.com".into(),
+            api_key: "sk".into(),
+            api_format: "openai-responses".into(),
+            extra_formats: Vec::new(),
+            models: Vec::new(),
+            enabled: true,
+        };
+        assert!(provider.serves(&["openai-responses"]));
+        provider.enabled = false;
+        assert!(!provider.is_usable());
+        assert!(!provider.serves(&["openai-responses"]));
+        // The rest of the record is untouched: re-enabling serves it again.
+        provider.enabled = true;
+        assert!(provider.serves(&["openai-responses"]));
+        assert_eq!(provider.api_key, "sk");
+        // A provider saved before the field existed reads as enabled.
+        let old: Provider = serde_json::from_str(r#"{"id":"p","name":"P"}"#).unwrap();
+        assert!(old.enabled);
+    }
+
+    #[test]
+    fn a_tool_stored_before_the_group_field_has_no_line_of_its_own() {
+        // A transcript saved before calls were numbered must still load: the
+        // call reads back with no group, which the panel shows as a line of its
+        // own rather than folding it into a stretch it never ran with.
+        let tool: Tool = serde_json::from_str(
+            r#"{"id":"t","name":"Bash","input":"{}","output":"ok","status":"completed"}"#,
+        )
+        .unwrap();
+        assert_eq!(tool.group, None);
+        assert!(serde_json::to_string(&tool).unwrap().find("group").is_none());
+    }
+
+    #[test]
+    fn oversized_tool_output_is_cut_at_a_char_boundary() {
+        let mut message = Message::assistant("a1".into());
+        message.tools.push(Tool {
+            id: "t".into(),
+            name: "run".into(),
+            input: String::new(),
+            output: "é".repeat(MAX_TOOL_OUTPUT),
+            status: "completed".into(),
+            group: Some(0),
+        });
+        message.trim();
+        assert!(message.tools[0].output.len() <= MAX_TOOL_OUTPUT + 32);
+        assert!(message.tools[0].output.ends_with("(truncated)"));
+    }
+}
+
+fn providers_key() -> &'static str {
+    "agent-gui/providers"
+}
+
+/// Every provider the user configured, in display order.
+pub fn load_providers() -> Vec<Provider> {
+    crate::host::storage::get(providers_key())
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_providers(providers: &[Provider]) -> Result<(), crate::Error> {
+    let json = serde_json::to_string(providers).map_err(|e| crate::Error::Failed(e.to_string()))?;
+    crate::host::storage::set(providers_key(), &json)
+}
+
+/// The panel's global preferences — the ones that are not per project. Kept in
+/// one record so a new toggle is a field here, not another storage key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelSettings {
+    /// Whether a turn's end raises a host notification. On by default: a turn
+    /// that finishes while the reader is elsewhere in the IDE is worth a nudge.
+    #[serde(default = "yes")]
+    pub notify_on_finish: bool,
+    /// Commit-message generation: the agent that writes the message. Empty
+    /// follows the project's current agent.
+    #[serde(default)]
+    pub commit_agent: String,
+    /// The provider the commit agent runs through. Empty follows that agent's
+    /// stored configuration (its own login, or the provider chosen for it).
+    #[serde(default)]
+    pub commit_provider: String,
+    /// The model the commit agent uses. Empty follows the agent's stored model.
+    #[serde(default)]
+    pub commit_model: String,
+    /// Extra instructions appended to the built-in commit-message prompt.
+    #[serde(default)]
+    pub commit_prompt: String,
+}
+
+impl Default for PanelSettings {
+    fn default() -> Self {
+        Self {
+            notify_on_finish: yes(),
+            commit_agent: String::new(),
+            commit_provider: String::new(),
+            commit_model: String::new(),
+            commit_prompt: String::new(),
+        }
+    }
+}
+
+fn panel_settings_key() -> &'static str {
+    "agent-gui/settings"
+}
+
+/// One project-scoped allow rule the user chose from the permission dialog.
+/// `content` is the rule's own command/path restriction, when the CLI offered
+/// one; `None` allows the whole tool in this project.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRule {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+fn permission_rules_key(project: &str) -> String {
+    format!("agent-gui/permissions/{project}")
+}
+
+pub fn load_permission_rules(project: &str) -> Vec<PermissionRule> {
+    crate::host::storage::get(&permission_rules_key(project))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_permission_rules(
+    project: &str,
+    rules: &[PermissionRule],
+) -> Result<(), crate::Error> {
+    let json = serde_json::to_string(rules).map_err(|e| crate::Error::Failed(e.to_string()))?;
+    crate::host::storage::set(&permission_rules_key(project), &json)
+}
+
+pub fn load_panel_settings() -> PanelSettings {
+    crate::host::storage::get(panel_settings_key())
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_panel_settings(settings: &PanelSettings) -> Result<(), crate::Error> {
+    let json = serde_json::to_string(settings).map_err(|e| crate::Error::Failed(e.to_string()))?;
+    crate::host::storage::set(panel_settings_key(), &json)
+}
+
+/// Whether a finished turn should notify. A failure to read the record keeps
+/// the default (notify), which is the pre-existing behaviour.
+pub fn notify_on_finish() -> bool {
+    load_panel_settings().notify_on_finish
+}
+
+pub fn set_notify_on_finish(enabled: bool) -> Result<(), crate::Error> {
+    let mut settings = load_panel_settings();
+    settings.notify_on_finish = enabled;
+    save_panel_settings(&settings)
+}
+
+/// The commit-message configuration as the page sees it.
+pub fn commit_config_json() -> serde_json::Value {
+    let settings = load_panel_settings();
+    serde_json::json!({
+        "agent": settings.commit_agent,
+        "provider": settings.commit_provider,
+        "model": settings.commit_model,
+        "prompt": settings.commit_prompt,
+    })
+}
+
+/// Saves the commit-message configuration (the page's Settings › Commit form).
+pub fn set_commit_config(
+    agent: String,
+    provider: String,
+    model: String,
+    prompt: String,
+) -> Result<(), crate::Error> {
+    let mut settings = load_panel_settings();
+    settings.commit_agent = agent;
+    settings.commit_provider = provider;
+    settings.commit_model = model;
+    settings.commit_prompt = prompt;
+    save_panel_settings(&settings)
+}
+
+/// The providers as the page sees them: everything except the key itself,
+/// which only leaves through `provider_key` when the user asks to reveal it.
+pub fn providers_json() -> serde_json::Value {
+    json_of_providers(&load_providers())
+}
+
+fn json_of_providers(providers: &[Provider]) -> serde_json::Value {
+    serde_json::json!(
+        providers
+            .iter()
+            .map(|p| serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "baseUrl": p.base_url,
+                "apiFormat": p.api_format,
+                "extraFormats": p.extra_formats,
+                "hasKey": !p.api_key.is_empty(),
+                "enabled": p.enabled,
+                "models": p.models,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// The saved key for one provider, for the form's "Show" button.
+pub fn provider_key(id: &str) -> String {
+    load_providers()
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.api_key)
+        .unwrap_or_default()
+}
+
+/// Flips one configuration's enabled flag, keeping everything else. Returns
+/// whether anything changed, so the caller can answer the page with a fresh
+/// snapshot instead of guessing.
+pub fn set_provider_enabled(id: &str, enabled: bool) -> bool {
+    let mut providers = load_providers();
+    let Some(provider) = providers.iter_mut().find(|p| p.id == id) else {
+        return false;
+    };
+    provider.enabled = enabled;
+    save_providers(&providers).is_ok()
+}
+
+/// The published-version lists fetched for the install pickers, so opening
+/// the panel does not hit the registry again. Only an explicit refresh (or a
+/// first visit, when an agent has no list yet) asks for new data.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VersionEntry {
+    /// Unix time of the fetch.
+    pub at: u64,
+    pub versions: Vec<String>,
+    /// Why the last fetch failed, when it did. Kept so opening the panel
+    /// again shows the reason instead of retrying the same request.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+pub type VersionCache = std::collections::BTreeMap<String, VersionEntry>;
+
+const VERSIONS_KEY: &str = "agent-gui/versions";
+
+pub fn load_version_cache() -> VersionCache {
+    let mut cache: VersionCache = crate::host::storage::get(VERSIONS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    // A list written before per-platform builds were filtered still holds the
+    // other platforms' packages (codex's `0.177.1-win32-x64` and friends).
+    // Sanitizing on read cleans it without waiting for a refresh.
+    for entry in cache.values_mut() {
+        entry.versions =
+            crate::install::without_platform_variants(std::mem::take(&mut entry.versions));
+    }
+    cache
+}
+
+pub fn save_version_cache(cache: &VersionCache) {
+    if let Ok(json) = serde_json::to_string(cache) {
+        let _ = crate::host::storage::set(VERSIONS_KEY, &json);
+    }
+}
+
+pub fn cache_version_list(agent: &str, versions: &[String]) {
+    let mut cache = load_version_cache();
+    cache.insert(
+        agent.to_owned(),
+        VersionEntry {
+            at: now(),
+            versions: versions.to_vec(),
+            error: None,
+        },
+    );
+    save_version_cache(&cache);
+}
+
+/// Records a failed listing, so the next panel open does not repeat it
+/// before the daily refresh.
+pub fn cache_version_error(agent: &str, error: &str) {
+    let mut cache = load_version_cache();
+    cache.insert(
+        agent.to_owned(),
+        VersionEntry {
+            at: now(),
+            versions: Vec::new(),
+            error: Some(error.to_owned()),
+        },
+    );
+    save_version_cache(&cache);
+}
+
+/// The cached lists and failure reasons as the page consumes them, read once.
+/// A snapshot wants both, and each accessor used to parse the same storage
+/// record; this reads it a single time.
+pub fn version_cache_jsons() -> (serde_json::Value, serde_json::Value) {
+    let cache = load_version_cache();
+    let lists = serde_json::json!(
+        cache
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.versions.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
+    let errors = serde_json::json!(
+        cache
+            .iter()
+            .filter_map(|(id, entry)| entry.error.clone().map(|error| (id.clone(), error)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
+    (lists, errors)
+}
+
+/// One agent's cached probe result: whether its CLI is installed, the version
+/// it printed, the models it knows and the launcher that was found.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProbe {
+    pub id: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+}
+
+/// The detection cache, so opening the panel does not re-run every agent's
+/// `--version`. `at` is the Unix time of the last *complete* sweep; the panel
+/// refreshes it at most once a day in the background.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DetectionCache {
+    pub at: u64,
+    #[serde(default)]
+    pub agents: Vec<AgentProbe>,
+}
+
+const DETECTION_KEY: &str = "agent-gui/detection";
+
+pub fn load_detection() -> DetectionCache {
+    crate::host::storage::get(DETECTION_KEY)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_detection(cache: &DetectionCache) {
+    if let Ok(json) = serde_json::to_string(cache) {
+        let _ = crate::host::storage::set(DETECTION_KEY, &json);
+    }
+}

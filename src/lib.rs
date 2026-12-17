@@ -1,0 +1,8402 @@
+//! Agent GUI: a chat panel for terminal coding agents.
+//!
+//! The page (`web/index.html`) is a sandboxed view with no network. It sends
+//! JSON messages to this code and receives JSON events back. This side owns
+//! everything privileged: the project, the agent process, its output, and the
+//! stored conversations.
+//!
+//! Streaming works by polling: `host::start` gives a child handle, a timer
+//! (`host::schedule`) wakes the plugin every ~300 ms, and each wake drains
+//! what the agent printed, parses it with the agent's dialect
+//! ([`parsers`]) and forwards the resulting deltas to the page. The child
+//! dies with the plugin, so a crashed or reclaimed instance cannot leak a
+//! process.
+
+pub mod agents;
+mod activity;
+mod install;
+mod models;
+pub mod parsers;
+mod store;
+
+use agents::{Permission, Prompt};
+use openidea_plugin::host::{self, Command};
+use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
+use openidea_plugin::{
+    CommitChange, Error, HttpRequest, Invocation, LogLevel, NotificationLevel, Plugin,
+    register_plugin,
+};
+use parsers::Event as AgentEvent;
+use serde_json::{Value, json};
+use store::{Chat, Message, ProjectState, Tool};
+
+pub const VIEW: &str = "agent-gui";
+const POLL_TIMER: &str = "agent-gui-poll";
+const JOB_TIMER: &str = "agent-gui-job";
+const PROBE_TIMER: &str = "agent-gui-probe";
+const VERSION_TIMER: &str = "agent-gui-versions";
+const COMMIT_TIMER: &str = "agent-gui-commit";
+const POLL_MS: u32 = 250;
+const MAX_POLL_BYTES: u32 = 64 << 10;
+const MAX_POLLS_PER_WAKE: usize = 8;
+/// How often a running turn writes its transcript to storage. A save
+/// serializes the whole chat (up to 300 messages and a few MB), so running it
+/// every fourth poll made a 300 ms stream stutter in the wasm build. A save is
+/// also skipped when the reply has not grown since the last one, and the turn's
+/// end always saves, so the worst-case loss is this interval of streamed text.
+const SAVE_INTERVAL_MS: u64 = 4000;
+/// The number of changed files whose before/after text the in-memory ledger
+/// keeps. Each entry can hold two 64 KB sides, so an unbounded ledger grew with
+/// every edit for the life of the instance. The oldest entries are dropped once
+/// this many are held; their text is still beside the chat in storage, so a
+/// compare or revert reloads it from there.
+const MAX_CHANGE_LEDGER: usize = 64;
+/// Non-whitespace reply characters that move the next tool call onto a new line
+/// (see `tool_line`). A one-line remark between commands ("Let me check that
+/// file.") stays on the row the run is already using; a real stretch of reply —
+/// a paragraph, an explanation, a result — ends the run and the following call
+/// starts its own row. The agent CLIs narrate every step with a
+/// short sentence, so a threshold of zero would still give one row per command.
+const TOOL_LINE_TEXT_MIN: usize = 24;
+/// A version listing (`npm view`, `git ls-remote`) is bounded the same way.
+const VERSION_TIMEOUT_TICKS: u32 = 100;
+/// Version information is refreshed in the background at most once a day.
+const VERSION_CACHE_TTL: u64 = 24 * 60 * 60;
+
+struct Run {
+    project: String,
+    chat_id: String,
+    message_id: String,
+    child: host::Child,
+    dialect: agents::Dialect,
+    /// Bytes of an unfinished line from the last poll.
+    pending: String,
+    stderr: String,
+    session: Option<String>,
+    /// How much of the reply whole assistant blocks have already accounted
+    /// for; keeps a block the deltas already delivered from being appended
+    /// twice (see `parsers::append_block`).
+    text_covered: usize,
+    /// How much of the reasoning whole blocks have already accounted for; the
+    /// same overlap rule as `text_covered`, for `Event::ThinkingBlock`. dsh's
+    /// stream tap delivers reasoning deltas first, then the committed block.
+    thinking_covered: usize,
+    /// Reply and reasoning lengths at the last `Event::Segment` (a model attempt
+    /// starting). A retried attempt rolls back to it (`Event::Rewind`), so the
+    /// abandoned sentence does not stay on screen in front of the retry.
+    checkpoint: (usize, usize),
+    /// Bytes of an unfinished stderr line from the last poll. Only the dsh
+    /// stream tap needs them split: its deltas arrive on stderr, one per line.
+    stderr_pending: String,
+    /// Whether the reply text was rolled back since the last page update, so
+    /// the page has to replace the text rather than append to it.
+    rewound: bool,
+    /// The turn's token counts so far. Per-call reports accumulate; a
+    /// whole-turn report replaces them (see `parsers::Usage::whole_turn`).
+    usage: store::TurnUsage,
+    /// The model's window when the agent named it. Zero until one does; the
+    /// configured model's window is filled in when the turn starts, so the
+    /// value survives every later poll without borrowing the panel again.
+    usage_window: Option<u64>,
+    /// Unix time (ms) the turn started, for the elapsed and speed figures.
+    started_at: u64,
+    /// Which stretch of tool calls the turn is in, stamped on each new call
+    /// (`store::Tool::group`). Reply text between two calls moves the number
+    /// on, so calls made back to back share one line in the panel while a call
+    /// after new text opens a new one.
+    tool_group: u32,
+    /// True once reply text has arrived since the last tool call, so the next
+    /// call can start a new stretch instead of joining the previous one. Counts
+    /// non-whitespace characters only (see `tool_line`): a blank line between
+    /// commands is not a new stretch.
+    text_since_tool: usize,
+    /// When the transcript was last written to storage, and how large the
+    /// reply was then. A save is only worth its whole-chat serialization when
+    /// the text actually grew and the interval has passed (see `SAVE_INTERVAL_MS`).
+    saved_at: u64,
+    saved_len: usize,
+    /// Generation-time accounting for the speed figure: the first output token
+    /// of the current stretch (cleared between tool calls), its last token, the
+    /// time already accumulated over finished stretches, and the time to the
+    /// turn's first output token.
+    output_started_at: Option<u64>,
+    output_last_at: u64,
+    decode_ms: u64,
+    ttft_ms: u64,
+    /// The child reads stream-json user messages on stdin and can receive
+    /// `control_response` lines (permission answers) while the turn runs, so
+    /// its stdin stays open until the turn's result arrives.
+    stream_input: bool,
+    /// The permission mode this turn is running under. It can be raised from
+    /// the permission dialog mid-turn; the running CLI is told to switch its
+    /// own mode, and Full auto-approves every later request of the turn.
+    permission: Permission,
+}
+
+impl Run {
+    /// Records that model output arrived at `now`: opens a stretch on the first
+    /// delta after start/a tool call, and remembers the turn's first token.
+    fn note_output(&mut self, now: u64) {
+        if self.output_started_at.is_none() {
+            self.output_started_at = Some(now);
+            if self.ttft_ms == 0 {
+                self.ttft_ms = now.saturating_sub(self.started_at);
+            }
+        }
+        self.output_last_at = now;
+    }
+
+    /// Closes the current output stretch (before a tool call or at turn end).
+    fn close_output(&mut self) {
+        if let Some(start) = self.output_started_at.take() {
+            self.decode_ms += self.output_last_at.saturating_sub(start);
+        }
+    }
+
+    /// Generation time up to `now`, including a stretch still in progress.
+    fn decode_ms_now(&self, _now: u64) -> u64 {
+        let live = self
+            .output_started_at
+            .map(|start| self.output_last_at.max(start).saturating_sub(start))
+            .unwrap_or(0);
+        self.decode_ms + live
+    }
+
+    /// Forgets the abandoned attempt's open stretch (a retried model request).
+    fn rewind_output(&mut self) {
+        self.output_started_at = None;
+        self.output_last_at = 0;
+    }
+}
+
+#[derive(Default)]
+pub struct AgentGui {
+    project: Option<String>,
+    state: Option<ProjectState>,
+    chat: Option<Chat>,
+    /// Chats that are not the one on screen but still have a turn running (or
+    /// were left mid-turn). They are pumped alongside the visible chat, so
+    /// several conversations progress at once; a chat without a run is simply
+    /// reloaded from storage when it is shown again.
+    background: std::collections::BTreeMap<String, Chat>,
+    /// The turns in flight, keyed by chat id. A chat runs at most one turn, but
+    /// several chats may run one each.
+    runs: std::collections::BTreeMap<String, Run>,
+    /// Project files for @-mentions, read once per project.
+    files: Option<Vec<String>>,
+    /// Installed agents and their versions, from the persisted cache.
+    detected: Option<Vec<Detected>>,
+    /// Agents waiting for a synchronous `--version` probe. One is probed per
+    /// timer tick, so a full sweep stays a series of short host calls instead
+    /// of one long one.
+    probe_queue: std::collections::VecDeque<&'static str>,
+    /// True while the queue is a silent daily sweep (keeps the cached value
+    /// visible and stamps the cache time when it finishes).
+    probe_sweep: bool,
+    /// The running install/update/uninstall job, and progress for the page.
+    job: Option<install::InstallJob>,
+    /// Published-version listings run in their own queue so an install or a
+    /// probe never blocks them (and they never block an install).
+    version_queue: std::collections::VecDeque<&'static str>,
+    version_run: Option<VersionRun>,
+    /// A provider model-list fetch whose body is being read.
+    model_fetch: Option<ModelFetch>,
+    /// An auxiliary model request naming a fresh conversation from its first
+    /// question. Failure applies the deterministic fallback title.
+    title_fetch: Option<TitleFetch>,
+    /// A one-shot CLI agent run writing the title when the turn runs on the
+    /// CLI's own login (no shared API provider to call directly).
+    title_cli: Option<TitleCliRun>,
+    /// A one-shot commit-message generation running in the Commit tool window.
+    commit_run: Option<CommitRun>,
+    /// Whether OpenIDEA's built-in agent UI is shown (the host setting
+    /// `agents.showAgentUi`), as last read from or written to the IDE. `None`
+    /// until the host answers, so the panel falls back to the default (shown).
+    system_agent_ui: Option<bool>,
+    /// The chats the panel shows in its extra tabs, by chat id. They are chats
+    /// like any other — each runs its own turn in `runs` — but none of them is
+    /// the panel's `active` chat: a turn in a tab must not move `state.active`,
+    /// or the transcript the panel restores would change under the user. The
+    /// panel decides which tab is on screen and tells this side with
+    /// `tab-focus`; this set only records which chats belong to tabs, so a
+    /// turn there is pumped beside the visible chat rather than becoming it.
+    tabs: std::collections::BTreeSet<String>,
+    /// Before/after text for the files a turn changed, keyed by
+    /// `(chatId, messageId, path)`. Memory-only and bounded; the transcript
+    /// itself stores only the `Change` summaries. A page reload that rebuilds
+    /// the plugin therefore loses the pre-images and the compare/revert buttons
+    /// hide themselves rather than acting on a guess.
+    change_content: std::collections::HashMap<(String, String), ChangeContent>,
+    /// Monotonic stamp on every composer action the IDE commands deliver to the
+    /// page (`{op:"insert"}` for a bare file path or `{op:"selection"}` for a
+    /// selected line range, `{op:"attach"}` for file
+    /// paths). It is the wall clock in ms, so it never goes back across a page
+    /// reload or an instance rebuild. The page echoes it back in `attach-ack`;
+    /// `ready` replays the last action until it is acknowledged, because a
+    /// command can run while the panel's frame is still mounting (the tool
+    /// window is only just revealed).
+    compose_seq: u64,
+    /// The last composer action sent and not yet acknowledged, so an early
+    /// `ready` can replay it. Cleared once the page echoes its `seq`.
+    pending_compose: Option<(u64, Value)>,
+    /// Permission requests from running CLIs waiting for the page's answer,
+    /// keyed by `chatId:requestId`.
+    permissions: std::collections::BTreeMap<String, PendingPermission>,
+    /// Tools the user allowed for this panel session ("本次会话允许"), by
+    /// project. Kept in memory: a new plugin instance asks again.
+    session_permissions: std::collections::BTreeMap<String, Vec<store::PermissionRule>>,
+}
+
+/// One `can_use_tool` request from a CLI, held until the user chooses an
+/// answer in the panel's permission dialog.
+#[derive(Clone, Debug)]
+struct PendingPermission {
+    project: String,
+    chat_id: String,
+    request_id: String,
+    tool_name: String,
+    input: Value,
+    suggestions: Option<Value>,
+    tool_use_id: String,
+}
+
+fn permission_key(chat_id: &str, request_id: &str) -> String {
+    format!("{chat_id}:{request_id}")
+}
+
+/// The two sides of one changed file, as the plugin read them.
+#[derive(Clone, Debug)]
+struct ChangeContent {
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// What a probe found for one agent. `installed` is `None` until the first
+/// probe reaches it, so the panel can say "checking…" instead of guessing.
+#[derive(Clone)]
+struct Detected {
+    id: &'static str,
+    installed: Option<bool>,
+    version: Option<String>,
+    models: Vec<String>,
+    /// The executable the probe found, when it differs from the registry's
+    /// default (an npm package can ship its launcher under an alias).
+    program: Option<String>,
+    /// A user-clicked refresh is running for this agent (the daily silent
+    /// sweep leaves it false).
+    refreshing: bool,
+    /// Why the host refused to run the agent's launcher, when it did. A
+    /// denied spawn is not "not installed": the program was approved once and
+    /// its file has since been replaced or removed (an npm reinstall does
+    /// exactly that), so the grant has to be re-confirmed instead.
+    denied: Option<String>,
+}
+
+/// One published-version listing in flight (`npm view` or `git ls-remote`).
+struct VersionRun {
+    id: &'static str,
+    child: host::Child,
+    ticks: u32,
+    stdout: String,
+    stderr: String,
+}
+
+/// A model-list response whose body is still being read.
+struct ModelFetch {
+    id: String,
+    status: u16,
+    stream: openidea_plugin::host::ResponseStream,
+    body: Vec<u8>,
+    ticks: u32,
+}
+
+/// One auxiliary title request in flight: the chat it names, the title the
+/// chat must still carry when the answer lands (a user rename wins), the
+/// deterministic fallback to apply when the request fails, and the body read
+/// on the job timer.
+struct TitleFetch {
+    project: String,
+    chat_id: String,
+    expected: String,
+    fallback: String,
+    dialect: String,
+    status: u16,
+    stream: openidea_plugin::host::ResponseStream,
+    body: Vec<u8>,
+    ticks: u32,
+}
+
+/// One-shot agent CLI output being drained: used for the auxiliary title run
+/// and the commit-message run, which share the line parser and reply extraction.
+struct CliRun {
+    child: host::Child,
+    dialect: agents::Dialect,
+    pending: String,
+    stderr: String,
+    text: String,
+    covered: usize,
+    final_text: Option<String>,
+    error: Option<String>,
+    ticks: u32,
+}
+
+impl CliRun {
+    /// Drains the child for a few polls and parses its output. Returns `true`
+    /// once the process exited, failed or exceeded `max_ticks`.
+    fn poll_until_done(&mut self, max_ticks: u32) -> bool {
+        self.ticks += 1;
+        let mut events = Vec::new();
+        let mut ended = false;
+        let mut poll_error: Option<String> = None;
+        for _ in 0..4 {
+            let chunk = match self.child.poll(64 << 10) {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    poll_error = Some(error.to_string());
+                    break;
+                }
+            };
+            if !chunk.stderr.is_empty() {
+                self.stderr.push_str(&chunk.stderr);
+                if self.stderr.len() > 16 << 10 {
+                    let mut keep = self.stderr.len() - (8 << 10);
+                    while !self.stderr.is_char_boundary(keep) {
+                        keep += 1;
+                    }
+                    self.stderr = self.stderr.split_off(keep);
+                }
+            }
+            if !chunk.stdout.is_empty() {
+                self.pending.push_str(&chunk.stdout);
+                let complete = match self.pending.rfind('\n') {
+                    Some(index) => index + 1,
+                    None => 0,
+                };
+                let rest = self.pending.split_off(complete);
+                let buffer = std::mem::replace(&mut self.pending, rest);
+                for line in buffer.split_inclusive('\n') {
+                    events.extend(parsers::parse_line(
+                        self.dialect,
+                        line.trim_end_matches(['\r', '\n']),
+                    ));
+                }
+                if self.pending.len() > 8 << 20 {
+                    self.pending.clear();
+                }
+            }
+            if chunk.status.is_some() {
+                ended = true;
+                break;
+            }
+            if chunk.stdout.is_empty() && chunk.stderr.is_empty() {
+                break;
+            }
+        }
+        for event in events {
+            self.apply_event(event);
+        }
+        if ended && !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            for event in parsers::parse_line(self.dialect, line.trim_end_matches(['\r', '\n'])) {
+                self.apply_event(event);
+            }
+        }
+        if let Some(error) = poll_error {
+            self.error = Some(error);
+            ended = true;
+        } else if !ended && self.ticks > max_ticks {
+            self.error = Some("The agent did not finish in time.".into());
+            let _ = self.child.kill();
+            ended = true;
+        }
+        ended
+    }
+
+    fn apply_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::Text(text) => self.text.push_str(&text),
+            AgentEvent::TextBlock(block) => {
+                let (rest, covered) = parsers::append_block(&self.text, self.covered, &block);
+                if !rest.is_empty() {
+                    self.text.push_str(&rest);
+                }
+                self.covered = covered;
+            }
+            AgentEvent::Done { final_text: Some(text) } => self.final_text = Some(text),
+            AgentEvent::Error(message) => self.error = Some(message),
+            _ => {}
+        }
+    }
+
+    /// The reply text: streamed/parsed text when present, else the final
+    /// whole-turn text a dialect reports only at exit.
+    fn reply(&self) -> String {
+        if !self.text.trim().is_empty() {
+            self.text.clone()
+        } else {
+            self.final_text.clone().unwrap_or_default()
+        }
+    }
+}
+
+/// One commit-message generation in flight: the agent CLI writing a message
+/// for the pending commit and the draft revision to write to.
+struct CommitRun {
+    cli: CliRun,
+    agent_label: String,
+    revision: u64,
+}
+
+/// A one-shot CLI title generation in flight: the chat it names and the
+/// deterministic fallback to apply when the agent returns nothing usable.
+struct TitleCliRun {
+    cli: CliRun,
+    project: String,
+    chat_id: String,
+    expected: String,
+    fallback: String,
+}
+
+/// A resolved provider alongside the dialect it will be used over. A gateway
+/// may serve several dialects, so "which provider" and "over which API" are
+/// separate answers: the first comes from the picker, the second from the
+/// agent's own format choice (or the provider's primary format).
+struct RouteProvider {
+    provider: store::Provider,
+    dialect: String,
+}
+
+impl AgentGui {
+    /// Loads the detection cache once. Stored results are shown immediately;
+    /// agents without a cached result stay "checking" until the background
+    /// probe reaches them.
+    fn ensure_detection(&mut self) {
+        if self.detected.is_some() {
+            return;
+        }
+        let cache = store::load_detection();
+        self.detected = Some(
+            agents::AGENTS
+                .iter()
+                .map(|a| {
+                    let hit = cache.agents.iter().find(|p| p.id == a.id);
+                    Detected {
+                        id: a.id,
+                        installed: hit.map(|p| p.installed),
+                        version: hit.and_then(|p| p.version.clone()),
+                        models: hit
+                            .map(|p| {
+                                // Older probes appended prose tokens from `--help`
+                                // (e.g. "session.", "e.g."): keep only real model ids
+                                // and the agent's own known list.
+                                p.models
+                                    .iter()
+                                    .filter(|m| {
+                                        is_model_id(m)
+                                            || a.known_models.contains(&m.as_str())
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                            .filter(|models: &Vec<String>| !models.is_empty())
+                            .unwrap_or_else(|| {
+                                a.known_models.iter().map(|m| (*m).to_string()).collect()
+                            }),
+                        program: hit.and_then(|p| p.program.clone()),
+                        refreshing: false,
+                        denied: None,
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    /// Queues a silent sweep when the cache is a day old, and also when the
+    /// registry has agents the cache does not mention (a CLI added since the
+    /// last sweep). The probe is a quick synchronous `--version` per agent,
+    /// one per timer tick, so it costs several short calls instead of a slow
+    /// polled crawl.
+    ///
+    /// Without the second case a newly registered agent (Pi, ZCode) stayed
+    /// `installed: None` — "checking…" — for the rest of the day: the fresh
+    /// cache made the sweep skip, so the agent was never probed and appeared
+    /// in the agent picker as if it were installed.
+    fn maybe_daily_probe(&mut self) {
+        self.ensure_detection();
+        let cache = store::load_detection();
+        let due = cache.at == 0 || now().saturating_sub(cache.at) >= VERSION_CACHE_TTL;
+        let missing: Vec<&'static str> = agents::AGENTS
+            .iter()
+            .filter(|a| !cache.agents.iter().any(|p| p.id == a.id))
+            .map(|a| a.id)
+            .collect();
+        if !due && missing.is_empty() {
+            return;
+        }
+        let ids: Vec<&'static str> = if due {
+            agents::AGENTS.iter().map(|a| a.id).collect()
+        } else {
+            missing
+        };
+        if due {
+            self.probe_sweep = true;
+        }
+        for id in ids {
+            if !self.probe_queue.contains(&id) {
+                self.probe_queue.push_back(id);
+            }
+        }
+        schedule_probe();
+    }
+
+    /// Queues a probe. `only` is one agent id, or `None` for every agent.
+    /// An explicit refresh shows "checking"; the daily sweep stays silent and
+    /// keeps the cached values visible. A probe waits for the next free tick
+    /// when a reply or install is active, so it never blocks one.
+    fn queue_probes(&mut self, only: Option<&str>, explicit: bool) {
+        self.ensure_detection();
+        let ids: Vec<&'static str> = match only {
+            Some(id) => agents::AGENTS
+                .iter()
+                .filter(|a| a.id == id)
+                .map(|a| a.id)
+                .collect(),
+            None => agents::AGENTS.iter().map(|a| a.id).collect(),
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(detected) = self.detected.as_mut() {
+            for entry in detected.iter_mut().filter(|d| ids.contains(&d.id)) {
+                if explicit {
+                    entry.refreshing = true;
+                }
+            }
+        }
+        for id in ids {
+            if self.probe_queue.contains(&id) {
+                continue;
+            }
+            // A clicked refresh jumps ahead of a silent daily sweep.
+            if explicit && only.is_some() {
+                self.probe_queue.push_front(id);
+            } else {
+                self.probe_queue.push_back(id);
+            }
+        }
+        schedule_probe();
+        self.push_agents(false);
+    }
+
+    fn probe_busy(&self) -> bool {
+        self.probe_sweep || !self.probe_queue.is_empty()
+    }
+
+    /// One tick of the probe queue: probes the next queued agent synchronously
+    /// (a single short `--version`), then keeps the timer going while work
+    /// remains. Running one agent per tick keeps every host call well under the
+    /// actor's budget even when a CLI is slow to start.
+    fn pump_probe_tick(&mut self) {
+        // Never compete with a reply or an install: check back a bit later
+        // rather than on every short tick.
+        if !self.runs.is_empty() || self.job.is_some() {
+            if !self.probe_queue.is_empty() || self.probe_sweep {
+                schedule_probe_later();
+            }
+            return;
+        }
+        let Some(id) = self.probe_queue.pop_front() else {
+            if self.probe_sweep {
+                self.probe_sweep = false;
+                self.save_detection_cache(true);
+            }
+            return;
+        };
+        self.probe_agent(id);
+        if !self.probe_queue.is_empty() {
+            schedule_probe();
+        } else if self.probe_sweep {
+            self.probe_sweep = false;
+            self.save_detection_cache(true);
+        }
+    }
+
+    /// Reports the current agents to the page.
+    fn push_agents(&mut self, _broadcast: bool) {
+        let agents = self.agents_json();
+        self.send_to_page(
+            &json!({ "op": "agents", "agents": agents, "detecting": self.probe_busy() }),
+        );
+    }
+
+    /// Probes one agent synchronously with `--version`. A program that answers
+    /// with a version is installed; a program that cannot be spawned (not on
+    /// PATH, or the process grant was not allowed) or that answers with no
+    /// version is treated as not installed. This is the quick "run the command
+    /// and read the version" check, done in one short host call.
+    fn probe_agent(&mut self, id: &'static str) {
+        let Some(agent) = agents::spec(id) else {
+            return;
+        };
+        // Try the remembered launcher first, then the registry's program and
+        // its npm-bin alias. The launcher that answers is kept for later runs.
+        let previous = self
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == id))
+            .and_then(|d| d.program.clone());
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(program) = previous {
+            candidates.push(program);
+        } else {
+            candidates.push(agent.program.to_owned());
+            if let Some(alt) = agent.alt_program {
+                candidates.push(alt.to_owned());
+            }
+        }
+        let args: Vec<String> = agent
+            .version_args
+            .iter()
+            .map(|a| (*a).to_string())
+            .collect();
+        // A refused spawn is a permission problem, not absence: remember it and
+        // report it instead of claiming the CLI is not installed. The host uses
+        // two shapes for it: `Denied` when the capability was never granted, and
+        // `Failed` naming the grant when it was confirmed while the program was
+        // absent (nothing pinned) or when the pinned file has since been
+        // replaced. Both are fixed in Settings › Plugins, never by reinstalling.
+        let mut denied: Option<String> = None;
+        for program in &candidates {
+            // A spawn error (missing from PATH, or a withheld process grant) or
+            // an empty answer both mean "not usable": try the next alias.
+            let out = match host::run_process(program, &args, None) {
+                Ok(out) => out,
+                Err(error) => {
+                    if grant_refusal(&error) {
+                        // Two refusals mean the launcher file itself is gone,
+                        // not merely replaced: the grant was confirmed while
+                        // the CLI was absent (nothing pinned), or the pinned
+                        // file was removed by an uninstall. In that case the
+                        // npm package decides whether this is a CLI awaiting
+                        // re-approval (installed, needs approval) or simply an
+                        // uninstalled agent back in the missing list. A pin
+                        // whose file still exists changed content (a reinstall
+                        // replaced it), so it always needs re-approval.
+                        let gone = grant_missing_pin(&error) || pinned_file_missing(&error);
+                        let present = !gone || agent_installed_via_npm(&agent);
+                        if present {
+                            denied.get_or_insert_with(|| {
+                                grant_refusal_probe(&agent, program, &error)
+                            });
+                        }
+                    }
+                    continue;
+                }
+            };
+            // Most CLIs print the version on stdout; one that announces it on
+            // stderr is still the installed launcher, so read either stream
+            // instead of probing a working CLI as missing on every sweep.
+            let version = first_line(&out.stdout);
+            let version = if version.is_empty() {
+                first_line(&out.stderr)
+            } else {
+                version
+            };
+            if version.is_empty() {
+                continue;
+            }
+            // A CLI that ships known models refines its list from `--help`; a
+            // failure there keeps the ones it already had.
+            let mut models = Vec::new();
+            if !agent.known_models.is_empty()
+                && let Ok(help) = host::run_process(program, &["--help".to_owned()], None)
+            {
+                models = merge_models(Vec::new(), &help.stdout);
+            }
+            self.finish_probe(id, true, Some(version), models, Some(program.clone()), None);
+            return;
+        }
+        // No launcher answered with a version: a denied grant is reported as
+        // such (the fix is re-confirming it), everything else as not installed.
+        self.finish_probe(id, false, None, Vec::new(), None, denied);
+    }
+
+    /// Records one agent's probe result.
+    fn finish_probe(
+        &mut self,
+        id: &'static str,
+        installed: bool,
+        version: Option<String>,
+        models: Vec<String>,
+        program: Option<String>,
+        denied: Option<String>,
+    ) {
+        let fallback = agents::spec(id)
+            .map(|a| {
+                a.known_models
+                    .iter()
+                    .map(|m| (*m).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let detected = self.detected.get_or_insert_with(Vec::new);
+        let entry = detected.iter_mut().find(|d| d.id == id);
+        let previous = entry.as_deref().cloned();
+        if let Some(entry) = entry {
+            entry.installed = Some(installed);
+            // A `--help` phase reports no version; it must keep the one the
+            // `--version` phase just found instead of wiping it.
+            entry.version = if installed {
+                version.or_else(|| previous.as_ref().and_then(|p| p.version.clone()))
+            } else {
+                None
+            };
+            // An npm alias only matters for the launcher the probe found.
+            entry.program =
+                program.or_else(|| previous.as_ref().and_then(|p| p.program.clone()));
+            if !models.is_empty() {
+                let mut merged = previous
+                    .map(|p| {
+                        p.models
+                            .into_iter()
+                            .filter(|m| is_model_id(m) || fallback.contains(m))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| fallback.clone());
+                if merged.is_empty() {
+                    merged = fallback;
+                }
+                for model in models {
+                    if !merged.contains(&model) {
+                        merged.push(model);
+                    }
+                }
+                entry.models = merged;
+            }
+            entry.refreshing = false;
+            entry.denied = if installed { None } else { denied };
+        }
+        self.save_detection_cache(false);
+        // Each per-agent result is reported as it lands; the sweep's caller
+        // pushes the final state below.
+        self.push_agents(false);
+    }
+
+    /// Persists the probe results. `complete` also stamps the sweep time, so
+    /// the daily refresh does not run again until tomorrow.
+    fn save_detection_cache(&mut self, complete: bool) {
+        let Some(detected) = self.detected.as_ref() else {
+            return;
+        };
+        let mut cache = store::load_detection();
+        cache.agents = detected
+            .iter()
+            .filter_map(|d| {
+                d.installed.map(|installed| store::AgentProbe {
+                    id: d.id.to_owned(),
+                    installed,
+                    version: d.version.clone(),
+                    models: d.models.clone(),
+                    program: d.program.clone(),
+                })
+            })
+            .collect();
+        if complete {
+            cache.at = now();
+        }
+        store::save_detection(&cache);
+    }
+
+    /// The project root, once. The panel is per window, so this is the
+    /// project whose chats are shown.
+    fn ensure_project(&mut self, ctx: &Invocation) -> Result<String, Error> {
+        if let Some(project) = &self.project {
+            return Ok(project.clone());
+        }
+        let project = ctx
+            .project()
+            .ok_or_else(|| Error::Invalid("open a project first".into()))?;
+        let root = project.root()?;
+        self.project = Some(root.clone());
+        Ok(root)
+    }
+
+    /// Records a chat in the project's list. The chat a turn belongs to is
+    /// normally the open one, but the panel's second window shows a chat of its
+    /// own: a turn there must not make that chat the main panel's open one.
+    fn record_chat(&mut self, chat: &Chat) {
+        let background = self.tabs.contains(&chat.id);
+        if let Some(state) = &mut self.state {
+            if background {
+                state.touch_meta(chat);
+            } else {
+                state.touch(chat);
+            }
+        }
+    }
+
+    /// Answers a tab with its conversation: the one it named, or a fresh chat.
+    /// A tab's chat is never the panel's `active` chat — only its list entry is
+    /// written — so filling a tab never changes the transcript the panel
+    /// restores on reopen. The chat itself waits in `background` so the pump
+    /// can write to it between polls.
+    ///
+    /// `tab` is the page's own tab id: it comes back in the answer, so the page
+    /// can put the chat in the tab that asked even when it has several open.
+    fn op_tab_chat(&mut self, msg: &Value) -> Result<(), Error> {
+        let project = self.project.clone().ok_or_else(|| Error::Invalid("no project".into()))?;
+        let tab = msg.get("tab").and_then(Value::as_str).unwrap_or_default();
+        let wanted = msg.get("id").and_then(Value::as_str).unwrap_or_default();
+        let mut chat = if !wanted.is_empty() {
+            // A tab may name a chat the history list showed: take it wherever it
+            // is (on screen, held for a turn, or in storage).
+            match self.take_chat(&project, wanted) {
+                Some(chat) => chat,
+                None => return Err(Error::NotFound(format!("chat {wanted}"))),
+            }
+        } else {
+            // The tab starts a fresh conversation, copying the picks the panel
+            // sent for it: its agent, permission, model and thinking level are
+            // the ones the composer showed, so a tab with its own model starts
+            // that way rather than on the defaults.
+            let state = self.ensure_state(&project);
+            let agent = msg
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|agent| agents::spec(agent).is_some())
+                .unwrap_or(&state.agent)
+                .to_owned();
+            let permission = msg
+                .get("permission")
+                .and_then(Value::as_str)
+                .unwrap_or(&state.permission)
+                .to_owned();
+            let mut chat = Chat::new(new_id("chat"), &agent, &permission);
+            chat.model = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            chat.thinking = msg
+                .get("thinking")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let _ = store::save_chat(&project, &mut chat);
+            // `touch_meta` writes only the list fields; it used to take a whole
+            // cloned transcript just to read title/time/count.
+            self.ensure_state(&project).touch_meta(&chat);
+            chat
+        };
+        self.tabs.insert(chat.id.clone());
+        // The tab's chat is not the panel's open one; it is kept with the
+        // background chats so the pump can write to it between polls. It is
+        // moved in first and serialized straight from there, so the reply does
+        // not need a second full copy of the transcript (a fresh chat is small,
+        // but a tab reopened on a long one is not).
+        let id = chat.id.clone();
+        if !self.runs.contains_key(&id) && settle_idle_chat(&mut chat) {
+            let _ = store::save_chat(&project, &mut chat);
+        }
+        self.background.insert(id.clone(), chat);
+        self.save_state(&project);
+        let chat = self.background.get(&id).expect("just inserted");
+        self.send_to_page(&json!({
+            "op": "tab-chat",
+            "tab": tab,
+            "chat": chat,
+        }));
+        Ok(())
+    }
+
+    /// Records which tab the panel is showing, so the chat the panel restores
+    /// on reopen is that tab's conversation. Only the `active` id moves; the
+    /// chat itself stays wherever it is (on screen, background or storage).
+    fn op_tab_focus(&mut self, id: &str) {
+        let Some(project) = self.project.clone() else { return };
+        if id.is_empty() {
+            return;
+        }
+        self.tabs.insert(id.to_owned());
+        let state = self.ensure_state(&project);
+        state.active = Some(id.to_owned());
+        self.save_state(&project);
+    }
+
+    /// Forgets a chat's tab. Nothing else changes: a turn it is running keeps
+    /// running (the panel's history list marks it), and the chat stays in the
+    /// list and in storage. Only the tab membership goes.
+    fn op_tab_close(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.tabs.remove(id);
+        // A chat held only so a tab's turn could keep writing is no longer
+        // needed once the tab is gone. Leaving it in `background` grew that map
+        // for the life of the plugin instance — every tab ever opened, with a
+        // whole transcript each. A turn still running is kept (it is in `runs`
+        // and the pump finishes it); one already idle is dropped.
+        if !self.runs.contains_key(id) {
+            self.background.remove(id);
+        }
+    }
+
+    fn ensure_state(&mut self, project: &str) -> &mut ProjectState {
+        if self.state.is_none() {
+            self.state = Some(store::load_state(project));
+        }
+        self.state.as_mut().expect("state just loaded")
+    }
+
+    fn ensure_chat(&mut self, project: &str) -> &mut Chat {
+        if self.chat.is_none() {
+            let state = self.ensure_state(project);
+            let id = state.active.clone();
+            self.chat = id.and_then(|id| store::load_chat(project, &id));
+        }
+        if self.chat.is_none() {
+            let state = self.ensure_state(project);
+            let mut chat = Chat::new(
+                new_id("chat"),
+                &state.agent.clone(),
+                &state.permission.clone(),
+            );
+            let _ = store::save_chat(project, &mut chat);
+            self.state.as_mut().unwrap().touch(&chat);
+            self.chat = Some(chat);
+        }
+        self.chat.as_mut().expect("chat just created")
+    }
+
+    fn save_state(&mut self, project: &str) {
+        if let Some(state) = &self.state {
+            let _ = store::save_state(project, state);
+        }
+    }
+
+    fn save_chat(&mut self, project: &str) {
+        if let Some(chat) = &mut self.chat {
+            let _ = store::save_chat(project, chat);
+        }
+    }
+
+    /// Replies to the page with the current project and conversation.
+    fn snapshot(&mut self, extra: Value) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let mut payload = store::state_json(&project, self.ensure_state(&project));
+        let object = payload.as_object_mut().expect("state is an object");
+        object.insert("op".into(), json!("snapshot"));
+        // The chat is serialized straight from the plugin's own copy rather than
+        // a clone of it: a snapshot goes out after every turn, and the clone was
+        // a second full transcript (up to 300 messages) per send.
+        let chat = self.ensure_chat(&project);
+        object.insert("chat".into(), serde_json::to_value(&*chat).unwrap_or(Value::Null));
+        self.ensure_detection();
+        object.insert("agents".into(), self.agents_json());
+        object.insert("detecting".into(), json!(self.probe_busy()));
+        object.insert("locale".into(), json!(detect_locale()));
+        object.insert("providerList".into(), store::providers_json());
+        // The panel's global toggles (not per project): the page shows them on
+        // the About section and mirrors them back with `set-notify`.
+        object.insert("notifyOnFinish".into(), json!(store::notify_on_finish()));
+        object.insert("commitConfig".into(), store::commit_config_json());
+        object.insert("systemAgentUi".into(), json!(self.system_agent_ui.unwrap_or(true)));
+        // The version cache is one storage record; reading it once for both
+        // fields keeps a snapshot from parsing the same JSON twice.
+        let (version_cache, version_errors) = store::version_cache_jsons();
+        object.insert("versionCache".into(), version_cache);
+        object.insert("versionErrors".into(), version_errors);
+        self.insert_run_fields(object);
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                object.insert(key, value);
+            }
+        }
+        let _ = host::post_view_message(VIEW, &payload.to_string());
+    }
+
+    /// The chat list and preferences without the transcript: the page asks for
+    /// this after a background turn moved the list, where sending the whole
+    /// conversation (up to a few MB) would be pure waste. The page marks it
+    /// `light` and keeps the transcript it already has.
+    fn state_snapshot(&mut self) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let mut payload = store::state_json(&project, self.ensure_state(&project));
+        let object = payload.as_object_mut().expect("state is an object");
+        object.insert("op".into(), json!("snapshot"));
+        object.insert("light".into(), json!(true));
+        object.insert("locale".into(), json!(detect_locale()));
+        object.insert("providerList".into(), store::providers_json());
+        object.insert("notifyOnFinish".into(), json!(store::notify_on_finish()));
+        object.insert("commitConfig".into(), store::commit_config_json());
+        object.insert("systemAgentUi".into(), json!(self.system_agent_ui.unwrap_or(true)));
+        let (version_cache, version_errors) = store::version_cache_jsons();
+        object.insert("versionCache".into(), version_cache);
+        object.insert("versionErrors".into(), version_errors);
+        self.insert_run_fields(object);
+        let _ = host::post_view_message(VIEW, &payload.to_string());
+    }
+
+    /// The per-run fields both snapshot shapes carry: which turns are in flight
+    /// and which chats have output streaming for them.
+    fn insert_run_fields(&self, object: &mut serde_json::Map<String, Value>) {
+        object.insert(
+            "running".into(),
+            json!(self.runs.values().map(|r| json!({
+                "chatId": r.chat_id,
+                "messageId": r.message_id,
+            })).collect::<Vec<_>>()),
+        );
+        // Which chats have a turn in flight. The page marks those in its list
+        // and can switch to any of them while they keep running.
+        object.insert("runningChats".into(), json!(self.runs.keys().collect::<Vec<_>>()));
+    }
+
+    /// The agents with what the panel needs to show them: label, whether the
+    /// CLI is installed, its version, its models and its setup command.
+    fn agents_json(&mut self) -> Value {
+        self.ensure_detection();
+        let detected = self.detected.as_ref().expect("detected just now");
+        json!(
+            agents::AGENTS
+                .iter()
+                .map(|a| {
+                    let probe = detected.iter().find(|p| p.id == a.id);
+                    json!({
+                        "id": a.id,
+                        "label": a.label,
+                        "program": a.program,
+                        "installed": probe.and_then(|p| p.installed),
+                        "checking": probe.is_some_and(|p| p.installed.is_none()),
+                        "refreshing": probe.is_some_and(|p| p.refreshing),
+                        // The host refused to run the launcher: the granted file is
+                        // gone or changed, so the panel asks for a re-approval
+                        // instead of offering an install.
+                        "denied": probe.and_then(|p| p.denied.clone()),
+                        "version": probe.and_then(|p| p.version.clone()),
+                        "models": probe.map(|p| p.models.clone()).unwrap_or_default(),
+                        "modelConfigured": a.model_flag == agents::ModelFlag::Configured,
+                        // A `Patch` agent (dsh) takes a model but lists no fixed
+                        // catalogue of its own, and a flag agent with
+                        // `model_custom` (Pi, ZCode) is the same: the panel
+                        // accepts a typed-in id instead of an empty picker.
+                        "modelCustom": a.model_flag == agents::ModelFlag::Patch || a.model_custom,
+                        // Only a `ProviderFile` agent takes a model *through* a
+                        // provider. None do now, so this stays false.
+                        "modelNeedsProvider": false,
+                        // The effort levels this CLI accepts; the composer offers
+                        // exactly these (empty: the agent names no fixed list).
+                        "thinkingLevels": a.thinking_levels,
+                        // How a chosen level travels, so the composer can tell a
+                        // fixed list apart from "takes no level at all".
+                        "thinkingDelivered": thinking_delivery_id(a.thinking),
+                        // The provider API dialects this CLI speaks, so the
+                        // panel offers only providers that would actually work
+                        // with it (Claude Code cannot parse an OpenAI payload).
+                        "providerFormats": a.provider_formats,
+                        "setupCommand": a.setup_command,
+                        "homepage": a.homepage,
+                        // A community/unofficial packaging (ZCode): the page
+                        // shows a note wherever the agent is managed, so the
+                        // user knows it is not the first-party build.
+                        "community": a.community,
+                        // The launcher the probe actually found (an npm alias),
+                        // so the panel shows the real command.
+                        "pathProgram": probe.and_then(|p| p.program.clone()),
+                        "managed": install::is_managed(a),
+                        "path": Value::Null,
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn send_to_page(&self, value: &Value) {
+        if let Err(error) = host::post_view_message(VIEW, &value.to_string()) {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot reach the page: {error}"),
+            );
+        }
+    }
+
+    /// Delivers a composer action from an IDE command (`send-selection`,
+    /// `send-file-path`). The action carries a fresh `seq` and is remembered as
+    /// pending until the page acknowledges it, so a command that runs while the
+    /// panel's frame is still mounting is not lost: `ready` replays the pending
+    /// action (see [`AgentGui::replay_pending_compose`]).
+    ///
+    /// The `seq` is the wall clock in milliseconds, kept strictly increasing
+    /// within this instance. A plain counter would reset to 0 when the host
+    /// rebuilds an idle instance (five minutes), and the still-open page — which
+    /// remembers the last `seq` it applied — would then treat a genuine new
+    /// action as a replayed duplicate and drop it. A clock never goes back, so
+    /// the page's `seq <= last` check stays correct across a rebuild too.
+    fn deliver_compose(&mut self, mut action: Value) {
+        let now = epoch_ms();
+        self.compose_seq = now.max(self.compose_seq + 1);
+        let seq = self.compose_seq;
+        if let Some(object) = action.as_object_mut() {
+            object.insert("seq".to_owned(), json!(seq));
+        }
+        self.send_to_page(&action);
+        self.pending_compose = Some((seq, action));
+    }
+
+    /// Re-sends the last unacknowledged composer action when the page asks for
+    /// its snapshot. The page ignores an action whose `seq` it already applied,
+    /// so replaying the same stamp cannot insert twice; a fresh page has seen
+    /// none, so it inserts once.
+    fn replay_pending_compose(&self) {
+        if let Some((_, action)) = &self.pending_compose {
+            self.send_to_page(action);
+        }
+    }
+
+    fn clear_compose_if(&mut self, seq: u64) {
+        if matches!(&self.pending_compose, Some((pending, _)) if *pending == seq) {
+            self.pending_compose = None;
+        }
+    }
+
+    // ------------------------------------------------------------ operations
+
+    fn op_send(&mut self, ctx: &Invocation, msg: &Value) -> Result<(), Error> {
+        let project = self.ensure_project(ctx)?;
+        let mut text = msg
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let incoming = incoming_attachments(msg);
+        if text.is_empty() && incoming.is_empty() {
+            return Ok(());
+        }
+        let mut attachment_errors = Vec::new();
+        let materialized = materialize_attachments(&incoming, &mut attachment_errors);
+        for error in &attachment_errors {
+            self.send_to_page(&json!({ "op": "toast", "level": "warning", "text": error }));
+        }
+        if text.is_empty() && materialized.is_empty() {
+            return Ok(());
+        }
+        let mut image_paths = Vec::new();
+        let mut file_paths = Vec::new();
+        for item in &materialized {
+            if item.image {
+                image_paths.push(item.path.clone());
+            } else {
+                file_paths.push(item.path.clone());
+            }
+        }
+        let mut reference_lines = Vec::new();
+        for (index, path) in image_paths.iter().enumerate() {
+            reference_lines.push(format!("[Image #{}: `{}`]", index + 1, path));
+        }
+        for (index, path) in file_paths.iter().enumerate() {
+            reference_lines.push(format!("[File #{}: `{}`]", index + 1, path));
+        }
+        let display_text = if reference_lines.is_empty() {
+            text.clone()
+        } else if text.is_empty() {
+            reference_lines.join("\n")
+        } else {
+            format!("{text}\n\n{}", reference_lines.join("\n"))
+        };
+        let attachment_note = if materialized.is_empty() {
+            String::new()
+        } else {
+            let mut note = String::from(
+                "The user attached the file(s) listed above to this message.",
+            );
+            if !image_paths.is_empty() {
+                note.push_str(" Use the Read tool to view the attached image(s) before answering.");
+            }
+            note
+        };
+        text = display_text;
+        // Which chat this turn belongs to (`chatId`), defaulting to the one on
+        // screen. Several chats may run a turn each: that is what lets the panel
+        // work on more than one conversation at a time.
+        let target_chat = msg
+            .get("chatId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(id) = target_chat.as_deref()
+            && self.runs.contains_key(id)
+        {
+            self.send_to_page(&json!({
+                "op": "toast",
+                "level": "warning",
+                "text": "That chat is still running. Stop it before sending another message.",
+            }));
+            return Ok(());
+        }
+
+        let agent_id = msg
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.ensure_state(&project).agent.clone());
+        let permission_id = msg
+            .get("permission")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.ensure_state(&project).permission.clone());
+        let thinking = msg
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.ensure_state(&project).thinking.clone())
+            .filter(|t| !t.is_empty());
+        let model = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.ensure_state(&project).models.get(&agent_id).cloned())
+            .filter(|m| !m.is_empty());
+        let Some(agent) = agents::spec(&agent_id) else {
+            return Err(Error::Invalid(format!("unknown agent {agent_id:?}")));
+        };
+        let permission = Permission::parse(&permission_id);
+
+        // Which provider answers this turn, as this CLI sees it (`None`: its own
+        // login). Each tab keeps its own choice, so the page names it; an empty
+        // or absent one falls back to the stored preference for this agent. The
+        // dialect travels beside it: a gateway serving several APIs is used over
+        // the format the user picked for this agent, or its primary one.
+        // It is the identity a native thread was created under; read before the
+        // chat is borrowed mutably below.
+        let provider_choice = msg
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        // The tab's format choice, falling back to the stored one so a turn sent
+        // without a tab (a background send, the IDE's own New Chat) keeps the
+        // dialect the user set.
+        let picked_format = msg
+            .get("apiFormat")
+            .and_then(Value::as_str)
+            .filter(|format| !format.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.state
+                    .as_ref()
+                    .and_then(|state| state.api_formats.get(agent.id).cloned())
+            });
+        let turn_provider = self.provider_with_id(agent.id, provider_choice, picked_format.as_deref());
+        let route_provider = turn_provider
+            .as_ref()
+            .map(|route| route.provider.id.clone());
+        // The turn's chat: the one named by the page (so a background chat can
+        // be continued), else the visible one.
+        let mut chat = match target_chat.as_deref() {
+            Some(id) => self
+                .take_chat(&project, id)
+                .ok_or_else(|| Error::NotFound(format!("chat {id}")))?,
+            None => {
+                // Take the open chat out of the panel instead of cloning a
+                // transcript of up to 300 messages just to add two entries.
+                self.ensure_chat(&project);
+                self.chat
+                    .take()
+                    .ok_or_else(|| Error::NotFound("the open chat".into()))?
+            }
+        };
+        // Editing a sent question rewrites the branch from that question on:
+        // drop the old message and everything after it before appending the
+        // edited turn. The native CLI session is dropped too, so a resumable
+        // agent answers the kept transcript plus the edited question instead
+        // of the branch it still remembers internally.
+        if let Some(rewrite_from) = msg
+            .get("rewriteFrom")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            match chat
+                .messages
+                .iter()
+                .position(|m| m.id == rewrite_from && m.role == "user")
+            {
+                Some(index) => {
+                    chat.messages.truncate(index);
+                    chat.native_session = None;
+                    chat.todos.clear();
+                    chat.subagents.clear();
+                }
+                None => {
+                    let id = chat.id.clone();
+                    if self.chat.is_none() {
+                        self.chat = Some(chat);
+                    } else {
+                        self.background.insert(id, chat);
+                    }
+                    return Err(Error::Invalid(format!(
+                        "message {rewrite_from:?} cannot be rewritten"
+                    )));
+                }
+            }
+        }
+        if !chat.messages.is_empty()
+            && (chat.agent != agent.id || chat.native_provider != route_provider)
+        {
+            // Switching agent or provider mid-conversation starts a fresh native
+            // session; the transcript stays visible. Codex makes this mandatory:
+            // `codex exec resume` aborts with "Cannot change this thread's model
+            // provider" when the route differs from the thread's, so the turn
+            // would die before the model ran. The transcript also has to travel
+            // in the prompt from here on, since the CLI no longer holds it.
+            chat.native_session = None;
+        }
+        chat.native_provider = route_provider;
+        chat.agent = agent.id.into();
+        chat.permission = permission.id().into();
+        chat.model = model.clone();
+        chat.updated = now();
+        // A fresh conversation starts as "New chat": the title is written by
+        // the AI (the configured provider's API, or the agent CLI once) as a
+        // one-sentence condensation of this first request. Only a truly empty
+        // conversation asks for one: once any message exists — or the chat
+        // already carries a title (generated or renamed) — a follow-up
+        // question must never call the title generator again.
+        let fresh_title = chat.messages.is_empty() && chat.title == "New chat";
+        let title_fallback = if fresh_title {
+            store::fallback_title(&text)
+        } else {
+            String::new()
+        };
+        let user = Message::user(new_id("msg"), text.clone());
+        let mut assistant = Message::assistant(new_id("msg"));
+        // Stamp the reply with the agent that writes it. The chat's own `agent`
+        // is what the *next* turn uses; switching it must not relabel replies
+        // that an earlier agent produced, so each message carries its author.
+        assistant.agent = agent.id.into();
+        chat.messages.push(user.clone());
+        chat.messages.push(assistant.clone());
+        let state = self.ensure_state(&project);
+        state.agent = agent.id.into();
+        state.permission = permission.id().into();
+        // The transcript is used below for the prompt and the run's ids; a full
+        // clone of it here was a second copy of up to 300 messages per send, so
+        // the live chat is borrowed until the run takes it.
+        self.record_chat(&chat);
+        self.save_state(&project);
+        let _ = store::save_chat(&project, &mut chat);
+        // The turn's chat is now owned by the run; the page shows it when it is
+        // the visible one, and lists it either way.
+        if self.chat.as_ref().is_none_or(|open| open.id == chat.id) {
+            self.chat = None;
+        }
+
+        // The prompt carries the recent turns so a CLI without session support
+        // still has context. Resuming agents get the bare message.
+        let mut resolved = with_chat_instruction(
+            agent.id,
+            permission,
+            resolve_prompt(&chat, &assistant.id, agent.native_history),
+        );
+        if !attachment_note.is_empty() {
+            resolved.push_str("\n\n");
+            resolved.push_str(&attachment_note);
+        }
+        // On Windows an npm-installed CLI is a `.cmd` batch file, and Rust
+        // refuses to pass an argument that contains a newline to one. Agents
+        // that take the message on argv therefore get it on one line; the
+        // stdin-based ones keep their formatting. The root arrives in IPC form
+        // (`D:/code/app`), so a backslash check would never fire here.
+        let windows = agents::is_windows_path(&project);
+        let flatten = windows && agents::windows_batch_launcher(agent);
+        let resolved = if flatten {
+            agents::one_line(&resolved)
+        } else {
+            resolved
+        };
+        let native = chat.native_session.clone();
+        let chat_id = chat.id.clone();
+        let chat_title = chat.title.clone();
+        // Every agent runs the executable the probe found, so an npm bin alias
+        // (codebuddy vs cbc) does not break the launch.
+        let detected_program = self
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == agent.id))
+            .and_then(|d| d.program.clone());
+        let program = detected_program.unwrap_or_else(|| agent.program.to_owned());
+        // dsh has no `--model` flag: a chosen model is written to a small patch
+        // overlay in the plugin's private directory and handed to the CLI with
+        // `--patch`. The same overlay inserts the stream tap, because dsh's own
+        // `--json` stream reports a step only once it commits — a minute-long
+        // step printed nothing until it finished. The overlay keeps the
+        // profile's current provider, read from this same launcher, and carries
+        // the chosen thinking level beside the model. A failure to read or write
+        // is not fatal — the run falls back to dsh's own configured model and to
+        // its coarser output. The file is named after this turn's message, so two
+        // dsh turns running at once cannot overwrite each other's overlay.
+        let patch_path = if agent.model_flag == agents::ModelFlag::Patch {
+            // The level travels dsh's way (`off` for "off"), resolved the same
+            // way `args` would have resolved a flag for another CLI.
+            let effort = agents::resolve_thinking(agent, thinking.as_deref());
+            self.write_dsh_turn_patch(&program, model.as_deref(), effort, &assistant.id)
+        } else {
+            None
+        };
+        // Codex reads its endpoint from config.toml, never from `OPENAI_BASE_URL`
+        // (measured: with that variable set it still called api.openai.com and
+        // timed out). The endpoint therefore travels as a `-c` override naming
+        // the environment variable the key is in — a chosen provider only, since
+        // without one the CLI's own login is the right route. `wire_api` follows
+        // the dialect this turn resolved, so a gateway can be reached over
+        // Responses or chat completions per the user's format choice.
+        let route = turn_provider.as_ref().map(|route| agents::RouteOverrides {
+            base_url: agents::base_url_for(agent, &route.provider.base_url),
+            key_env: agent.env_keys.0,
+            wire_api: agents::wire_api_for(&route.dialect),
+        });
+        // The launch is built afresh for the retry below, so both attempts run
+        // the same program with the same provider environment.
+        let stream_input = agent.id == "claude";
+        let build = |prompt: &str| {
+            let (args, stdin_prompt) = agents::args(
+                agent,
+                permission,
+                native.as_deref(),
+                model.as_deref(),
+                thinking.as_deref(),
+                patch_path.as_deref(),
+                route.as_ref(),
+                if stream_input {
+                    Prompt::StreamJson(prompt)
+                } else {
+                    Prompt::Arg(prompt)
+                },
+            );
+            let mut cmd = Command::new(&program).args(args);
+            cmd = self.apply_provider_env(
+                cmd,
+                agent,
+                model.as_deref(),
+                turn_provider.as_ref(),
+            );
+            (cmd, stdin_prompt)
+        };
+        let (cmd, mut stdin_prompt) = build(&resolved);
+        // The text actually handed to the CLI: the retry swaps in a flattened
+        // copy, and a stdin prompt must carry that same copy.
+        let mut sent = resolved.clone();
+        let child = match host::start(&cmd, ctx.project().as_ref()) {
+            Ok(child) => child,
+            // The host only rejects a `.cmd` argument after `cmd.exe` refused
+            // it, so the OS is known to be Windows here even if the path
+            // sniff above missed. Flattening the prompt and retrying once
+            // keeps a turn alive instead of failing on a technicality.
+            Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
+                sent = agents::one_line(&resolved);
+                let (retry_cmd, retry_stdin) = build(&sent);
+                stdin_prompt = retry_stdin;
+                match host::start(&retry_cmd, ctx.project().as_ref()) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        if self.tabs.contains(&chat.id) {
+                            self.background.insert(chat.id.clone(), chat);
+                        } else {
+                            self.chat = Some(chat);
+                        }
+                        return self.fail_turn(agent, &project, &assistant.id, &error);
+                    }
+                }
+            }
+            Err(error) => {
+                if self.tabs.contains(&chat.id) {
+                    self.background.insert(chat.id.clone(), chat);
+                } else {
+                    self.chat = Some(chat);
+                }
+                return self.fail_turn(agent, &project, &assistant.id, &error);
+            }
+        };
+        if stdin_prompt {
+            if stream_input {
+                // Claude Code's stream-json control protocol: initialize, then
+                // one user message. Stdin stays open so `can_use_tool` control
+                // requests can be answered while the turn runs; it closes when
+                // the turn's result arrives.
+                let init = json!({
+                    "type": "control_request",
+                    "request_id": "req_init",
+                    "request": { "subtype": "initialize" },
+                });
+                let user = json!({
+                    "type": "user",
+                    "uuid": new_uuid(),
+                    "session_id": "",
+                    "parent_tool_use_id": Value::Null,
+                    "origin": { "kind": "human" },
+                    "message": {
+                        "role": "user",
+                        "content": [{ "type": "text", "text": sent }],
+                    },
+                });
+                let _ = child.write(&format!("{init}\n{user}\n"));
+            } else {
+                // A CLI that exits before reading (a bad flag, a missing login)
+                // closes the pipe; that must not abandon the turn before its
+                // output is read. The pump reports the exit and its stderr.
+                let _ = child.write(&sent).and_then(|()| child.close_stdin());
+            }
+        }
+        self.runs.insert(
+            chat_id.clone(),
+            Run {
+                project: project.clone(),
+                chat_id: chat_id.clone(),
+                message_id: assistant.id.clone(),
+                child,
+                dialect: agent.dialect,
+                pending: String::new(),
+                stderr: String::new(),
+                session: native,
+                text_covered: 0,
+                thinking_covered: 0,
+                checkpoint: (0, 0),
+                stderr_pending: String::new(),
+                rewound: false,
+                usage: store::TurnUsage::default(),
+                usage_window: self.context_window_for(model.as_deref(), turn_provider.as_ref()),
+                started_at: epoch_ms(),
+                tool_group: 0,
+                text_since_tool: 0,
+                saved_at: 0,
+                saved_len: 0,
+                output_started_at: None,
+                output_last_at: 0,
+                decode_ms: 0,
+                ttft_ms: 0,
+                stream_input,
+                permission,
+            },
+        );
+        // The transcript being pumped lives with the run; the page reads it
+        // from `chat` when it is the visible one. A turn in one of the panel's
+        // extra tabs belongs to that tab: it is kept with the background chats
+        // so the panel's first tab keeps its own conversation.
+        if self.tabs.contains(&chat_id) {
+            self.background.insert(chat_id.clone(), chat);
+        } else {
+            self.chat = Some(chat);
+        }
+        self.send_to_page(&json!({
+            "op": "accepted",
+            "chatId": chat_id,
+            "userId": user.id,
+            "messageId": assistant.id,
+            "agent": agent.id,
+            "permission": permission.id(),
+            // The conversation's current title ("New chat" until the AI title
+            // arrives as a separate `title` event).
+            "title": chat_title,
+        }));
+        // A fresh conversation's title is written by the AI: a small request to
+        // the turn's configured provider when there is one, otherwise a one-shot
+        // run of the turn's agent CLI (so a CLI login works too). A failed or
+        // empty result falls back to the deterministic short title.
+        schedule_poll();
+        if fresh_title {
+            let mut title_started = false;
+            if self.title_fetch.is_none() && self.title_cli.is_none() {
+                if let Some(route) = turn_provider.as_ref() {
+                    let title_model = model.clone().or_else(|| {
+                        route
+                            .provider
+                            .models
+                            .iter()
+                            .find(|entry| entry.enabled)
+                            .map(|entry| entry.name.clone())
+                    });
+                    if let Some(title_model) = title_model {
+                        title_started = self.start_title_fetch(
+                            &project,
+                            &chat_id,
+                            "New chat",
+                            &title_fallback,
+                            &text,
+                            route,
+                            &title_model,
+                        );
+                    }
+                }
+                if !title_started {
+                    title_started = self.start_title_cli(
+                        ctx,
+                        &project,
+                        &chat_id,
+                        "New chat",
+                        &title_fallback,
+                        &text,
+                        agent,
+                        &program,
+                        model.as_deref(),
+                        turn_provider.as_ref(),
+                    );
+                }
+            }
+            if !title_started && !title_fallback.is_empty() {
+                self.apply_generated_title(&project, &chat_id, "New chat", &title_fallback);
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads a chat for a turn: the visible one, one held for a background run,
+/// or one read from storage. Taking the visible chat out of `self.chat` lets a
+/// turn run for a chat that is not on screen.
+    fn take_chat(&mut self, project: &str, id: &str) -> Option<Chat> {
+        // Only the matching chat is taken. Taking the visible one and dropping
+        // it on a mismatch (which `if let Some(chat) = self.chat.take() &&
+        // chat.id == id` did) threw away the transcript the panel was showing
+        // whenever a turn belonged to another chat — the second window's turn
+        // made the main panel's conversation disappear.
+        if self.chat.as_ref().is_some_and(|open| open.id == id) {
+            return self.chat.take();
+        }
+        if let Some(chat) = self.background.remove(id) {
+            return Some(chat);
+        }
+        store::load_chat(project, id)
+    }
+
+    /// Returns a chat to the panel: on screen if it is the open one, else kept
+    /// for its running turn (or dropped when it has nothing to add).
+    fn restore_chat(&mut self, chat: Chat) {
+        if self.chat.as_ref().is_some_and(|open| open.id == chat.id) || self.chat.is_none() {
+            self.chat = Some(chat);
+        } else if self.runs.contains_key(&chat.id) {
+            self.background.insert(chat.id.clone(), chat);
+        }
+    }
+
+    fn op_cancel(&mut self) {
+        // A cancel without a chat id means "the conversation on screen". It used
+        // to take `self.runs.keys().next()` — the lowest chat id in BTreeMap
+        // order, i.e. an arbitrary chat — so with two turns running, stopping
+        // from the composer could kill the one in another tab.
+        let visible = self.chat.as_ref().map(|chat| chat.id.clone());
+        let chat_id = visible
+            .filter(|id| self.runs.contains_key(id))
+            .or_else(|| self.runs.keys().next().cloned());
+        let Some(chat_id) = chat_id else { return };
+        self.op_cancel_chat(&chat_id);
+    }
+
+    fn op_cancel_chat(&mut self, chat_id: &str) {
+        let Some(run) = self.runs.get(chat_id) else { return };
+        let _ = run.child.kill();
+        let (project, chat_id, message_id) = (
+            run.project.clone(),
+            run.chat_id.clone(),
+            run.message_id.clone(),
+        );
+        self.finish_run(
+            &project,
+            &chat_id,
+            &message_id,
+            "cancelled",
+            "Stopped.",
+            true,
+        );
+    }
+
+    /// Whether a project or session rule already allows this tool call. Only
+    /// allow rules are stored; anything unmatched asks the user again.
+    fn stored_permission(&self, project: &str, tool: &str, input: &Value) -> Option<bool> {
+        if store::load_permission_rules(project)
+            .iter()
+            .any(|rule| permission_rule_matches(rule, tool, input))
+        {
+            return Some(true);
+        }
+        if self
+            .session_permissions
+            .get(project)
+            .is_some_and(|rules| rules.iter().any(|rule| permission_rule_matches(rule, tool, input)))
+        {
+            return Some(true);
+        }
+        None
+    }
+
+    /// Answers a CLI's permission request from the panel's dialog. Writes the
+    /// `control_response` back to the running child and remembers session or
+    /// project rules when the user picked one of those scopes. A `permission`
+    /// named beside the answer is the dialog's switch to a higher mode, which
+    /// applies to the running turn and later turns as well as this answer.
+    fn op_permission_response(
+        &mut self,
+        chat_id: &str,
+        request_id: &str,
+        decision: &str,
+        permission: Option<&str>,
+    ) {
+        let key = permission_key(chat_id, request_id);
+        let Some(pending) = self.permissions.remove(&key) else {
+            return;
+        };
+        if let Some(mode) = permission {
+            self.raise_run_permission(&pending, Permission::parse(mode));
+        }
+        let allow = matches!(decision, "allow-once" | "allow-session" | "allow-project");
+        let rules =
+            permission_rules_from_suggestions(&pending.tool_name, pending.suggestions.as_ref());
+        if decision == "allow-session" {
+            let entry = self
+                .session_permissions
+                .entry(pending.project.clone())
+                .or_default();
+            merge_permission_rules(entry, &rules);
+        } else if decision == "allow-project" {
+            let mut saved = store::load_permission_rules(&pending.project);
+            merge_permission_rules(&mut saved, &rules);
+            if let Err(error) = store::save_permission_rules(&pending.project, &saved) {
+                self.send_to_page(&json!({
+                    "op": "toast",
+                    "level": "warning",
+                    "text": format!("Could not save the project permission: {error}"),
+                }));
+            }
+        }
+        let result = permission_result(allow, decision, &pending, &rules);
+        if let Some(run) = self.runs.get(&pending.chat_id) {
+            write_control_response(&run.child, &pending.request_id, &result);
+        }
+    }
+
+    /// Raises the permission mode of a running turn from the permission
+    /// dialog. Only a higher mode is accepted. The running Claude Code turn is
+    /// told to switch with `set_permission_mode`, the stored chat and project
+    /// preference follow the new mode, and Full makes the turn approve every
+    /// later request itself.
+    fn raise_run_permission(&mut self, pending: &PendingPermission, permission: Permission) {
+        let Some(current) = self.runs.get(&pending.chat_id).map(|run| run.permission) else {
+            return;
+        };
+        if permission.rank() <= current.rank() {
+            return;
+        }
+        {
+            let state = self.ensure_state(&pending.project);
+            state.permission = permission.id().into();
+        }
+        self.save_state(&pending.project);
+        let visible_match = self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.id == pending.chat_id);
+        if visible_match {
+            if let Some(chat) = self.chat.as_mut() {
+                chat.permission = permission.id().into();
+            }
+        } else if let Some(chat) = self.background.get_mut(&pending.chat_id) {
+            chat.permission = permission.id().into();
+        }
+        if let Some(run) = self.runs.get_mut(&pending.chat_id) {
+            run.permission = permission;
+            if run.stream_input && run.dialect == agents::Dialect::Claude {
+                write_set_permission_mode(&run.child, permission);
+            }
+        }
+    }
+
+    fn finish_run(
+        &mut self,
+        project: &str,
+        chat_id: &str,
+        message_id: &str,
+        status: &str,
+        error: &str,
+        notify: bool,
+    ) {
+        let Some(run) = self.runs.remove(chat_id) else { return };
+        // stderr is reported in the chat, not in a terminal: drop the colour
+        // codes a CLI writes when it assumes a TTY (a launcher paints its
+        // "not logged in" line red, which would otherwise reach the page as
+        // `\x1b[31m…`).
+        let stderr = parsers::strip_ansi(run.stderr.trim()).trim().to_owned();
+        // A failed or empty turn shows what the program said on stderr; a
+        // successful one keeps it out of the transcript.
+        let mut detail = if !error.is_empty() {
+            error.to_owned()
+        } else if status != "done" && !stderr.is_empty() {
+            stderr.clone()
+        } else {
+            String::new()
+        };
+        let mut final_status = status.to_owned();
+        let mut settled_subagents = false;
+        // The chat the turn belongs to, wherever it is: on screen, held for a
+        // background run, or only in storage (a chat that was switched away
+        // from while its turn ran).
+        let mut owned = self.take_chat(project, chat_id);
+        if let Some(chat) = owned.as_mut() {
+            if let Some(message) = chat.messages.iter_mut().find(|m| m.id == message_id) {
+                // "Finished without a word" is a failure, not a reply: the CLI
+                // usually said why on stderr.
+                let empty_reply = message.text.trim().is_empty() && message.tools.is_empty();
+                if status == "done" && empty_reply && !stderr.is_empty() {
+                    final_status = "error".into();
+                    // The reason was only on stderr: surface it, or the turn
+                    // shows as failed with no explanation.
+                    detail = stderr.clone();
+                }
+                // A model error from Claude Code is a route problem dressed up
+                // as a bad model id; explain the checks that actually fix it.
+                if final_status == "error"
+                    && let Some(agent) = agents::spec(&chat.agent)
+                {
+                    if let Some(explained) = explain_model_error(agent, &format!("{detail}\n{stderr}")) {
+                        detail = explained;
+                    } else if let Some(explained) =
+                        explain_login_error(agent, &format!("{detail}\n{stderr}"))
+                    {
+                        detail = explained;
+                    }
+                }
+                message.status = final_status.clone();
+                message.error = detail.clone();
+                // A turn that is over has no call still running. A CLI that
+                // exits mid-call never sends its `tool_result`, and a stopped
+                // turn stops before the result arrives, so those calls would be
+                // stored as `running` and spin forever on the next reload. Mark
+                // them finished here, at the one place every end of turn goes
+                // through, instead of leaving it to the page to paper over.
+                for tool in &mut message.tools {
+                    if tool.status == "running" {
+                        tool.status = if final_status == "error" { "error" } else { "completed" }.into();
+                    }
+                }
+                // The turn is over: freeze the clock. The window was fixed when
+                // the turn started (or named by the CLI as it ran).
+                if let Some(mut usage) = message.usage {
+                    usage.elapsed_ms = usage
+                        .elapsed_ms
+                        .max(epoch_ms().saturating_sub(run.started_at));
+                    message.usage = Some(usage);
+                }
+                message.trim();
+            }
+            chat.updated = now();
+            // A one-shot CLI turn is over: no child process can still report a
+            // subagent finishing, so close any row a CLI left running.
+            settled_subagents = activity::settle_running_subagents(
+                &mut chat.subagents,
+                final_status == "error",
+            );
+            // The list entry only needs four fields, so it is recorded from the
+            // live chat instead of a full clone of the transcript (up to 300
+            // messages) per finished turn.
+            self.record_chat(chat);
+        }
+        // Save before restoring: the chat then has the turn's final state wherever
+        // the panel shows it from.
+        let mut usage_json = None;
+        let mut subagents_json = None;
+        if let Some(chat) = owned.as_mut() {
+            let _ = store::save_chat(project, chat);
+            usage_json = chat
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .and_then(|message| message.usage)
+                .map(|usage| json!(usage));
+            if settled_subagents {
+                subagents_json = Some(json!(&chat.subagents));
+            }
+        }
+        let chat_title = owned.as_ref().map(|chat| chat.title.clone()).unwrap_or_default();
+        if let Some(chat) = owned {
+            self.restore_chat(chat);
+        }
+        self.save_state(project);
+        // A finished turn cannot answer a permission dialog any more: drop its
+        // pending requests and close any dialog still showing one.
+        let stale: Vec<String> = self
+            .permissions
+            .iter()
+            .filter(|(_, pending)| pending.chat_id == chat_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !stale.is_empty() {
+            for key in stale {
+                self.permissions.remove(&key);
+            }
+            self.send_to_page(&json!({ "op": "permission-cancel", "chatId": chat_id }));
+        }
+        let mut done = json!({
+            "op": "done",
+            "chatId": chat_id,
+            "messageId": message_id,
+            "status": final_status,
+            "error": detail,
+            "title": chat_title,
+        });
+        if let Some(usage) = usage_json {
+            done["usage"] = usage;
+        }
+        if let Some(subagents) = subagents_json {
+            done["subagents"] = subagents;
+        }
+        self.send_to_page(&done);
+        // The host notification is the panel's own preference (Settings › About,
+        // on by default). A disabled preference silences the "finished" nudge
+        // only; an internal poll error (`notify: false`) already suppresses its
+        // own notification and is unaffected.
+        if notify && store::notify_on_finish() {
+            let title = match final_status.as_str() {
+                "error" => "Agent failed",
+                "cancelled" => "Agent stopped",
+                _ => "Agent finished",
+            };
+            host::notify(
+                NotificationLevel::Info,
+                title,
+                &if chat_title.is_empty() {
+                    final_status.clone()
+                } else {
+                    format!("{chat_title}: {final_status}")
+                },
+            );
+        }
+        // A turn that ended while another chat still runs keeps the pump going.
+        if self.runs.is_empty() {
+            host::cancel_schedule(POLL_TIMER);
+        }
+    }
+
+    /// One wake per running chat: drain each child, forward its events, save,
+    /// and schedule the next wake while any turn remains.
+    fn pump(&mut self) {
+        let ids: Vec<String> = self.runs.keys().cloned().collect();
+        for id in ids {
+            self.pump_chat(&id);
+        }
+        if !self.runs.is_empty() {
+            schedule_poll();
+        }
+    }
+
+    /// The chat a run is writing to: the visible one, one held for a background
+    /// turn, or one loaded from storage. Left in `self.chat`/`self.background`
+    /// while the run keeps its own cursor (dialect buffers, usage) in `Run`.
+    fn pump_chat(&mut self, chat_id: &str) {
+        let Some(mut run) = self.runs.remove(chat_id) else {
+            return;
+        };
+        let project = run.project.clone();
+        // The transcript this turn writes to, taken out of the panel for the
+        // duration so `self` stays free for saving and messages.
+        let Some(mut chat) = self.take_chat(&project, chat_id) else {
+            // The chat was deleted mid-run: stop quietly.
+            let _ = run.child.kill();
+            return;
+        };
+        let mut events: Vec<AgentEvent> = Vec::new();
+        let mut ended = false;
+        for _ in 0..MAX_POLLS_PER_WAKE {
+            let chunk = match run.child.poll(MAX_POLL_BYTES) {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let message_id = run.message_id.clone();
+                    self.runs.insert(chat_id.to_owned(), run);
+                    self.restore_chat(chat);
+                    self.finish_run(
+                        &project,
+                        chat_id,
+                        &message_id,
+                        "error",
+                        &error.to_string(),
+                        false,
+                    );
+                    return;
+                }
+            };
+            // stderr carries two different things: ordinary diagnostics, kept
+            // for the turn's error detail, and the dsh stream tap's delta lines
+            // (see `agents::DSH_STREAM_TAP_JS`). The tap's lines are parsed into
+            // events here — before stdout, because within one poll a step's
+            // deltas are written throughout the step while its committed block
+            // lands at the end, so delta-before-block is the true order. They
+            // are also removed from `run.stderr`, which is shown to the reader
+            // as the turn's error text.
+            if !chunk.stderr.is_empty() {
+                run.stderr_pending.push_str(&chunk.stderr);
+                let complete = match run.stderr_pending.rfind('\n') {
+                    Some(index) => index + 1,
+                    None => 0,
+                };
+                let rest = run.stderr_pending.split_off(complete);
+                let buffer = std::mem::replace(&mut run.stderr_pending, rest);
+                for line in buffer.split_inclusive('\n') {
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if line.starts_with(agents::DSH_TAP_MARKER) {
+                        events.extend(parsers::parse_tap_line(line));
+                    } else if !line.is_empty() {
+                        run.stderr.push_str(line);
+                        run.stderr.push('\n');
+                    }
+                }
+            }
+            if run.stderr.len() > 64 << 10 {
+                // Cut to a char boundary: a CLI that writes multibyte stderr
+                // (Chinese errors, box drawing) would otherwise panic here, and
+                // the crate is built with `panic = "abort"` — one such line kills
+                // the whole plugin. The install path guards this the same way.
+                let mut keep = run.stderr.len() - (32 << 10);
+                while !run.stderr.is_char_boundary(keep) {
+                    keep += 1;
+                }
+                run.stderr = run.stderr.split_off(keep);
+            }
+            if !chunk.stdout.is_empty() {
+                run.pending.push_str(&chunk.stdout);
+                // A dialect that prints one document for the whole turn cannot
+                // be read line by line: pretty-printed JSON has no line that
+                // parses alone, so every line would be dropped and the turn
+                // would end empty. Buffer it and parse on exit instead.
+                if !parsers::frames_whole_document(run.dialect) {
+                    // Split the whole buffer once instead of `drain(..=index)` per
+                    // line: each drain shifted the rest of the buffer, so a chunk
+                    // holding N lines cost O(N × chunk). Only the tail after the
+                    // last newline is kept for the next poll.
+                    let complete = match run.pending.rfind('\n') {
+                        Some(index) => index + 1,
+                        None => 0,
+                    };
+                    let rest = run.pending.split_off(complete);
+                    let buffer = std::mem::replace(&mut run.pending, rest);
+                    for line in buffer.split_inclusive('\n') {
+                        events.extend(parsers::parse_line(
+                            run.dialect,
+                            line.trim_end_matches(['\r', '\n']),
+                        ));
+                    }
+                }
+                // A very long single line (a minified JSON blob) is cut so
+                // memory stays bounded; CLIs send newline-delimited events.
+                if run.pending.len() > 8 << 20 {
+                    run.pending.clear();
+                }
+            }
+            if chunk.status.is_some() {
+                ended = true;
+                break;
+            }
+            if chunk.stdout.is_empty() && chunk.stderr.is_empty() {
+                break;
+            }
+        }
+        // A whole-document dialect parses only once the process has exited: its
+        // buffer holds a half-written JSON object until then, so parsing earlier
+        // would consume it and throw it away, leaving the exit pass with nothing.
+        if parsers::frames_whole_document(run.dialect) {
+            if ended {
+                let text = std::mem::take(&mut run.pending);
+                events.extend(parsers::parse_whole_document(run.dialect, &text));
+            }
+        } else if !run.pending.is_empty() {
+            let line = std::mem::take(&mut run.pending);
+            events.extend(parsers::parse_line(
+                run.dialect,
+                line.trim_end_matches(['\r', '\n']),
+            ));
+        }
+        // A last stderr line without its newline: a tap delta the process never
+        // finished writing is still real text, and a diagnostic without a
+        // trailing newline is the usual shape of a CLI's final error line, so
+        // it must reach the turn's error detail either way.
+        if !run.stderr_pending.is_empty() {
+            let line = std::mem::take(&mut run.stderr_pending);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.starts_with(agents::DSH_TAP_MARKER) {
+                events.extend(parsers::parse_tap_line(line));
+            } else if !line.is_empty() {
+                run.stderr.push_str(line);
+            }
+        }
+
+        let (project, chat_id, message_id) = (
+            run.project.clone(),
+            run.chat_id.clone(),
+            run.message_id.clone(),
+        );
+        let mut session = run.session.clone();
+        let mut error: Option<String> = None;
+        let mut final_text: Option<String> = None;
+        let mut delta_events = Vec::new();
+        let mut tool_events = Vec::new();
+        let mut change_events = Vec::new();
+        let mut usage_touched = false;
+        // The chat's task list and subagent list, updated from the events of
+        // this batch and written back to the chat once the message borrow ends.
+        let mut todos = chat.todos.clone();
+        let mut subagents = chat.subagents.clone();
+        let mut activity_changed = activity::Changed::default();
+
+        let Some(message) = chat.messages.iter_mut().find(|m| m.id == message_id) else {
+            self.runs.insert(chat_id.to_owned(), run);
+            self.restore_chat(chat);
+            return;
+        };
+        let poll_at = epoch_ms();
+        for event in events {
+            match event {
+                AgentEvent::Text(text) => {
+                    message.text.push_str(&text);
+                    push_segment(&mut message.segments, "text", &text);
+                    delta_events.push(json!({ "kind": "text", "text": text }));
+                    if !text.is_empty() {
+                        run.note_output(poll_at);
+                    }
+                    run.text_since_tool += text.chars().filter(|c| !c.is_whitespace()).count();
+                }
+                // A whole assistant block repeats the deltas already appended
+                // (Claude Code sends the reply twice with
+                // --include-partial-messages). Add only the part the deltas
+                // did not cover, so the reply is not rendered twice.
+                AgentEvent::TextBlock(block) => {
+                    let rest =
+                        parsers::append_block(&message.text, run.text_covered, &block);
+                    if !rest.0.is_empty() {
+                        message.text.push_str(&rest.0);
+                        push_segment(&mut message.segments, "text", &rest.0);
+                        delta_events.push(json!({ "kind": "text", "text": rest.0 }));
+                        run.note_output(poll_at);
+                        run.text_since_tool +=
+                            rest.0.chars().filter(|c| !c.is_whitespace()).count();
+                    }
+                    run.text_covered = rest.1;
+                }
+                AgentEvent::Thinking(text) => {
+                    message.thinking.push_str(&text);
+                    push_segment(&mut message.segments, "thinking", &text);
+                    delta_events.push(json!({ "kind": "thinking", "text": text }));
+                    if !text.is_empty() {
+                        run.note_output(poll_at);
+                    }
+                }
+                // A whole reasoning block whose deltas already arrived (dsh's
+                // committed `thinking` projection after the stream tap). Same
+                // overlap rule as the reply text.
+                AgentEvent::ThinkingBlock(block) => {
+                    let (text, covered) = parsers::append_block(
+                        &message.thinking,
+                        run.thinking_covered,
+                        &block,
+                    );
+                    if !text.is_empty() {
+                        message.thinking.push_str(&text);
+                        push_segment(&mut message.segments, "thinking", &text);
+                        delta_events.push(json!({ "kind": "thinking", "text": text }));
+                        run.note_output(poll_at);
+                    }
+                    run.thinking_covered = covered;
+                }
+                // A new model attempt: remember where the reply and reasoning
+                // stand, so a retry can drop what the abandoned attempt wrote.
+                AgentEvent::Segment => {
+                    run.checkpoint = (message.text.len(), message.thinking.len());
+                }
+                // The attempt was thrown away (a retried request). Truncate back
+                // to the checkpoint; the retry then continues from there instead
+                // of behind a sentence the model never said.
+                AgentEvent::Rewind => {
+                    let (text_len, thinking_len) = run.checkpoint;
+                    if rewind_text(&mut message.text, &mut run.text_covered, text_len) {
+                        run.rewound = true;
+                    }
+                    rewind_text(&mut message.thinking, &mut run.thinking_covered, thinking_len);
+                    // Drop the segment tails the abandoned attempt wrote, so the
+                    // panel's block list matches the text it now holds.
+                    rewind_segments(&mut message.segments, text_len, thinking_len);
+                    // The retried attempt starts its own output stretch; the
+                    // abandoned stretch's generation time is not counted.
+                    run.rewind_output();
+                }
+                AgentEvent::ToolCall { id, name, input } => {
+                    // Generation pauses while the tool runs; the next model
+                    // stretch starts its own decode window.
+                    run.close_output();
+                    if let Some((change, hints)) = change_of_call(&name, &input) {
+                        // Capture the pre-image (and the post-image when it can
+                        // already be read) while this turn holds the project
+                        // handle. `chat_id`/`message_id` are the same pair the
+                        // page will send back to compare or revert, so the
+                        // ledger key is stable across polls.
+                        let content = capture_change_content(&change.path, &hints, &change.status);
+                        let (can_diff, can_revert) = change_flags(content.as_ref());
+                        if let Some(content) = content.clone() {
+                            // Keep the ledger bounded: an entry can hold two
+                            // 64 KB sides, so an unbounded map grew with every
+                            // edit for the life of the instance. An entry from
+                            // an *earlier* turn goes first; only when the cap is
+                            // all one turn does another of its files go. The
+                            // text is also stored beside the chat, so a dropped
+                            // entry is reloaded from there on compare/revert.
+                            while self.change_content.len() >= MAX_CHANGE_LEDGER {
+                                let key = change_key(&message_id, &change.path);
+                                if !self.evict_change_content(&message_id) {
+                                    self.change_content.remove(&key);
+                                    break;
+                                }
+                            }
+                            self.change_content.insert(
+                                change_key(&message_id, &change.path),
+                                content,
+                            );
+                        }
+                        match message.changes.iter_mut().find(|c| c.path == change.path) {
+                            Some(existing) => {
+                                if change.status != "modified" {
+                                    existing.status = change.status.clone();
+                                }
+                                // A later edit of the same file refreshes the
+                                // ledger and keeps the flags truthful.
+                                if can_diff || can_revert {
+                                    existing.can_diff = can_diff;
+                                    existing.can_revert = can_revert;
+                                }
+                            }
+                            None => message.changes.push(change.clone()),
+                        }
+                        // The text is stored beside the chat, not in it: the
+                        // transcript goes to the page on every snapshot, and a
+                        // reloaded chat still needs its before/after to compare
+                        // and revert (the ledger does not survive a rebuild).
+                        if let Some(content) = &content {
+                            store::save_change_text(
+                                &project,
+                                &chat_id,
+                                &change_key(&message_id, &change.path),
+                                &store::ChangeText {
+                                    before: content.before.clone(),
+                                    after: content.after.clone(),
+                                },
+                            );
+                        }
+                        change_events.push(json!({ "op": "changes", "messageId": message_id, "changes": message.changes }));
+                    }
+                    // Calls back to back share the line they are already on; text
+                    // since the last call means this one belongs to a new line.
+                    let call_changed = activity::on_tool_call(
+                        &mut todos,
+                        &mut subagents,
+                        &id,
+                        &name,
+                        &input,
+                        epoch_ms(),
+                    );
+                    activity_changed.todos |= call_changed.todos;
+                    activity_changed.subagents |= call_changed.subagents;
+                    let group = tool_line(&mut run.tool_group, &mut run.text_since_tool);
+                    push_tool_segment(&mut message.segments, group);
+                    message.tools.push(Tool {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input,
+                        output: String::new(),
+                        status: "running".into(),
+                        group: Some(group),
+                    });
+                    tool_events.push(json!({ "op": "tool", "messageId": message_id, "tool": message.tools.last() }));
+                }
+                AgentEvent::ToolResult { id, output, status } => {
+                    let result_changed =
+                        activity::on_tool_result(&mut todos, &mut subagents, &id, &output, &status);
+                    activity_changed.todos |= result_changed.todos;
+                    activity_changed.subagents |= result_changed.subagents;
+                    // The tool has finished, so the file's text is settled: read
+                    // it once as the "after" side, unless the call already
+                    // captured a final text. This makes a compare work even for
+                    // a tool that reports its result without an earlier call.
+                    if let Some(tool) = message.tools.iter().find(|t| t.id == id)
+                        && let Some((change, _)) = change_of_call(&tool.name, &tool.input)
+                    {
+                        let key = change_key(&message_id, &change.path);
+                        if let Some(text) = read_project_text(&change.path) {
+                            let entry = self
+                                .change_content
+                                .entry(key.clone())
+                                .or_insert_with(|| ChangeContent { before: None, after: None });
+                            if entry.after.is_none() {
+                                entry.after = Some(text);
+                            }
+                            // The ledger is memory-only; the settled "after"
+                            // (and any "before" it carries) is also stored
+                            // beside the chat, so a reloaded one still compares
+                            // and reverts.
+                            let settled = entry.clone();
+                            if let Some(record) =
+                                message.changes.iter_mut().find(|c| c.path == change.path)
+                            {
+                                record.can_diff =
+                                    record.can_diff || settled.before.is_some() || settled.after.is_some();
+                                record.can_revert = record.can_diff;
+                            }
+                            store::save_change_text(
+                                &project,
+                                &chat_id,
+                                &key,
+                                &store::ChangeText {
+                                    before: settled.before.clone(),
+                                    after: settled.after.clone(),
+                                },
+                            );
+                        }
+                    }
+                    let matched = message
+                        .tools
+                        .iter()
+                        .position(|t| t.id == id && t.status == "running")
+                        .map(|index| {
+                            let tool = &mut message.tools[index];
+                            tool.output = output.clone();
+                            tool.status = status.clone();
+                            tool.clone()
+                        });
+                    match matched {
+                        Some(tool) => {
+                            tool_events.push(json!({ "op": "tool-result", "messageId": message_id, "tool": tool }));
+                        }
+                        None => {
+                            // A result without a call (the CLI was started mid-session):
+                            // show it as its own card.
+                            let tool = Tool {
+                                id,
+                                name: "tool".into(),
+                                input: String::new(),
+                                output,
+                                status,
+                                // Its own line: it never shared a stretch with
+                                // the calls this turn already made.
+                                group: None,
+                            };
+                            message.tools.push(tool.clone());
+                            tool_events.push(
+                                json!({ "op": "tool", "messageId": message_id, "tool": tool }),
+                            );
+                        }
+                    }
+                }
+                AgentEvent::SubagentUpdate {
+                    id,
+                    agent_id,
+                    status,
+                    summary,
+                    duration_ms,
+                    tokens,
+                    tool_uses,
+                    kind,
+                    description,
+                } => {
+                    let update = activity::SubagentUpdate {
+                        id,
+                        agent_id,
+                        status,
+                        summary,
+                        duration_ms,
+                        tokens,
+                        tools: tool_uses,
+                        kind,
+                        description,
+                    };
+                    if activity::on_subagent_update(&mut subagents, &update, epoch_ms()) {
+                        activity_changed.subagents = true;
+                    }
+                }
+                AgentEvent::Session(id) => session = Some(id),
+                AgentEvent::Usage(usage) => {
+                    accumulate_usage(&mut run.usage, &mut run.usage_window, usage);
+                    usage_touched = true;
+                }
+                AgentEvent::Done { final_text: text } => {
+                    if let Some(text) = text {
+                        final_text = Some(text);
+                    }
+                    // Claude Code's stream-json mode waits for more input until
+                    // stdin closes; the turn's result means it can exit now.
+                    if run.stream_input {
+                        let _ = run.child.close_stdin();
+                    }
+                }
+                AgentEvent::Error(message) => error = Some(message),
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool_name,
+                    input,
+                    suggestions,
+                    tool_use_id,
+                } => {
+                    let pending = PendingPermission {
+                        project: project.clone(),
+                        chat_id: chat_id.clone(),
+                        request_id: request_id.clone(),
+                        tool_name,
+                        input,
+                        suggestions,
+                        tool_use_id,
+                    };
+                    if run.permission == Permission::Full
+                        || self
+                            .stored_permission(&pending.project, &pending.tool_name, &pending.input)
+                            .is_some()
+                    {
+                        // A rule the user already allowed for this project or
+                        // session answers the CLI without asking again; a turn
+                        // switched to Full access from the dialog approves
+                        // every later request itself.
+                        let rules = permission_rules_from_suggestions(
+                            &pending.tool_name,
+                            pending.suggestions.as_ref(),
+                        );
+                        let result = permission_result(true, "allow-once", &pending, &rules);
+                        write_control_response(&run.child, &pending.request_id, &result);
+                    } else {
+                        let key = permission_key(&chat_id, &request_id);
+                        let payload = json!({
+                            "op": "permission-request",
+                            "chatId": chat_id,
+                            "messageId": message_id,
+                            "requestId": request_id,
+                            "toolName": pending.tool_name.clone(),
+                            "input": pending.input.clone(),
+                            "suggestions": pending.suggestions.clone(),
+                            "toolUseId": pending.tool_use_id.clone(),
+                            "project": pending.project.clone(),
+                            "permission": run.permission.id(),
+                        });
+                        self.permissions.insert(key, pending);
+                        self.send_to_page(&payload);
+                    }
+                }
+                AgentEvent::PermissionCancel { request_id } => {
+                    self.permissions.remove(&permission_key(&chat_id, &request_id));
+                    self.send_to_page(&json!({
+                        "op": "permission-cancel",
+                        "chatId": chat_id,
+                        "requestId": request_id,
+                    }));
+                }
+            }
+        }
+        let reply_empty = message.text.trim().is_empty();
+        if let Some(text) = final_text
+            && reply_empty
+            && !text.trim().is_empty()
+        {
+            message.text = text;
+            push_segment(&mut message.segments, "text", &message.text);
+            delta_events.push(json!({ "kind": "text", "text": message.text.clone() }));
+            run.note_output(poll_at);
+        }
+        if ended || error.is_some() {
+            // The model is done generating: close the last decode window.
+            run.close_output();
+        }
+        message.trim();
+        // The turn's usage travels with the message so a reopened chat shows
+        // it. The elapsed clock keeps ticking until the process exits.
+        if !run.usage.is_empty() || usage_touched {
+            let now_ms = epoch_ms();
+            let mut usage = run.usage;
+            usage.elapsed_ms = now_ms.saturating_sub(run.started_at);
+            usage.decode_ms = run.decode_ms_now(now_ms);
+            usage.ttft_ms = run.ttft_ms;
+            // A CLI that names no window keeps the configured model's own.
+            usage.context_window = usage.context_window.or(run.usage_window);
+            message.usage = Some(usage);
+        }
+        // Only a fresh provider report (or the turn ending) carries usage on
+        // the stream. Re-sending the previous report with a growing decode
+        // clock on every delta batch made the page read stale output tokens
+        // against the new stretch's time, so the live speed collapsed to a
+        // handful of tokens per second during thinking after a tool call.
+        let report_usage = usage_touched || ended || error.is_some();
+        let usage_json = report_usage
+            .then(|| message.usage.map(|usage| json!(usage)))
+            .flatten();
+        let changes_json = (!message.changes.is_empty()).then(|| json!(message.changes));
+        // Snapshot the reply for a rewind report before `message` is released:
+        // the page cannot append after a retry took text back.
+        let rewrote = run
+            .rewound
+            .then(|| json!({ "text": message.text, "thinking": message.thinking, "segments": message.segments }));
+        run.rewound = false;
+        if activity_changed.todos {
+            chat.todos = todos;
+        }
+        if activity_changed.subagents {
+            chat.subagents = subagents;
+        }
+        chat.updated = now();
+        if let Some(id) = &session {
+            chat.native_session = Some(id.clone());
+        }
+        let now_ms = epoch_ms();
+        // A save serializes the whole chat, so it is gated: a tool call and the
+        // turn's end always save (the page depends on those states), while plain
+        // streamed text waits for the interval and is skipped when the reply did
+        // not grow. The old `polls % 4` gate rewrote the full transcript every
+        // ~1.2 s during a turn, which is the main source of the stream's stutter.
+        let text_len = message.text.len() + message.thinking.len();
+        let activity_changed_any = activity_changed.todos || activity_changed.subagents;
+        let due = ended
+            || !tool_events.is_empty()
+            || activity_changed_any
+            || text_len != run.saved_len
+                && now_ms.saturating_sub(run.saved_at) >= SAVE_INTERVAL_MS;
+        if due {
+            run.saved_at = now_ms;
+            run.saved_len = text_len;
+            // `record_chat` only reads the chat's list fields, so the list entry
+            // is updated from the live transcript without cloning it.
+            self.record_chat(&chat);
+            let _ = store::save_chat(&project, &mut chat);
+        }
+        if ended {
+            run.session = session;
+        }
+
+        if !delta_events.is_empty()
+            || !tool_events.is_empty()
+            || !change_events.is_empty()
+            || usage_touched
+            || activity_changed_any
+        {
+            let mut payload = json!({
+                "op": "stream",
+                "chatId": chat_id,
+                "messageId": message_id,
+                "deltas": delta_events,
+            });
+            // A retried attempt took text back, so the page cannot append the
+            // deltas: it replaces the reply with what the message holds now.
+            if let Some(rewrote) = rewrote {
+                payload["rewrote"] = rewrote;
+            }
+            if !tool_events.is_empty() {
+                payload["tools"] = json!(tool_events);
+            }
+            if let Some(changes) = &changes_json {
+                payload["changes"] = changes.clone();
+            }
+            if let Some(usage) = &usage_json {
+                payload["usage"] = usage.clone();
+            }
+            if activity_changed.todos {
+                payload["todos"] = json!(&chat.todos);
+            }
+            if activity_changed.subagents {
+                payload["subagents"] = json!(&chat.subagents);
+            }
+            self.send_to_page(&payload);
+        }
+        if ended || error.is_some() {
+            // The turn's chat goes back to the panel first; `finish_run` finds
+            // it there (or in storage) to write the final status.
+            self.runs.insert(chat_id.clone(), run);
+            self.restore_chat(chat);
+            let status = if error.is_some() { "error" } else { "done" };
+            let message = error.unwrap_or_default();
+            self.finish_run(&project, &chat_id, &message_id, status, &message, true);
+        } else {
+            self.runs.insert(chat_id.clone(), run);
+            self.restore_chat(chat);
+        }
+    }
+
+    fn op_open_chat(&mut self, id: &str) -> Result<(), Error> {
+        let project = self
+            .project
+            .clone()
+            .ok_or_else(|| Error::Invalid("no project".into()))?;
+        // Switching chats never stops a turn. The visible chat goes back to
+        // `background` (keeping it for the pump when its turn still runs), and
+        // the requested one comes from there or from storage, so several
+        // conversations can be visited while each one works on its own.
+        if let Some(mut open) = self.chat.take() {
+            if open.id != id {
+                if !self.runs.contains_key(&open.id) {
+                    for message in &mut open.messages {
+                        settle_interrupted(message, "Interrupted when the panel closed.");
+                    }
+                    activity::settle_running_subagents(&mut open.subagents, false);
+                }
+                self.background.insert(open.id.clone(), open);
+            } else {
+                self.chat = Some(open);
+            }
+        }
+        let chat = match self.background.remove(id) {
+            Some(chat) => chat,
+            None => store::load_chat(&project, id)
+                .ok_or_else(|| Error::NotFound(format!("chat {id}")))?,
+        };
+        let mut chat = chat;
+        // A chat that comes back from storage has no live turn, so any message
+        // left "streaming" was cut off when the plugin was reclaimed; the same
+        // is true of a subagent row still marked running. Settle both so a
+        // finished task never reopens with a spinner beside it.
+        if !self.runs.contains_key(id) && settle_idle_chat(&mut chat) {
+            let _ = store::save_chat(&project, &mut chat);
+        }
+        self.chat = Some(chat);
+        let state = self.ensure_state(&project);
+        state.active = Some(id.to_owned());
+        self.save_state(&project);
+        self.snapshot(json!({}));
+        Ok(())
+    }
+
+    fn op_new_chat(&mut self) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let state = self.ensure_state(&project);
+        let mut chat = Chat::new(
+            new_id("chat"),
+            &state.agent.clone(),
+            &state.permission.clone(),
+        );
+        let _ = store::save_chat(&project, &mut chat);
+        self.state.as_mut().unwrap().touch(&chat);
+        // The chat being left stays reachable (and keeps its turn running).
+        if let Some(open) = self.chat.take() {
+            self.background.insert(open.id.clone(), open);
+        }
+        self.chat = Some(chat);
+        self.save_state(&project);
+        self.snapshot(json!({}));
+    }
+
+    fn op_delete_chat(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.delete_chats(&[id.to_owned()]);
+    }
+
+    /// Deletes one or many chats at once. The history page lets the reader tick
+    /// rows and remove them together, and single deletes go through the same
+    /// path so both behave identically: a running turn is stopped first, the
+    /// stored transcript goes, and the open chat falls back to the first
+    /// remaining one. One snapshot answers the whole batch, since the page
+    /// re-renders the list from it either way.
+    fn delete_chats(&mut self, ids: &[String]) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let mut deleted = 0usize;
+        for id in ids {
+            if id.is_empty() {
+                continue;
+            }
+            if self.runs.contains_key(id) {
+                self.op_cancel_chat(id);
+            }
+            store::delete_chat(&project, id);
+            self.background.remove(id);
+            // The chat no longer exists, so a tab that still lists it would ask
+            // for a chat that is gone; forget the membership too.
+            self.tabs.remove(id);
+            deleted += 1;
+        }
+        if deleted == 0 {
+            return;
+        }
+        let state = self.ensure_state(&project);
+        state.chats.retain(|c| !ids.iter().any(|id| id == &c.id));
+        // The open chat may be one of the removed ones; fall back to the newest
+        // remaining chat, or to a fresh one when the list empties.
+        let active_gone = state
+            .active
+            .as_deref()
+            .is_some_and(|id| ids.iter().any(|removed| removed == id));
+        if active_gone {
+            state.active = state.chats.first().map(|c| c.id.clone());
+        }
+        self.save_state(&project);
+        if self
+            .chat
+            .as_ref()
+            .is_some_and(|open| ids.iter().any(|id| id == &open.id))
+        {
+            self.chat = None;
+        }
+        self.ensure_chat(&project);
+        self.snapshot(json!({}));
+    }
+
+    fn op_rename(&mut self, id: &str, title: &str) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        // The chat may be the visible one, held for a background turn, or only
+        // in storage: locate it wherever it is.
+        let mut found = match self.take_chat(&project, id) {
+            Some(chat) => chat,
+            None => return,
+        };
+        found.title = title.chars().take(80).collect();
+        self.record_chat(&found);
+        let _ = store::save_chat(&project, &mut found);
+        self.restore_chat(found);
+        self.save_state(&project);
+        self.snapshot(json!({}));
+    }
+
+    fn op_files(&mut self, ctx: &Invocation) {
+        let Ok(project) = self.ensure_project(ctx) else {
+            return;
+        };
+        if self.files.is_none() {
+            // `**/*` does not match files at the project root, and some
+            // project indexes return nothing for it; `*` covers those.
+            let mut files = Vec::new();
+            if let Some(project) = ctx.project() {
+                if let Ok(found) = project.find_files("**/*", 3000) {
+                    files = found;
+                }
+                if files.is_empty() {
+                    files = project.find_files("*", 3000).unwrap_or_default();
+                }
+            }
+            files.retain(|path| {
+                !path.contains("/.git/")
+                    && !path.contains("\\target\\")
+                    && !path.contains("/node_modules/")
+            });
+            self.files = Some(files);
+        }
+        // Serialized straight from the cache: the file list is up to 3000 paths and
+    // the old clone copied every one of them on each `files` request.
+    let files = self.files.as_deref().unwrap_or(&[]);
+    let _ = project;
+    let _ = host::post_view_message(VIEW, &json!({ "op": "files", "files": files }).to_string());
+    }
+
+    fn op_open_location(&mut self, msg: &Value) {
+        let Some(path) = msg.get("path").and_then(Value::as_str) else {
+            return;
+        };
+        let line = msg.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let column = msg.get("column").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let _ = host::open_location(path, line, column);
+    }
+
+    /// Opens one changed file's before/after in the IDE's diff viewer (read-only;
+    /// no write permission). The two sides come from the in-memory ledger; a
+    /// missing entry means the plugin instance was rebuilt since the turn and
+    /// the page hides the button, so this is defensive.
+    fn op_show_change_diff(&mut self, msg: &Value) {
+        let path = msg.get("path").and_then(Value::as_str).unwrap_or_default();
+        let chat_id = msg.get("chatId").and_then(Value::as_str).unwrap_or_default();
+        let message_id = msg.get("messageId").and_then(Value::as_str).unwrap_or_default();
+        let Some(content) = self.change_content_for(chat_id, message_id, path) else {
+            self.send_to_page(&json!({
+                "op": "toast",
+                "level": "warning",
+                "text": CHANGE_TEXT_GONE,
+            }));
+            return;
+        };
+        let status = msg.get("status").and_then(Value::as_str).unwrap_or("modified");
+        // A brand-new file has no left side; a deleted one has no right side.
+        let diff = openidea_plugin::FileDiff {
+            left: if status == "added" { None } else { content.before.clone() },
+            right: content.after.clone(),
+            left_label: Some("Before".to_owned()),
+            right_label: Some("After".to_owned()),
+            title: Some(file_name_of(path)),
+        };
+        let file_name = Some(file_name_of(path));
+        if let Err(error) = host::open_file_diff(&diff, file_name.as_deref()) {
+            self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+        }
+    }
+
+    /// Rolls one changed file back: a modified file is overwritten with its
+    /// pre-image; a new file is deleted. Answers `reverted` or a toast on
+    /// failure. The ledger entry is kept so a second compare still works until
+    /// the turn's message leaves the transcript.
+    fn op_revert_change(&mut self, msg: &Value) {
+        let path = msg.get("path").and_then(Value::as_str).unwrap_or_default();
+        let chat_id = msg.get("chatId").and_then(Value::as_str).unwrap_or_default();
+        let message_id = msg.get("messageId").and_then(Value::as_str).unwrap_or_default();
+        let status = msg.get("status").and_then(Value::as_str).unwrap_or("modified");
+        match self.revert_one(chat_id, message_id, path, status) {
+            Ok(()) => {
+                let _ = host::open_location(path, 0, 0);
+            }
+            Err(error) => {
+                self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+            }
+        }
+    }
+
+    /// Rolls every file one turn changed back, in one request. Each file is
+    /// reported as its own `reverted` (the page's bar marks rows one by one),
+    /// and a failure is a toast naming that file instead of aborting the rest:
+    /// one locked file must not leave the others half reverted. Nothing is
+    /// opened here — a bulk roll-back happens from the composer, where a burst
+    /// of editor tabs is not what the reader asked for.
+    fn op_revert_many(&mut self, msg: &Value) {
+        let chat_id = msg.get("chatId").and_then(Value::as_str).unwrap_or_default();
+        let message_id = msg.get("messageId").and_then(Value::as_str).unwrap_or_default();
+        let Some(paths) = msg.get("paths").and_then(Value::as_array) else {
+            return;
+        };
+        for entry in paths {
+            let path = entry.get("path").and_then(Value::as_str).unwrap_or_default();
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("modified");
+            if let Err(error) = self.revert_one(chat_id, message_id, path, status) {
+                self.send_to_page(&json!({
+                    "op": "toast",
+                    "level": "error",
+                    "text": format!("{path}: {error}"),
+                }));
+            }
+        }
+    }
+
+    /// The roll-back itself: a modified file is overwritten with its pre-image;
+    /// a new file is deleted. On success the stored ledger entry is dropped (the
+    /// file no longer matches what the bar reported) and `reverted` is answered.
+    fn revert_one(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        path: &str,
+        status: &str,
+    ) -> Result<(), Error> {
+        let result = match self.change_content_for(chat_id, message_id, path) {
+            Some(_) if status == "added" => delete_project_file(path),
+            Some(content) => match content.before {
+                Some(before) => host::project_of(path)
+                    .ok_or_else(|| Error::NotFound(path.to_owned()))
+                    .and_then(|project| project.write_file(path, &before)),
+                None => Err(Error::Invalid("no pre-image to restore".into())),
+            },
+            None => Err(Error::Invalid(CHANGE_TEXT_GONE.into())),
+        };
+        result?;
+        self.change_content.remove(&change_key(message_id, path));
+        // Drop the stored text too: the file no longer matches it, and a later
+        // revert must not write the same stale pre-image over a further edit.
+        self.clear_stored_change_text(chat_id, message_id, path);
+        self.send_to_page(&json!({
+            "op": "reverted",
+            "messageId": message_id,
+            "path": path,
+        }));
+        Ok(())
+    }
+
+    /// Drops the oldest ledger entry that belongs to a turn other than
+    /// `keep_message`, so a running turn's own pre-images survive the cap while
+    /// entries from finished turns go first. Returns `false` when the map holds
+    /// nothing but the current turn, in which case the caller drops its own
+    /// entry instead.
+    fn evict_change_content(&mut self, keep_message: &str) -> bool {
+        let victim = self
+            .change_content
+            .keys()
+            .find(|(message, _)| message != keep_message)
+            .cloned();
+        match victim {
+            Some(key) => {
+                self.change_content.remove(&key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// One change's before/after, from the in-memory ledger or (after a plugin
+    /// rebuild) from the text saved beside the chat. `chat_id` names the chat the
+    /// change belongs to; without it the chat on screen is searched.
+    fn change_content_for(&self, chat_id: &str, message_id: &str, path: &str) -> Option<ChangeContent> {
+        if let Some(content) = self.change_content.get(&change_key(message_id, path)) {
+            return Some(content.clone());
+        }
+        let project = self.project.as_deref()?;
+        // An empty chat id means the conversation on screen; a stored text is
+        // keyed by the chat that owns it.
+        let chat_id = if chat_id.is_empty() {
+            self.chat.as_ref().map(|chat| chat.id.clone())?
+        } else {
+            chat_id.to_owned()
+        };
+        let stored = store::load_change_text(project, &chat_id, &change_key(message_id, path))?;
+        Some(ChangeContent { before: stored.before, after: stored.after })
+    }
+
+    /// Forgets the saved text of a change after its file was rolled back, and
+    /// clears its flags on the message so a stale row stops offering the action.
+    fn clear_stored_change_text(&mut self, chat_id: &str, message_id: &str, path: &str) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let chat_id = if chat_id.is_empty() {
+            self.chat.as_ref().map(|chat| chat.id.clone())
+        } else {
+            Some(chat_id.to_owned())
+        };
+        if let Some(chat_id) = chat_id {
+            store::forget_change_text(&project, &chat_id, &change_key(message_id, path));
+        }
+        let chats = self.chat.iter_mut().chain(self.background.values_mut());
+        for chat in chats {
+            for message in chat.messages.iter_mut().filter(|m| m.id == message_id) {
+                for change in message.changes.iter_mut().filter(|c| c.path == path) {
+                    change.can_diff = false;
+                    change.can_revert = false;
+                }
+            }
+        }
+    }
+
+    fn op_set_preferences(&mut self, msg: &Value) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let agent_choice = msg
+            .get("agent")
+            .and_then(Value::as_str)
+            .filter(|agent| agents::spec(agent).is_some())
+            .map(str::to_owned);
+        let permission_choice = msg
+            .get("permission")
+            .and_then(Value::as_str)
+            .map(|p| Permission::parse(p).id().to_owned());
+        let model_choice = msg.get("model").and_then(Value::as_str).map(str::to_owned);
+        let provider_choice = msg
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        // Which API dialect this agent talks over for its provider, when the
+        // user picked one by hand. An empty string is the provider's primary
+        // format, so the choice an agent was never switched on stays unset.
+        let api_format_choice = msg
+            .get("apiFormat")
+            .and_then(Value::as_str)
+            .filter(|format| models::API_FORMATS.contains(format))
+            .map(str::to_owned);
+        let thinking_choice = msg.get("thinking").and_then(Value::as_str).map(str::to_owned);
+        // An explicit null means this agent takes no effort flag: forget the
+        // stored choice so a later agent with levels starts from its default.
+        let thinking_cleared = msg.get("thinking").is_some_and(Value::is_null);
+        let state = self.ensure_state(&project);
+        if let Some(agent) = &agent_choice {
+            state.agent = agent.clone();
+        }
+        if let Some(permission) = &permission_choice {
+            state.permission = permission.clone();
+        }
+        if thinking_cleared {
+            state.thinking = None;
+        } else if let Some(thinking) = &thinking_choice {
+            state.thinking = Some(thinking.clone());
+        }
+        if let (Some(agent), Some(model)) = (&agent_choice, &model_choice) {
+            state.models.insert(agent.clone(), model.clone());
+        }
+        if let (Some(agent), Some(provider)) = (&agent_choice, &provider_choice) {
+            state.providers.insert(agent.clone(), provider.clone());
+        }
+        // The dialect is per agent as well: the field's presence (even empty)
+        // means the page chose one, so an empty value returns to the provider's
+        // primary format instead of leaving the old pick behind.
+        if let Some(agent) = &agent_choice
+            && msg.get("apiFormat").is_some()
+        {
+            match &api_format_choice {
+                Some(format) => state.api_formats.insert(agent.clone(), format.clone()),
+                None => state.api_formats.remove(agent),
+            };
+        }
+        // An empty chat follows the new defaults; a started one keeps the agent it used.
+        if let Some(chat) = self.chat.as_mut()
+            && chat.messages.is_empty()
+        {
+            if let Some(agent) = agent_choice {
+                chat.agent = agent;
+            }
+            if let Some(permission) = permission_choice {
+                chat.permission = permission;
+            }
+            if let Some(model) = model_choice {
+                chat.model = Some(model);
+            }
+        }
+        self.save_state(&project);
+    }
+
+    /// The provider an agent runs through: the one `chosen` names, or the
+    /// stored preference for that agent when it names none. Each tab keeps its
+    /// own choice, so a turn passes the provider it was sent under; the stored
+    /// preference is what a fresh tab starts from.
+    /// `picked_format` is the API dialect the page selected for this agent when
+    /// the gateway serves more than one; empty or absent keeps the provider's
+    /// primary format. A provider that shares no dialect with the CLI is
+    /// skipped: the stored choice is kept (so switching back works), but the run
+    /// uses the CLI's own configuration instead of sending a payload it would
+    /// reject.
+    fn provider_with_id(
+        &self,
+        agent_id: &str,
+        chosen: Option<&str>,
+        picked_format: Option<&str>,
+    ) -> Option<RouteProvider> {
+        let chosen = chosen
+            .map(str::to_owned)
+            .or_else(|| self.state.as_ref()?.providers.get(agent_id).cloned())?;
+        let provider = store::load_providers().into_iter().find(|p| p.id == chosen)?;
+        let formats = agents::spec(agent_id)?.provider_formats;
+        // The dialect is resolved against both sides: a gateway marked as
+        // Responses *and* Anthropic Messages serves Claude Code over the latter,
+        // and serves Codex over either unless the user picked one. A disabled
+        // provider is skipped too, so re-enabling picks the choice back up.
+        let dialect = provider.dialect_for(formats, picked_format)?;
+        Some(RouteProvider { provider, dialect })
+    }
+
+    /// The context window of the model a chat is asking for, when the panel
+    /// knows it: the configured provider's own limit, or the known-model
+    /// preset for an id taken straight from the CLI. Used to show context
+    /// occupancy when the CLI itself does not name a window.
+    fn context_window_for(&self, model: Option<&str>, provider: Option<&RouteProvider>) -> Option<u64> {
+        let model = model.map(str::trim).filter(|m| !m.is_empty())?;
+        // A provider-selected model carries the limit the user configured (or
+        // the fetched preset); an id the CLI knows falls back to the preset
+        // table. The provider the turn runs under already serves this agent's
+        // dialect (it was resolved that way), so its models are the ones to
+        // read here.
+        let configured = provider.and_then(|route| {
+            route
+                .provider
+                .models
+                .iter()
+                .find(|entry| entry.name == model)
+                .and_then(|entry| entry.context_window)
+        });
+        configured
+            .map(u64::from)
+            .or_else(|| models::preset(model).map(|preset| u64::from(preset.context)))
+    }
+
+    /// Adds the environment that routes an agent through the configuration the
+    /// user picked for it.
+    ///
+    /// CLIs take the key and base URL as environment variables. Claude Code
+    /// additionally needs the tier variables below to reach a model id outside
+    /// its own catalogue.
+    fn apply_provider_env(
+        &self,
+        cmd: Command,
+        agent: &agents::AgentSpec,
+        model: Option<&str>,
+        provider: Option<&RouteProvider>,
+    ) -> Command {
+        let mut cmd = cmd;
+        let Some(route) = provider else {
+            return cmd;
+        };
+        let provider = &route.provider;
+        let (key_env, url_env) = agent.env_keys;
+        if !provider.api_key.is_empty() {
+            cmd = cmd.env(key_env, &provider.api_key);
+        }
+        if !provider.base_url.is_empty() {
+            let url = agents::base_url_for(agent, &provider.base_url);
+            cmd = cmd.env(url_env, &url);
+        }
+        // A CLI that looks model ids up in its own catalogue (Claude Code) rejects an
+        // id it does not know unless environment variables name it. The mapping
+        // is data on the agent (`model_env`), so a new CLI with the same need
+        // declares it in its table row and this code is untouched.
+        if let Some(model_env) = agent.model_env {
+            for (name, value) in model_env(model) {
+                cmd = cmd.env(&name, &value);
+            }
+        }
+        cmd
+    }
+
+    /// Records a failed launch on the turn's message and tells the page.
+    fn fail_turn(
+        &mut self,
+        agent: &agents::AgentSpec,
+        project: &str,
+        assistant_id: &str,
+        error: &Error,
+    ) -> Result<(), Error> {
+        let message = explain_spawn_error(agent, error);
+        if let Some(chat) = &mut self.chat
+            && let Some(assistant) = chat.messages.iter_mut().find(|m| m.id == assistant_id)
+        {
+            assistant.status = "error".into();
+            assistant.error = message.clone();
+        }
+        self.save_chat(project);
+        self.snapshot(json!({ "error": message }));
+        Ok(())
+    }
+
+    /// Writes the one `--patch` overlay a dsh turn boots with, returning its
+    /// path: the model pin when a model was chosen, plus the stream tap that
+    /// carries the model's deltas while a step runs.
+    ///
+    /// `None` only when the private directory or the writes are unavailable —
+    /// the run then falls back to dsh's own configuration and to dsh's own
+    /// (step-by-step) output rather than failing. The provider route and model
+    /// are read from `dsh --dump-config` so an entry it writes replaces the
+    /// whole config without dropping the route or the model it was booting with;
+    /// a dump that fails falls back to the profile default.
+    ///
+    /// `effort` is the level `resolve_thinking` returned (already dsh's own
+    /// `off` for "off"). The level rides the same `agent-default-model` entry as
+    /// the model — dsh validates it against that model — so a turn that picked
+    /// only a level still needs the entry written, filled with the model the
+    /// dump reports.
+    fn write_dsh_turn_patch(
+        &self,
+        program: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        message_id: &str,
+    ) -> Option<String> {
+        let dir = host::fs::plugin_dir().ok()?;
+        let module_path = std::path::Path::new(&dir)
+            .join("dsh-stream-tap.mjs")
+            .to_string_lossy()
+            .into_owned();
+        host::fs::write_file(&module_path, agents::DSH_STREAM_TAP_JS).ok()?;
+        let model = model.map(str::trim).filter(|model| !model.is_empty());
+        let effort = effort.map(str::trim).filter(|level| !level.is_empty());
+        // The entry is written whenever the model or the level was chosen; both
+        // fields have to be present, so the absent one comes from the dump.
+        let (provider, model) = if model.is_some() || effort.is_some() {
+            let dump = host::run_process(
+                program,
+                &[
+                    "--profile".into(),
+                    "headless".into(),
+                    "--dump-config".into(),
+                ],
+                None,
+            )
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+            let provider = agents::dsh_provider_from_dump(&dump);
+            let model = model
+                .map(str::to_owned)
+                .or_else(|| agents::dsh_model_from_dump(&dump));
+            (Some(provider), model)
+        } else {
+            (None, None)
+        };
+        let path = std::path::Path::new(&dir)
+            .join(format!("dsh-model-{message_id}.patch.yml"))
+            .to_string_lossy()
+            .into_owned();
+        let yaml = agents::dsh_turn_patch(provider.as_deref(), model.as_deref(), effort, &module_path);
+        host::fs::write_file(&path, &yaml).ok()?;
+        Some(path)
+    }
+
+    fn op_save_provider(&mut self, msg: &Value) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let mut providers = store::load_providers();
+        let id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| new_id("provider"));
+        let name = msg
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let base_url = msg
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let api_key = msg.get("apiKey").and_then(Value::as_str).map(str::to_owned);
+        let api_format = msg
+            .get("apiFormat")
+            .and_then(Value::as_str)
+            .filter(|format| models::API_FORMATS.iter().any(|known| known == format))
+            .unwrap_or("openai-chat-completions")
+            .to_owned();
+        // A gateway can serve several dialects at once; every format the user
+        // marked is kept, except the primary one (which is listed first).
+        let extra_formats: Vec<String> = msg
+            .get("extraFormats")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|format| models::API_FORMATS.iter().any(|known| known == format))
+                    .filter(|format| *format != api_format)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let models = msg
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|list| provider_models(list))
+            .unwrap_or_default();
+        let existing = providers.iter().position(|p| p.id == id);
+        let api_key = match (&api_key, existing) {
+            // The form sends null when the field was not touched (keep the
+            // saved key) and a string when it was: an empty string then means
+            // the user cleared the key on purpose.
+            (Some(key), _) => key.clone(),
+            (None, Some(index)) => providers[index].api_key.clone(),
+            (None, None) => String::new(),
+        };
+        // The edit form carries no enable switch: the list's own toggle owns
+        // that, so saving an edit keeps whatever the toggle last set.
+        let enabled = msg
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.map(|index| providers[index].enabled))
+            .unwrap_or(true);
+        let provider = store::Provider {
+            id: id.clone(),
+            name: if name.is_empty() {
+                "Provider".into()
+            } else {
+                name
+            },
+            base_url,
+            api_key,
+            api_format,
+            extra_formats,
+            models,
+            enabled,
+        };
+        match existing {
+            Some(index) => providers[index] = provider,
+            None => providers.push(provider),
+        }
+        if let Err(error) = store::save_providers(&providers) {
+            self.send_to_page(
+                &json!({ "op": "toast", "level": "error", "text": error.to_string() }),
+            );
+            return;
+        }
+        let _ = project;
+        self.snapshot(json!({}));
+    }
+
+    /// Fetches the provider's model list over the API dialect it uses and
+    /// answers with the models the panel can configure. `op` lets the page
+    /// ask without saving first (the form's "fetch models" button). The
+    /// request's body arrives on the job timer, so the click handler returns
+    /// immediately and the panel stays responsive.
+    fn op_fetch_models(&mut self, msg: &Value) {
+        if self.model_fetch.is_some() {
+            self.send_to_page(&json!({
+                "op": "models-fetched",
+                "id": msg.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "error": "another model list is still loading",
+            }));
+            return;
+        }
+        let id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let stored = store::load_providers().into_iter().find(|p| p.id == id);
+        let base_url = msg
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .or_else(|| stored.as_ref().map(|p| p.base_url.clone()))
+            .unwrap_or_default();
+        let api_format = msg
+            .get("apiFormat")
+            .and_then(Value::as_str)
+            .filter(|format| models::API_FORMATS.iter().any(|known| known == format))
+            .map(str::to_owned)
+            .or_else(|| stored.as_ref().map(|p| p.api_format.clone()))
+            .unwrap_or_else(|| "openai-chat-completions".into());
+        let key = msg
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|key| !key.is_empty())
+            .or_else(|| stored.as_ref().map(|p| p.api_key.clone()))
+            .unwrap_or_default();
+        let url = match models::models_url(&api_format, &base_url) {
+            Ok(url) => url,
+            Err(error) => {
+                self.send_to_page(&json!({ "op": "models-fetched", "id": id, "error": error }));
+                return;
+            }
+        };
+        let mut request = HttpRequest::get(&url);
+        // The plugin call itself has a 5 s budget, so the wait for the response
+        // headers must stay below it; the body is read on the timer afterwards.
+        request.timeout_ms = Some(4_000);
+        for (name, value) in models::auth_headers(&api_format, &key) {
+            request = request.header(&name, &value);
+        }
+        match host::fetch_stream(&request) {
+            Ok(stream) => {
+                let status = stream.status();
+                // A non-2xx answer is read too: its body explains the failure.
+                self.model_fetch = Some(ModelFetch {
+                    id,
+                    status,
+                    stream,
+                    body: Vec::new(),
+                    ticks: 0,
+                });
+                schedule_job();
+            }
+            Err(Error::Denied(capability)) => {
+                // Not a "can't run a program" denial: this is the sandbox
+                // refusing the request URL's host. Name the host and the
+                // permission to grant so the message is actionable.
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": id,
+                    "error": net_denied_message(&url, &capability),
+                }));
+            }
+            Err(error) => {
+                self.send_to_page(
+                    &json!({ "op": "models-fetched", "id": id, "error": error.to_string() }),
+                );
+            }
+        }
+    }
+
+    /// One tick of an in-flight model-list read.
+    fn pump_model_fetch(&mut self) {
+        let Some(fetch) = self.model_fetch.as_mut() else {
+            return;
+        };
+        fetch.ticks += 1;
+
+        // A zero wait: take whatever arrived, never sleep inside the actor.
+        let done = match fetch.stream.read(64 << 10, 0) {
+            Ok(chunk) => {
+                fetch.body.extend_from_slice(&chunk.bytes);
+                chunk.done
+            }
+            Err(error) => {
+                let id = fetch.id.clone();
+                self.model_fetch = None;
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": id,
+                    "error": error.to_string(),
+                }));
+                return;
+            }
+        };
+        if !done && fetch.body.len() < 8 << 20 && fetch.ticks < 150 {
+            schedule_job();
+            return;
+        }
+        let fetch = self.model_fetch.take().expect("fetch just checked");
+        let body = String::from_utf8_lossy(&fetch.body);
+        if !(200..300).contains(&fetch.status) {
+            self.send_to_page(&json!({
+                "op": "models-fetched",
+                "id": fetch.id,
+                "error": format!(
+                    "HTTP {}: {}",
+                    fetch.status,
+                    first_line(&body).chars().take(200).collect::<String>()
+                ),
+            }));
+            return;
+        }
+        match models::parse_model_list(&body) {
+            Ok(list) => {
+                let existing = store::load_providers()
+                    .into_iter()
+                    .find(|p| p.id == fetch.id)
+                    .map(|p| p.models)
+                    .unwrap_or_default();
+                let merged = merge_model_lists(&existing, list);
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": fetch.id,
+                    "models": merged,
+                    "error": null,
+                }));
+            }
+            Err(error) => {
+                self.send_to_page(
+                    &json!({ "op": "models-fetched", "id": fetch.id, "error": error }),
+                );
+            }
+        }
+    }
+
+    /// Reads OpenIDEA's built-in agent UI visibility from the host. A host
+    /// without the action (an older IDE) leaves the last value untouched.
+    fn refresh_system_agent_ui(&mut self) {
+        if let Ok(Some(value)) = host::execute_command("agents.getAgentUiVisible", None) {
+            self.system_agent_ui = Some(value.trim() != "false");
+        }
+    }
+
+    /// Answers the panel's System Agent toggle: reads the host's current value,
+    /// or sets it when `show` is present, then replies with the effective one.
+    fn op_system_agent_ui(&mut self, msg: &Value) {
+        if let Some(show) = msg.get("show").and_then(Value::as_bool) {
+            let arg = if show { "true" } else { "false" };
+            match host::execute_command("agents.setAgentUiVisible", Some(arg)) {
+                Ok(_) => self.system_agent_ui = Some(show),
+                Err(error) => {
+                    // An installed IDE built before the `agents.setAgentUiVisible`
+                    // action answers NotFound; say what to update instead of
+                    // showing the raw command id.
+                    let text = match error {
+                        Error::NotFound(_) => "This OpenIDEA build has no agent-UI toggle yet. \
+                            Rebuild or update OpenIDEA from the source that includes the \
+                            `agents.setAgentUiVisible` action, then try again."
+                            .to_owned(),
+                        other => other.to_string(),
+                    };
+                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": text }));
+                }
+            }
+        } else {
+            self.refresh_system_agent_ui();
+        }
+        self.send_to_page(&json!({
+            "op": "system-agent-ui",
+            "visible": self.system_agent_ui.unwrap_or(true),
+        }));
+    }
+
+    /// Marks the commit-message generation in flight in the host's `when`
+    /// context, so the commit toolbar swaps the plugin icon for a spinner.
+    fn set_commit_busy(&self, busy: bool) {
+        if let Err(error) = host::set_context("commitBusy", busy) {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot set commitBusy context: {error}"),
+            );
+        }
+    }
+
+    /// Starts a one-shot agent run that writes a commit message for the commit
+    /// the user is preparing, then applies it to the commit box when the agent
+    /// finishes (see [`AgentGui::pump_commit`]). Reads the draft through
+    /// OpenIDEA's commit API, so it only works from a command of a trusted
+    /// project window.
+    fn start_commit_generation(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        if let Some(previous) = self.commit_run.take() {
+            let _ = previous.cli.child.kill();
+        }
+        // A replaced run is no longer in flight; any early return below must
+        // not leave the toolbar stuck on the loading icon.
+        self.set_commit_busy(false);
+        let Some(draft) = host::pending_commit()? else {
+            host::notify(
+                NotificationLevel::Warning,
+                "Agent GUI — Commit message",
+                "No Git repository is open in this window.",
+            );
+            return Ok(());
+        };
+        if draft.changes.is_empty() {
+            host::notify(
+                NotificationLevel::Warning,
+                "Agent GUI — Commit message",
+                "No changes are included in the commit.",
+            );
+            return Ok(());
+        }
+        let project = ctx
+            .project()
+            .and_then(|p| p.root().ok())
+            .or_else(|| self.project.clone())
+            .ok_or_else(|| Error::Invalid("open a project first".into()))?;
+        let settings = store::load_panel_settings();
+        let (agent_id, stored_model, stored_provider, stored_format) = {
+            let state = self.ensure_state(&project);
+            let agent_id = if !settings.commit_agent.trim().is_empty()
+                && agents::spec(settings.commit_agent.trim()).is_some()
+            {
+                settings.commit_agent.trim().to_owned()
+            } else {
+                state.agent.clone()
+            };
+            (
+                agent_id.clone(),
+                state.models.get(&agent_id).cloned(),
+                state.providers.get(&agent_id).cloned(),
+                state.api_formats.get(&agent_id).cloned(),
+            )
+        };
+        let agent = agents::spec(&agent_id)
+            .ok_or_else(|| Error::Invalid(format!("unknown agent {agent_id:?}")))?;
+        let model = if !settings.commit_model.trim().is_empty() {
+            Some(settings.commit_model.trim().to_owned())
+        } else {
+            stored_model.filter(|m| !m.trim().is_empty())
+        };
+        let provider_id = if !settings.commit_provider.trim().is_empty() {
+            Some(settings.commit_provider.trim().to_owned())
+        } else {
+            stored_provider.filter(|p| !p.trim().is_empty())
+        };
+        let route = self.provider_with_id(agent.id, provider_id.as_deref(), stored_format.as_deref());
+        let detected_program = self
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == agent.id))
+            .and_then(|d| d.program.clone());
+        let program = detected_program.unwrap_or_else(|| agent.program.to_owned());
+        let patch_path = if agent.model_flag == agents::ModelFlag::Patch {
+            let tag = format!("commit-{}", epoch_ms());
+            self.write_dsh_turn_patch(&program, model.as_deref(), None, &tag)
+        } else {
+            None
+        };
+        let diff = commit_diff(&draft.changes);
+        let mut prompt = models::commit_prompt(&diff, &settings.commit_prompt);
+        let windows = agents::is_windows_path(&project);
+        let flatten = windows && agents::windows_batch_launcher(agent);
+        if flatten {
+            prompt = agents::one_line(&prompt);
+        }
+        let route_overrides = route.as_ref().map(|route| agents::RouteOverrides {
+            base_url: agents::base_url_for(agent, &route.provider.base_url),
+            key_env: agent.env_keys.0,
+            wire_api: agents::wire_api_for(&route.dialect),
+        });
+        let build = |prompt: &str| {
+            let (args, stdin_prompt) = agents::args(
+                agent,
+                Permission::Ask,
+                None,
+                model.as_deref(),
+                None,
+                patch_path.as_deref(),
+                route_overrides.as_ref(),
+                Prompt::Arg(prompt),
+            );
+            let mut cmd = Command::new(&program).args(args);
+            cmd = self.apply_provider_env(cmd, agent, model.as_deref(), route.as_ref());
+            (cmd, stdin_prompt)
+        };
+        let (cmd, mut stdin_prompt) = build(&prompt);
+        let mut sent = prompt.clone();
+        let child = match host::start(&cmd, ctx.project().as_ref()) {
+            Ok(child) => child,
+            Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
+                sent = agents::one_line(&prompt);
+                let (retry_cmd, retry_stdin) = build(&sent);
+                stdin_prompt = retry_stdin;
+                match host::start(&retry_cmd, ctx.project().as_ref()) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        host::notify(
+                            NotificationLevel::Error,
+                            "Agent GUI — Commit message",
+                            &format!("Could not start {}: {error}", agent.label),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            Err(error) => {
+                host::notify(
+                    NotificationLevel::Error,
+                    "Agent GUI — Commit message",
+                    &format!("Could not start {}: {error}", agent.label),
+                );
+                return Ok(());
+            }
+        };
+        drop(build);
+        if stdin_prompt {
+            let _ = child.write(&sent).and_then(|()| child.close_stdin());
+        }
+        self.commit_run = Some(CommitRun {
+            cli: CliRun {
+                child,
+                dialect: agent.dialect,
+                pending: String::new(),
+                stderr: String::new(),
+                text: String::new(),
+                covered: 0,
+                final_text: None,
+                error: None,
+                ticks: 0,
+            },
+            agent_label: agent.label.to_owned(),
+            revision: draft.revision,
+        });
+        self.set_commit_busy(true);
+        if let Err(error) = host::schedule(COMMIT_TIMER, 300) {
+            self.set_commit_busy(false);
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot schedule commit generation: {error}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// One tick of the commit-message agent run: drains its output, collects
+    /// the reply text, and once the CLI exits applies the cleaned message to
+    /// the commit draft (unless the user edited the message meanwhile).
+    fn pump_commit(&mut self) {
+        let done = {
+            let Some(run) = self.commit_run.as_mut() else {
+                return;
+            };
+            run.cli.poll_until_done(400)
+        };
+        if !done {
+            let _ = host::schedule(COMMIT_TIMER, 300);
+            return;
+        }
+        let Some(run) = self.commit_run.take() else {
+            return;
+        };
+        // The run is over whichever way it ended: the commit toolbar goes back
+        // to the plugin's own icon, and no completion popup is raised.
+        self.set_commit_busy(false);
+        if let Some(error) = run.cli.error.clone() {
+            let _ = run.cli.child.kill();
+            host::notify(
+                NotificationLevel::Error,
+                "Agent GUI — Commit message",
+                &format!("{} could not generate a commit message: {error}", run.agent_label),
+            );
+            return;
+        }
+        let raw = run.cli.reply();
+        let message = models::clean_commit_message(&raw);
+        if message.is_empty() {
+            let detail = first_line(&run.cli.stderr);
+            let body = if detail.is_empty() {
+                format!("{} returned no commit message.", run.agent_label)
+            } else {
+                format!("{} returned no commit message: {detail}", run.agent_label)
+            };
+            host::notify(NotificationLevel::Error, "Agent GUI — Commit message", &body);
+            return;
+        }
+        match host::set_commit_message(run.revision, &message) {
+            Ok(()) => {}
+            // The user edited the message meanwhile; their text is kept, silently.
+            Err(Error::Stale) => {}
+            Err(Error::Denied(capability)) => host::notify(
+                NotificationLevel::Error,
+                "Agent GUI — Commit message",
+                &format!(
+                    "Could not set the commit message: permission denied: {capability} is not granted. Allow it in Settings › Plugins › Agent GUI › Permissions."
+                ),
+            ),
+            Err(error) => host::notify(
+                NotificationLevel::Error,
+                "Agent GUI — Commit message",
+                &format!("Could not set the commit message: {error}"),
+            ),
+        }
+    }
+
+    /// Starts the auxiliary model request that names a fresh conversation from
+    /// its first question. Only a configured shared provider can be called
+    /// directly (a CLI's own login is not exposed to the plugin); the caller
+    /// falls back to the CLI run or the deterministic title when this returns
+    /// `false`.
+    fn start_title_fetch(
+        &mut self,
+        project: &str,
+        chat_id: &str,
+        expected: &str,
+        fallback: &str,
+        question: &str,
+        route: &RouteProvider,
+        model: &str,
+    ) -> bool {
+        let input = models::title_prompt(question);
+        let request = match models::title_request(
+            &route.dialect,
+            &route.provider.base_url,
+            &route.provider.api_key,
+            model,
+            models::TITLE_SYSTEM_PROMPT,
+            &input,
+        ) {
+            Ok(request) => request,
+            Err(_) => return false,
+        };
+        let Ok(stream) = host::fetch_stream(&request) else {
+            return false;
+        };
+        let status = stream.status();
+        self.title_fetch = Some(TitleFetch {
+            project: project.to_owned(),
+            chat_id: chat_id.to_owned(),
+            expected: expected.to_owned(),
+            fallback: fallback.to_owned(),
+            dialect: route.dialect.clone(),
+            status,
+            stream,
+            body: Vec::new(),
+            ticks: 0,
+        });
+        schedule_job();
+        true
+    }
+
+    /// One tick of an in-flight title request. A response is small; it is read
+    /// on the job timer and applied to the chat only when the chat still
+    /// carries the expected title (a user rename wins). A failed request
+    /// applies the deterministic fallback title instead of leaving "New chat".
+    fn pump_title_fetch(&mut self) {
+        let Some(fetch) = self.title_fetch.as_mut() else {
+            return;
+        };
+        fetch.ticks += 1;
+        let mut failed = false;
+        let done = match fetch.stream.read(64 << 10, 0) {
+            Ok(chunk) => {
+                fetch.body.extend_from_slice(&chunk.bytes);
+                chunk.done
+            }
+            Err(_) => {
+                failed = true;
+                true
+            }
+        };
+        if !done && fetch.body.len() < 512 << 10 && fetch.ticks < 200 {
+            schedule_job();
+            return;
+        }
+        let fetch = self.title_fetch.take().expect("fetch just checked");
+        let title = if failed || !done || !(200..300).contains(&fetch.status) {
+            None
+        } else {
+            let body = String::from_utf8_lossy(&fetch.body);
+            models::parse_title_stream(&fetch.dialect, &body)
+                .ok()
+                .map(|raw| store::normalize_title_output(&raw))
+                .filter(|title| !title.is_empty())
+        };
+        let title = title.unwrap_or_else(|| fetch.fallback.clone());
+        if !title.is_empty() {
+            self.apply_generated_title(&fetch.project, &fetch.chat_id, &fetch.expected, &title);
+        }
+    }
+
+    /// Runs the turn's agent CLI once to write the conversation title when the
+    /// turn has no configured API provider to call directly. Returns `false`
+    /// when the process could not be started, so the caller applies the
+    /// deterministic fallback title.
+    #[allow(clippy::too_many_arguments)]
+    fn start_title_cli(
+        &mut self,
+        ctx: &Invocation,
+        project: &str,
+        chat_id: &str,
+        expected: &str,
+        fallback: &str,
+        question: &str,
+        agent: &agents::AgentSpec,
+        program: &str,
+        model: Option<&str>,
+        route: Option<&RouteProvider>,
+    ) -> bool {
+        if self.title_cli.is_some() {
+            return false;
+        }
+        let effort = title_effort(agent);
+        let patch_path = if agent.model_flag == agents::ModelFlag::Patch {
+            let tag = format!("title-{}", epoch_ms());
+            self.write_dsh_turn_patch(program, model, effort, &tag)
+        } else {
+            None
+        };
+        let mut prompt = models::title_cli_prompt(question);
+        let windows = agents::is_windows_path(project);
+        let flatten = windows && agents::windows_batch_launcher(agent);
+        if flatten {
+            prompt = agents::one_line(&prompt);
+        }
+        let route_overrides = route.map(|route| agents::RouteOverrides {
+            base_url: agents::base_url_for(agent, &route.provider.base_url),
+            key_env: agent.env_keys.0,
+            wire_api: agents::wire_api_for(&route.dialect),
+        });
+        let build = |prompt: &str| {
+            let (args, stdin_prompt) = agents::args(
+                agent,
+                Permission::Ask,
+                None,
+                model,
+                effort,
+                patch_path.as_deref(),
+                route_overrides.as_ref(),
+                Prompt::Arg(prompt),
+            );
+            let mut cmd = Command::new(program).args(args);
+            cmd = self.apply_provider_env(cmd, agent, model, route);
+            (cmd, stdin_prompt)
+        };
+        let (cmd, mut stdin_prompt) = build(&prompt);
+        let mut sent = prompt.clone();
+        let child = match host::start(&cmd, ctx.project().as_ref()) {
+            Ok(child) => child,
+            Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
+                sent = agents::one_line(&prompt);
+                let (retry_cmd, retry_stdin) = build(&sent);
+                stdin_prompt = retry_stdin;
+                match host::start(&retry_cmd, ctx.project().as_ref()) {
+                    Ok(child) => child,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        };
+        drop(build);
+        if stdin_prompt {
+            let _ = child.write(&sent).and_then(|()| child.close_stdin());
+        }
+        self.title_cli = Some(TitleCliRun {
+            cli: CliRun {
+                child,
+                dialect: agent.dialect,
+                pending: String::new(),
+                stderr: String::new(),
+                text: String::new(),
+                covered: 0,
+                final_text: None,
+                error: None,
+                ticks: 0,
+            },
+            project: project.to_owned(),
+            chat_id: chat_id.to_owned(),
+            expected: expected.to_owned(),
+            fallback: fallback.to_owned(),
+        });
+        schedule_job();
+        true
+    }
+
+    /// One tick of the CLI title run: once the agent exits, applies the
+    /// normalized one-sentence title, or the deterministic fallback when it
+    /// failed or returned nothing usable.
+    fn pump_title_cli(&mut self) {
+        let done = {
+            let Some(run) = self.title_cli.as_mut() else {
+                return;
+            };
+            run.cli.poll_until_done(200)
+        };
+        if !done {
+            schedule_job();
+            return;
+        }
+        let Some(run) = self.title_cli.take() else {
+            return;
+        };
+        let title = if run.cli.error.is_none() {
+            let raw = run.cli.reply();
+            let title = store::normalize_title_output(&raw);
+            if title.is_empty() { None } else { Some(title) }
+        } else {
+            None
+        };
+        let title = title.unwrap_or_else(|| run.fallback.clone());
+        if !title.is_empty() {
+            self.apply_generated_title(&run.project, &run.chat_id, &run.expected, &title);
+        }
+    }
+
+    /// Replaces a chat's placeholder title with the generated one, unless the
+    /// user renamed it in the meantime or the chat was deleted.
+    fn apply_generated_title(&mut self, project: &str, chat_id: &str, expected: &str, title: &str) {
+        let visible = self.chat.as_ref().is_some_and(|open| open.id == chat_id);
+        let background = self.background.contains_key(chat_id);
+        let mut slot: Option<Chat> = if visible {
+            self.chat.take()
+        } else if background {
+            self.background.remove(chat_id)
+        } else {
+            store::load_chat(project, chat_id)
+        };
+        let Some(mut chat) = slot.take() else {
+            return;
+        };
+        if chat.title.as_str() != expected {
+            if visible {
+                self.chat = Some(chat);
+            } else if background {
+                self.background.insert(chat_id.to_owned(), chat);
+            }
+            return;
+        }
+        chat.title = title.to_owned();
+        // Update only the list entry: naming a conversation must not change
+        // which conversation the main panel has open.
+        self.ensure_state(project).touch_meta(&chat);
+        let _ = store::save_chat(project, &mut chat);
+        if visible {
+            self.chat = Some(chat);
+        } else if background || self.runs.contains_key(chat_id) {
+            self.background.insert(chat_id.to_owned(), chat);
+        }
+        self.save_state(project);
+        self.send_to_page(&json!({
+            "op": "title",
+            "chatId": chat_id,
+            "title": title,
+        }));
+    }
+
+    // ------------------------------------------------------- version listings
+
+    /// Answers the page's `versions` request. Cached lists are returned at
+    /// once; `refresh` (a click on a refresh button) queues a fetch. Without
+    /// `refresh`, only agents with no cached list are fetched.
+    fn op_versions(&mut self, msg: &Value) {
+        let agent = msg.get("agent").and_then(Value::as_str).unwrap_or_default();
+        let refresh = msg.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+        let Some(spec) = agents::spec(agent) else {
+            return;
+        };
+        if !install::is_managed(spec) {
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": agent,
+                "versions": [],
+                "error": null,
+                "managed": false,
+            }));
+            return;
+        }
+        let cache = store::load_version_cache();
+        if !refresh && let Some(entry) = cache.get(agent) {
+            // A cached failure is answered as a failure: opening the panel
+            // again must not repeat a request that just failed. Only the
+            // refresh button (or the daily sweep) retries it.
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": agent,
+                "versions": entry.versions,
+                "error": entry.error,
+                "cached": true,
+            }));
+            return;
+        }
+        // Stale data can be shown while the fresh fetch runs.
+        if let Some(entry) = cache.get(agent)
+            && !entry.versions.is_empty()
+        {
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": agent,
+                "versions": entry.versions,
+                "error": null,
+                "cached": true,
+                "refreshing": true,
+            }));
+        }
+        self.queue_version_fetch(agent, refresh);
+    }
+
+    fn queue_version_fetch(&mut self, agent: &str, explicit: bool) {
+        let Some(spec) = agents::spec(agent) else {
+            return;
+        };
+        let id = spec.id;
+        if self.version_queue.iter().any(|queued| *queued == id)
+            || self.version_run.as_ref().is_some_and(|run| run.id == id)
+        {
+            return;
+        }
+        self.version_queue.push_back(id);
+        if explicit {
+            self.send_to_page(&json!({
+                "op": "versions-loading",
+                "agent": id,
+            }));
+        }
+        schedule_version_fetch();
+    }
+
+    /// One tick of the version-listing queue: drains the running listing,
+    /// then starts the next. A listing never blocks probes or installs.
+    fn pump_versions(&mut self) {
+        if let Some(run) = self.version_run.as_mut() {
+            run.ticks += 1;
+            let mut status: Option<i32> = None;
+            match run.child.poll(32 << 10) {
+                Ok(chunk) => {
+                    run.stdout.push_str(&chunk.stdout);
+                    run.stderr.push_str(&chunk.stderr);
+                    if chunk.status.is_some() || run.ticks >= VERSION_TIMEOUT_TICKS {
+                        if chunk.status.is_none() {
+                            let _ = run.child.kill();
+                        }
+                        status = Some(chunk.status.unwrap_or(-1));
+                    }
+                }
+                Err(error) => {
+                    run.stderr.push_str(&error.to_string());
+                    status = Some(-1);
+                }
+            }
+            if let Some(status) = status {
+                self.finish_version_run(status);
+            } else {
+                schedule_version_fetch();
+            }
+            return;
+        }
+        // Two npm processes on the same global install tree fight on Windows;
+        // wait for an install to finish before listing versions. Probes are
+        // separate children and do not conflict.
+        if self.job.is_some() {
+            // Wait for the install instead of polling every 250 ms.
+            let _ = host::schedule(VERSION_TIMER, 2_000);
+            return;
+        }
+        let Some(id) = self.version_queue.pop_front() else {
+            return;
+        };
+        let Some(agent) = agents::spec(id) else {
+            return;
+        };
+        let Some(package) = install::package(agent) else {
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": id,
+                "versions": [],
+                "error": null,
+            }));
+            return;
+        };
+        let program = "npm";
+        let args = install::command("versions", package, "");
+        let cmd = Command::new(program).args(args);
+        match host::start(&cmd, None) {
+            Ok(child) => {
+                self.version_run = Some(VersionRun {
+                    id,
+                    child,
+                    ticks: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+                schedule_version_fetch();
+            }
+            Err(error) => {
+                self.send_to_page(&json!({
+                    "op": "versions",
+                    "agent": id,
+                    "error": if matches!(error, Error::Denied(_)) {
+                        format!("{}: process:{program}", t_job("denied"))
+                    } else {
+                        error.to_string()
+                    },
+                }));
+                schedule_version_fetch();
+            }
+        }
+    }
+
+    fn finish_version_run(&mut self, status: i32) {
+        let Some(run) = self.version_run.take() else {
+            return;
+        };
+        let versions = install::parse_versions(&run.stdout);
+        if status != 0 && versions.is_empty() {
+            let detail = if run.stderr.trim().is_empty() {
+                t_job("step-failed").to_owned()
+            } else {
+                install::summarize_error(&run.stderr)
+            };
+            store::cache_version_error(run.id, &detail);
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": run.id,
+                "error": detail,
+            }));
+        } else if versions.is_empty() {
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": run.id,
+                "versions": [],
+                "error": null,
+            }));
+        } else {
+            store::cache_version_list(run.id, &versions);
+            self.send_to_page(&json!({
+                "op": "versions",
+                "agent": run.id,
+                "versions": versions,
+                "selected": versions.first(),
+                "error": null,
+            }));
+        }
+        if !self.version_queue.is_empty() {
+            schedule_version_fetch();
+        }
+    }
+
+    /// The daily silent refresh of every managed agent's published versions.
+    /// Runs only when the panel is idle and the cached lists are a day old.
+    fn maybe_daily_version_fetch(&mut self) {
+        if !self.runs.is_empty()
+            || self.job.is_some()
+            || self.version_run.is_some()
+            || !self.version_queue.is_empty()
+        {
+            return;
+        }
+        let cache = store::load_version_cache();
+        let stale = agents::AGENTS
+            .iter()
+            .filter(|a| install::is_managed(a))
+            .any(|a| {
+                cache
+                    .get(a.id)
+                    .is_none_or(|entry| now().saturating_sub(entry.at) >= VERSION_CACHE_TTL)
+            });
+        if !stale {
+            return;
+        }
+        for agent in agents::AGENTS.iter().filter(|a| install::is_managed(a)) {
+            let fresh = cache
+                .get(agent.id)
+                .is_some_and(|entry| now().saturating_sub(entry.at) < VERSION_CACHE_TTL);
+            if !fresh {
+                self.version_queue.push_back(agent.id);
+            }
+        }
+        if !self.version_queue.is_empty() {
+            schedule_version_fetch();
+        }
+    }
+
+    fn op_delete_provider(&mut self, id: &str) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let mut providers = store::load_providers();
+        providers.retain(|p| p.id != id);
+        let _ = store::save_providers(&providers);
+        if let Some(state) = &mut self.state {
+            state.providers.retain(|_, value| value != id);
+        }
+        self.save_state(&project);
+        self.snapshot(json!({}));
+    }
+
+    /// Turns one configuration on or off from the list. Disabling never drops
+    /// the key or the model list, and an agent that had selected it keeps the
+    /// choice: `provider_for` skips it while it is off, so re-enabling restores
+    /// the agent to that endpoint without re-picking anything.
+    fn op_toggle_provider(&mut self, id: &str, enabled: bool) {
+        if !store::set_provider_enabled(id, enabled) {
+            return;
+        }
+        self.snapshot(json!({}));
+    }
+
+    /// One saved provider's key, for the form's "Show" button.
+    fn op_provider_key(&mut self, msg: &Value) {
+        let id = msg.get("id").and_then(Value::as_str).unwrap_or_default();
+        let saved = store::provider_key(id);
+        self.send_to_page(&json!({
+            "op": "provider-key",
+            "id": id,
+            "key": saved,
+        }));
+    }
+
+    /// Starts an install/update/uninstall job for one agent. One at a
+    /// time: two `npm install -g` runs on Windows fight over the same files,
+    /// and two builds would write the same checkout. Version listings and
+    /// probes are separate queues, so they never wait on an install and an
+    /// install never waits on them.
+    fn start_job(&mut self, agent_id: &str, kind: &str, version: &str) {
+        if self.job.is_some() {
+            self.send_to_page(&json!({ "op": "toast", "level": "warning", "text": t_job("busy") }));
+            return;
+        }
+        let Some(agent) = agents::spec(agent_id) else {
+            self.send_to_page(&json!({ "op": "toast", "level": "error", "text": format!("unknown agent {agent_id}") }));
+            return;
+        };
+        // Updating means "move to the chosen version": the pick is compared
+        // with what is installed. Equal is a no-op, higher is an update, and
+        // lower is a downgrade (uninstall, then install the chosen version).
+        let mut kind = kind;
+        if kind == "versions" {
+            // Version listings are a separate queue now (see `op_versions`);
+            // an old page build may still send the job-style message.
+            self.queue_version_fetch(agent.id, true);
+            return;
+        }
+        let version = version.to_owned();
+        if matches!(kind, "update" | "downgrade") && !version.is_empty() {
+            let current = self
+                .detected
+                .as_ref()
+                .and_then(|list| list.iter().find(|d| d.id == agent.id))
+                .and_then(|d| d.version.as_deref())
+                .and_then(install::version_core);
+            let chosen = install::version_core(&version);
+            if let (Some(current), Some(chosen)) = (current, chosen) {
+                match install::compare_versions(&chosen, &current) {
+                    std::cmp::Ordering::Equal => {
+                        self.send_to_page(&json!({
+                            "op": "toast",
+                            "level": "info",
+                            "text": t_job("same-version"),
+                        }));
+                        return;
+                    }
+                    std::cmp::Ordering::Greater => kind = "update",
+                    std::cmp::Ordering::Less => kind = "downgrade",
+                }
+            }
+        }
+        let Some(package) = install::package(agent) else {
+            self.send_to_page(
+                &json!({ "op": "toast", "level": "error", "text": t_job("no-package") }),
+            );
+            return;
+        };
+        let steps = install::npm_steps(kind, package, &version);
+        self.begin_job(agent.id, kind, steps, false, version);
+    }
+
+    /// Queues a fresh job and starts its first step.
+    fn begin_job(
+        &mut self,
+        agent: &'static str,
+        kind: &str,
+        steps: Vec<install::Step>,
+        resolving: bool,
+        version: String,
+    ) {
+        let job = install::InstallJob::new(
+            new_id("job"),
+            agent,
+            kind.to_owned(),
+            steps,
+            resolving,
+            version,
+        );
+        let id = job.id.clone();
+        self.job = Some(job);
+        self.send_to_page(&json!({
+            "op": "job",
+            "id": id,
+            "agent": agent,
+            "kind": kind,
+            "status": "running",
+            "line": t_job("starting"),
+        }));
+        self.spawn_job_step();
+    }
+
+    /// Starts the job's current step, reporting the step label first.
+    fn spawn_job_step(&mut self) {
+        let Some(job) = self.job.as_ref() else { return };
+        let Some(step) = job.steps.get(job.index).cloned() else {
+            self.finish_job_without_steps();
+            return;
+        };
+        self.run_job_step(step.label.clone(), &step.program, step.args);
+    }
+
+    /// Runs the current step again with different arguments (the registry
+    /// retry), keeping the step's label and the job's position.
+    fn restart_job_step(&mut self, args: Vec<String>) {
+        let Some(job) = self.job.as_ref() else { return };
+        let Some(step) = job.steps.get(job.index) else {
+            return;
+        };
+        let (label, program) = (step.label.clone(), step.program.clone());
+        self.run_job_step(label, &program, args);
+    }
+
+    /// Starts one step's child and arms the job's poll timer.
+    fn run_job_step(&mut self, label: String, program: &str, args: Vec<String>) {
+        let Some(job) = self.job.as_ref() else { return };
+        let identity = (job.id.clone(), job.agent, job.kind.clone());
+        self.send_to_page(&json!({
+            "op": "job",
+            "id": identity.0,
+            "agent": identity.1,
+            "kind": identity.2,
+            "status": "running",
+            "line": label,
+        }));
+        let cmd = Command::new(program).args(args);
+        match host::start(&cmd, None) {
+            Ok(child) => {
+                if let Some(job) = self.job.as_mut() {
+                    job.child = Some(child);
+                    job.exit = None;
+                    job.pending.clear();
+                    job.pending_err.clear();
+                    job.stderr.clear();
+                    job.lines.clear();
+                    job.idle_ticks = 0;
+                    job.total_ticks = 0;
+                }
+                schedule_job();
+            }
+            Err(error) => {
+                let capability = format!("process:{program}");
+                let detail = match &error {
+                    Error::Denied(_) => format!("{}: {capability}", t_job("denied")),
+                    _ => format!("{}: {error}", t_job("start-failed")),
+                };
+                self.fail_job(identity.1, &identity.2, &detail);
+            }
+        }
+    }
+
+    /// Finishes a job that turned out to have nothing to run.
+    fn finish_job_without_steps(&mut self) {
+        let Some(job) = self.job.take() else { return };
+        self.send_to_page(&json!({
+            "op": "job",
+            "agent": job.agent,
+            "kind": job.kind,
+            "status": "done",
+            "line": "",
+        }));
+    }
+
+    /// Reports a failed job and clears it.
+    fn fail_job(&mut self, agent: &str, kind: &str, detail: &str) {
+        self.job = None;
+        self.send_to_page(&json!({
+            "op": "job",
+            "agent": agent,
+            "kind": kind,
+            "status": "error",
+            "line": detail,
+        }));
+        // A listing that waited for this install can start now.
+        if !self.version_queue.is_empty() {
+            schedule_version_fetch();
+        }
+    }
+
+    /// Stops the running job and reports it as cancelled. A build in
+    /// progress leaves a partial checkout behind; the next install of that
+    /// version removes it first.
+    fn cancel_job(&mut self) {
+        let Some(job) = self.job.as_mut() else { return };
+        if let Some(child) = &job.child {
+            let _ = child.kill();
+        }
+        let identity = (job.agent, job.kind.clone());
+        self.job = None;
+        self.send_to_page(&json!({
+            "op": "job",
+            "agent": identity.0,
+            "kind": identity.1,
+            "status": "cancelled",
+            "line": t_job("cancelled"),
+        }));
+        if !self.version_queue.is_empty() {
+            schedule_version_fetch();
+        }
+    }
+
+    /// One wake of the install job: drain the current step, then move on,
+    /// stop with its error, or report the job done.
+    fn pump_job(&mut self) {
+        let mut fresh: Vec<String> = Vec::new();
+        let mut step_done = false;
+        {
+            let Some(job) = self.job.as_mut() else { return };
+            match &job.child {
+                None => step_done = true,
+                Some(child) => {
+                    job.total_ticks = job.total_ticks.saturating_add(1);
+                    let mut quiet = true;
+                    for _ in 0..8 {
+                        let chunk = match child.poll(32 << 10) {
+                            Ok(chunk) => chunk,
+                            Err(error) => {
+                                job.exit = Some(-1);
+                                job.stderr.push_str(&error.to_string());
+                                step_done = true;
+                                break;
+                            }
+                        };
+                        if !chunk.stdout.is_empty() || !chunk.stderr.is_empty() {
+                            quiet = false;
+                        }
+                        // The error tail is kept whole for the failure report;
+                        // the same lines also stream so a slow build shows
+                        // something. git and pnpm report progress on stderr.
+                        job.stderr.push_str(&chunk.stderr);
+                        if job.stderr.len() > 16 << 10 {
+                            let mut cut = job.stderr.len() - (8 << 10);
+                            while !job.stderr.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            job.stderr = job.stderr.split_off(cut);
+                        }
+                        if !chunk.stdout.is_empty() {
+                            job.pending.push_str(&chunk.stdout);
+                            // Only a version-listing step is parsed later; build
+                            // output is streamed and dropped instead of kept.
+                            let keep = job.kind == "versions" || job.resolving;
+                            while let Some(index) = job.pending.find('\n') {
+                                let line: String = job.pending.drain(..=index).collect();
+                                let line = line.trim().to_owned();
+                                if !line.is_empty() {
+                                    if keep {
+                                        job.lines.push(line.clone());
+                                    }
+                                    // npm's "your .npmrc allow-scripts setting is
+                                    // ignored" notice is about the flag the panel
+                                    // deliberately passes; it is not output the
+                                    // user should read, and never a failure.
+                                    if !install::is_benign_warning(&line) {
+                                        fresh.push(line);
+                                    }
+                                }
+                            }
+                        }
+                        if !chunk.stderr.is_empty() {
+                            job.pending_err.push_str(&chunk.stderr);
+                            while let Some(index) = job.pending_err.find('\n') {
+                                let line: String = job.pending_err.drain(..=index).collect();
+                                let line = line.trim().to_owned();
+                                if !line.is_empty() && !install::is_benign_warning(&line) {
+                                    fresh.push(line);
+                                }
+                            }
+                        }
+                        if chunk.status.is_some() {
+                            job.exit = chunk.status;
+                            step_done = true;
+                            break;
+                        }
+                        if chunk.stdout.is_empty() && chunk.stderr.is_empty() {
+                            break;
+                        }
+                    }
+                    // A step that has gone quiet for too long, or has simply run
+                    // far longer than any install should, is killed: leaving the
+                    // spinner up forever would also keep every other install
+                    // waiting on the one-job-at-a-time rule.
+                    if !step_done {
+                        job.idle_ticks = if quiet { job.idle_ticks.saturating_add(1) } else { 0 };
+                        let (idle_limit, total_limit) =
+                            (install::STEP_IDLE_TIMEOUT_TICKS, install::STEP_MAX_TICKS);
+                        let over_total = job.total_ticks >= total_limit;
+                        let stalled = job.idle_ticks >= idle_limit || over_total;
+                        if stalled {
+                            let _ = child.kill();
+                            job.exit = Some(-1);
+                            let why = if over_total {
+                                t_job("step-timeout")
+                            } else {
+                                t_job("step-stalled")
+                            };
+                            job.stderr.push_str(why);
+                            step_done = true;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(job) = self.job.as_ref() else { return };
+        let identity = (job.id.clone(), job.agent, job.kind.clone());
+        for line in fresh {
+            self.send_to_page(&json!({
+                "op": "job",
+                "id": identity.0,
+                "agent": identity.1,
+                "kind": identity.2,
+                "status": "running",
+                "line": line,
+            }));
+        }
+        if !step_done {
+            schedule_job();
+            return;
+        }
+
+        // The step ended: collect its result before borrowing again.
+        let (exit, stderr) = {
+            let job = self.job.as_mut().expect("job still set");
+            if !job.pending.trim().is_empty() {
+                job.lines.push(job.pending.trim().to_owned());
+            }
+            job.pending.clear();
+            job.pending_err.clear();
+            (
+                job.exit.take().unwrap_or(-1),
+                std::mem::take(&mut job.stderr).trim().to_owned(),
+            )
+        };
+        if exit != 0 {
+            let best_effort = self.job.as_ref().is_some_and(|job| {
+                job.steps
+                    .get(job.index)
+                    .is_some_and(|step| step.best_effort)
+            });
+            if !best_effort {
+                // A mirror that never synced a platform-native package fails
+                // the install with a 404. The package itself exists upstream,
+                // so the step runs once more against the public registry.
+                let retry = self.job.as_mut().and_then(|job| {
+                    if job.public_registry || !install::registry_missing_package(&stderr) {
+                        return None;
+                    }
+                    let step = job.steps.get_mut(job.index)?;
+                    let args = step.registry_retry.take()?;
+                    job.public_registry = true;
+                    Some(args)
+                });
+                if let Some(args) = retry {
+                    self.send_to_page(&json!({
+                        "op": "job",
+                        "id": identity.0,
+                        "agent": identity.1,
+                        "kind": identity.2,
+                        "status": "running",
+                        "line": t_job("public-registry"),
+                    }));
+                    self.restart_job_step(args);
+                    return;
+                }
+                let detail = if stderr.is_empty() {
+                    t_job("step-failed").to_owned()
+                } else {
+                    install::summarize_error(&stderr)
+                };
+                self.fail_job(identity.1, &identity.2, &detail);
+                return;
+            }
+            // A best-effort cleanup step failed: the install that follows is
+            // what the job is for, so continue.
+            self.send_to_page(&json!({
+                "op": "job",
+                "id": identity.0,
+                "agent": identity.1,
+                "kind": identity.2,
+                "status": "running",
+                "line": t_job("cleanup-skipped"),
+            }));
+        }
+
+        // npm can exit 0 after blocking dependency lifecycle scripts (dsh needs
+    // node-pty and koffi built; a bare --allow-scripts=<pkg> entry replaces the
+    // user's own .npmrc allowlist, so the dependencies fall out of it). The
+    // step runs once more with every blocked name added.
+    if exit == 0
+        && let Some(args) = self.scripts_retry_args(&stderr)
+    {
+        self.send_to_page(&json!({
+            "op": "job",
+            "id": identity.0,
+            "agent": identity.1,
+            "kind": identity.2,
+            "status": "running",
+            "line": t_job("scripts-allow"),
+        }));
+        self.restart_job_step(args);
+        return;
+    }
+
+        let more = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.index + 1 < job.steps.len());
+        if more {
+            if let Some(job) = self.job.as_mut() {
+                job.index += 1;
+                job.child = None;
+                job.lines.clear();
+            }
+            self.spawn_job_step();
+            return;
+        }
+        // An npm install can exit 0 and still leave an unusable launcher: a
+        // missing platform-native optional dependency (a mirror that never
+        // synced it) leaves claude code's placeholder in place, which Windows
+        // refuses to run at all. The package is fine upstream, so the install
+        // runs once more against the public registry before it is reported as
+        // either done or failed.
+        let already_upstream = self.job.as_ref().is_some_and(|job| job.public_registry);
+        if already_upstream {
+            // Already retried upstream: a broken launcher now is the answer.
+            if let Some(detail) = self.check_installed_launcher()
+                && let Some(job) = self.job.as_ref()
+            {
+                let (agent, kind) = (job.agent, job.kind.clone());
+                self.fail_job(agent, &kind, &detail);
+                self.ensure_detection();
+                self.probe_agent(agent);
+                return;
+            }
+        }
+        if self.job.as_ref().is_some_and(|job| !job.public_registry)
+            && let Some(args) = self.launcher_retry_args()
+        {
+            if let Some(job) = self.job.as_mut() {
+                job.public_registry = true;
+            }
+            self.send_to_page(&json!({
+                "op": "job",
+                "id": identity.0,
+                "agent": identity.1,
+                "kind": identity.2,
+                "status": "running",
+                "line": t_job("public-registry"),
+            }));
+            self.restart_job_step(args);
+            return;
+        }
+        self.complete_job();
+    }
+
+    /// Whether the agent whose install just finished has a launcher that
+    /// answers `--version`; the failure text when it does not.
+    fn check_installed_launcher(&self) -> Option<String> {
+        let job = self.job.as_ref()?;
+        if matches!(job.kind.as_str(), "uninstall" | "versions") {
+            return None;
+        }
+        let spec = agents::spec(job.agent)?;
+        verify_launcher(spec).err().map(|failure| failure.detail)
+    }
+
+    /// The arguments of the current step's "allow the blocked scripts too" retry,
+/// when npm named blocked packages and the retry has not run yet.
+    fn scripts_retry_args(&mut self, stderr: &str) -> Option<Vec<String>> {
+        let blocked = install::blocked_script_packages(stderr);
+        if blocked.is_empty() {
+            return None;
+        }
+        let job = self.job.as_ref()?;
+        if matches!(job.kind.as_str(), "uninstall" | "versions") {
+            return None;
+        }
+        let step = job.steps.get(job.index)?;
+        if step.scripts_retry.is_some() {
+            return None; // the retry already ran and still warned
+        }
+        let package = install::package(agents::spec(job.agent)?)?;
+        let version = job.version.clone();
+        let kind = job.kind.clone();
+        let registry = job.public_registry.then_some("https://registry.npmjs.org");
+        // Merge: the package, the blocked dependencies, and any names the user's
+        // own npm configuration already allowed, so this retry never takes an
+        // install script away that used to run.
+        let mut extra = blocked;
+        extra.extend(install::configured_allow_scripts());
+        let args = install::allow_scripts_command(&kind, package, &version, &extra, registry);
+        if let Some(job) = self.job.as_mut()
+            && let Some(step) = job.steps.get_mut(job.index)
+        {
+            step.scripts_retry = Some(args.clone());
+        }
+        Some(args)
+    }
+
+    /// The arguments of the current step's public-registry retry, when this
+    /// job has one and has not used it yet.
+    fn launcher_retry_args(&self) -> Option<Vec<String>> {
+        let job = self.job.as_ref()?;
+        if matches!(job.kind.as_str(), "uninstall" | "versions") {
+            return None;
+        }
+        // Only a *broken* launcher asks for a retry here; a successful one goes on
+        // to complete, and a grant refusal is not an install problem at all (the
+        // program is fine — OpenIDEA just will not run it), so retrying the same
+        // install would only replace the approved file and fail the same way.
+        let spec = agents::spec(job.agent)?;
+        verify_launcher(spec).err().filter(|failure| failure.retryable)?;
+        let step = job.steps.get(job.index)?;
+        step.registry_retry.clone()
+    }
+
+    /// The last step succeeded: record the result and tell the page.
+    fn complete_job(&mut self) {
+        let Some(job) = self.job.take() else { return };
+        // The launcher was checked (and retried upstream if needed) before this;
+        // reaching here means it answers `--version`.
+        self.send_to_page(&json!({
+            "op": "job",
+            "agent": job.agent,
+            "kind": job.kind,
+            "status": "done",
+            "line": "",
+        }));
+        // The install changed this agent's version: probe it now, before the
+        // snapshot, so the list moves it out of "not installed" in the same
+        // update. A launcher the host has not approved yet triggers the
+        // host's confirmation prompt here, and succeeds once the user allows it.
+        // The published list is unchanged, so it stays cached.
+        self.ensure_detection();
+        self.probe_agent(job.agent);
+        if !self.version_queue.is_empty() {
+            schedule_version_fetch();
+        }
+        self.snapshot(json!({}));
+    }
+
+    /// Re-probes the installed agents. Only a button click reaches this; the
+    /// page never probes on its own.
+    fn op_refresh_agents(&mut self, msg: &Value) {
+        let only = msg.get("agent").and_then(Value::as_str);
+        let silent = msg.get("silent").and_then(Value::as_bool).unwrap_or(false);
+        if silent {
+            match only {
+                Some(id) => self.queue_probes(Some(id), false),
+                None => self.queue_stale_probes(),
+            }
+            return;
+        }
+        self.queue_probes(only, true);
+        self.push_agents(true);
+    }
+
+    /// Silently re-probes agents that are not known to be installed (or need
+    /// re-approval). Called when the panel regains focus or its Agents page
+    /// opens, so an install or a re-authorization made meanwhile shows up
+    /// without a manual refresh.
+    fn queue_stale_probes(&mut self) {
+        self.ensure_detection();
+        let stale: Vec<&'static str> = self
+            .detected
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    // A denied agent is skipped here: the user just declined the
+                    // host's prompt, and a focus tick must not ask again until
+                    // they click Re-approve or the plugin is rebuilt.
+                    .filter(|d| d.installed != Some(true) && d.denied.is_none())
+                    .map(|d| d.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if stale.is_empty() {
+            return;
+        }
+        for id in stale {
+            if !self.probe_queue.contains(&id) {
+                self.probe_queue.push_back(id);
+            }
+        }
+        schedule_probe();
+    }
+
+    /// Opens Settings › Plugins at this plugin's permissions, where the user
+    /// can grant `process:<agent>` for another CLI.
+    fn op_open_permissions(&mut self) {
+        let _ = host::open_permissions();
+    }
+
+    fn op_open_url(&mut self, msg: &Value) {
+        let Some(url) = msg.get("url").and_then(Value::as_str) else {
+            return;
+        };
+        if let Err(error) = host::open_url(url) {
+            self.send_to_page(
+                &json!({ "op": "toast", "level": "error", "text": error.to_string() }),
+            );
+        }
+    }
+
+    /// Shows the setup command in a notification the user can copy from.
+    fn op_setup(&mut self, msg: &Value) {
+        let Some(id) = msg.get("agent").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(agent) = agents::spec(id) else {
+            return;
+        };
+        let body = format!(
+            "Run this to install {}:\n\n{}",
+            agent.label, agent.setup_command
+        );
+        host::notify(NotificationLevel::Info, "Agent GUI — Install agent", &body);
+    }
+
+    fn handle_message(&mut self, ctx: &Invocation, text: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        let op = msg.get("op").and_then(Value::as_str).unwrap_or_default();
+        let result = match op {
+            "ready" | "snapshot" => {
+                if let Ok(project) = self.ensure_project(ctx) {
+                    // Mark an interrupted stream as stopped when the panel reopens.
+                    let busy = self.runs.keys().cloned().collect::<Vec<_>>();
+                    if let Some(chat) = self.chat.as_mut() {
+                        let running = busy.contains(&chat.id);
+                        if !running && settle_idle_chat(chat) {
+                            let _ = store::save_chat(&project, chat);
+                        }
+                    }
+                    // A `light` snapshot answers a page that only needs the chat
+                    // list refreshed (a background turn finished): it carries no
+                    // transcript, so a 300-message chat is not serialized for a
+                    // change to the history list.
+                    self.refresh_system_agent_ui();
+                    if msg.get("light").and_then(Value::as_bool).unwrap_or(false) {
+                        self.state_snapshot();
+                    } else {
+                        self.snapshot(json!({}));
+                    }
+                    // Opening the panel is cheap: show the cached versions at
+                    // once and, at most once a day, refresh them silently.
+                    self.maybe_daily_probe();
+                    self.maybe_daily_version_fetch();
+                    if op == "ready" {
+                        self.queue_stale_probes();
+                    }
+                    // A command (send-selection / send-file-path) can reveal the
+                    // panel and post before this page's frame is listening. The
+                    // action is replayed until the page acknowledges its `seq`.
+                    self.replay_pending_compose();
+                }
+                Ok(())
+            }
+            "attach-ack" => {
+                if let Some(seq) = msg.get("seq").and_then(Value::as_u64) {
+                    self.clear_compose_if(seq);
+                }
+                Ok(())
+            }
+            "send" => self.op_send(ctx, &msg),
+            "permission-response" => {
+                let chat_id = msg
+                    .get("chatId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let request_id = msg
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let decision = msg
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("deny");
+                let permission = msg.get("permission").and_then(Value::as_str);
+                self.op_permission_response(chat_id, request_id, decision, permission);
+                Ok(())
+            }
+            "cancel" => {
+                // Stops the named chat's turn, or the visible chat's when the
+                // page did not name one (a single-turn panel).
+                match msg.get("chatId").and_then(Value::as_str) {
+                    Some(id) => self.op_cancel_chat(id),
+                    None => self.op_cancel(),
+                }
+                Ok(())
+            }
+            // Every chat operation re-derives the project from the invoking
+            // window instead of trusting the cached copy. The host rebuilds an
+            // idle plugin instance (5 min), which starts with no project: an
+            // operation that only read `self.project` was then a silent no-op
+            // — "New chat" and "Delete" did nothing until the panel was told to
+            // resend a snapshot.
+            "new-chat" => self.ensure_project(ctx).map(|_| self.op_new_chat()),
+            // The panel's tabs: each is its own conversation, and they run
+            // beside the one the panel's first tab shows. `tab-chat` fills a
+            // tab, `tab-focus` makes it the conversation the panel restores,
+            // and `tab-close` forgets the membership only.
+            "tab-chat" => self.ensure_project(ctx).and_then(|_| self.op_tab_chat(&msg)),
+            "tab-focus" => {
+                self.ensure_project(ctx)
+                    .map(|_| self.op_tab_focus(msg.get("id").and_then(Value::as_str).unwrap_or_default()))
+            }
+            "tab-close" => {
+                self.ensure_project(ctx).map(|_| {
+                    self.op_tab_close(msg.get("id").and_then(Value::as_str).unwrap_or_default())
+                })
+            }
+            "open-chat" => self
+                .ensure_project(ctx)
+                .and_then(|_| self.op_open_chat(msg.get("id").and_then(Value::as_str).unwrap_or_default())),
+            "delete-chat" => self.ensure_project(ctx).map(|_| {
+                self.op_delete_chat(msg.get("id").and_then(Value::as_str).unwrap_or_default());
+            }),
+            "delete-chats" => self.ensure_project(ctx).map(|_| {
+                // The history page's batch delete: every ticked id at once, with
+                // the same effect as deleting them one by one.
+                let ids: Vec<String> = msg
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.delete_chats(&ids);
+            }),
+            "rename-chat" => self.ensure_project(ctx).map(|_| {
+                self.op_rename(
+                    msg.get("id").and_then(Value::as_str).unwrap_or_default(),
+                    msg.get("title").and_then(Value::as_str).unwrap_or_default(),
+                );
+            }),
+            "files" => {
+                self.op_files(ctx);
+                Ok(())
+            }
+            "open" => {
+                self.op_open_location(&msg);
+                Ok(())
+            }
+            // A changed file's before/after in the diff viewer, and a roll-back
+            // of that file. Both act on the in-memory ledger the turn filled; a
+            // chat reopened in a fresh instance answers that it no longer holds
+            // the text, and the page hides the buttons.
+            "diff" => self.ensure_project(ctx).map(|_| self.op_show_change_diff(&msg)),
+            "revert" => self.ensure_project(ctx).map(|_| self.op_revert_change(&msg)),
+            // The composer bar's bulk action: every file one turn changed, in
+            // one request.
+            "revert-many" => self.ensure_project(ctx).map(|_| self.op_revert_many(&msg)),
+            // A panel-wide toggle, not a project preference: it takes effect for
+            // every window and survives reopening.
+            "set-notify" => {
+                let enabled = msg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if let Err(error) = store::set_notify_on_finish(enabled) {
+                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+                }
+                self.snapshot(json!({}));
+                Ok(())
+            }
+            // Show/hide OpenIDEA's built-in agent UI (the right-sidebar
+            // Agents button, its commit-message button, its Send to Agent
+            // context menus and status bar item) through the host setting.
+            "system-agent-ui" => {
+                self.op_system_agent_ui(&msg);
+                Ok(())
+            }
+            // The Settings › Commit form: the agent/provider/model and extra
+            // instructions used by Generate Commit Message.
+            "set-commit-config" => {
+                let field = |key: &str| {
+                    msg.get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                };
+                if let Err(error) = store::set_commit_config(
+                    field("agent"),
+                    field("provider"),
+                    field("model"),
+                    msg.get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ) {
+                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+                }
+                self.snapshot(json!({}));
+                Ok(())
+            }
+            "prefs" => self.ensure_project(ctx).map(|_| self.op_set_preferences(&msg)),
+            "refresh-agents" => {
+                self.op_refresh_agents(&msg);
+                Ok(())
+            }
+            "provider-key" => self.ensure_project(ctx).map(|_| self.op_provider_key(&msg)),
+            "save-provider" => self.ensure_project(ctx).map(|_| self.op_save_provider(&msg)),
+            "fetch-models" => self.ensure_project(ctx).map(|_| self.op_fetch_models(&msg)),
+            "delete-provider" => self.ensure_project(ctx).map(|_| {
+                self.op_delete_provider(msg.get("id").and_then(Value::as_str).unwrap_or_default());
+            }),
+            "toggle-provider" => self.ensure_project(ctx).map(|_| {
+                self.op_toggle_provider(
+                    msg.get("id").and_then(Value::as_str).unwrap_or_default(),
+                    msg.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                );
+            }),
+            "install" => {
+                self.start_job(
+                    msg.get("agent").and_then(Value::as_str).unwrap_or_default(),
+                    "install",
+                    msg.get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+                Ok(())
+            }
+            "update" => {
+                self.start_job(
+                    msg.get("agent").and_then(Value::as_str).unwrap_or_default(),
+                    "update",
+                    msg.get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+                Ok(())
+            }
+            "downgrade" => {
+                self.start_job(
+                    msg.get("agent").and_then(Value::as_str).unwrap_or_default(),
+                    "downgrade",
+                    msg.get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+                Ok(())
+            }
+            "uninstall" => {
+                self.start_job(
+                    msg.get("agent").and_then(Value::as_str).unwrap_or_default(),
+                    "uninstall",
+                    "",
+                );
+                Ok(())
+            }
+            "versions" => {
+                self.op_versions(&msg);
+                Ok(())
+            }
+            "cancel-job" => {
+                self.cancel_job();
+                Ok(())
+            }
+            "probe" => {
+                // Old page builds asked for one probe per snapshot; answer
+                // with the current state and let the queue run in the
+                // background.
+                let agents = self.agents_json();
+                let detecting = self.probe_busy();
+                self.send_to_page(
+                    &json!({ "op": "agents", "agents": agents, "detecting": detecting }),
+                );
+                Ok(())
+            }
+            "permissions" => {
+                self.op_open_permissions();
+                Ok(())
+            }
+            "open-url" => {
+                self.op_open_url(&msg);
+                Ok(())
+            }
+            "setup" => {
+                self.op_setup(&msg);
+                Ok(())
+            }
+            "locale" => {
+                self.send_to_page(&json!({ "op": "locale", "locale": detect_locale() }));
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            self.send_to_page(
+                &json!({ "op": "toast", "level": "error", "text": error.to_string() }),
+            );
+        }
+    }
+}
+
+impl Plugin for AgentGui {
+    fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        _arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        match id {
+            "open" => {
+                host::reveal_view(VIEW)?;
+                Ok(None)
+            }
+            "new-chat" => {
+                host::reveal_view(VIEW)?;
+                self.ensure_project(ctx)?;
+                // The panel decides which tab starts the conversation: with
+                // several tabs open, the row's "New chat" belongs to the one on
+                // screen, so the page starts it there rather than this side
+                // creating a chat the panel would not be showing.
+                self.send_to_page(&json!({ "op": "new-chat" }));
+                Ok(None)
+            }
+            "focus-input" => {
+                host::reveal_view(VIEW)?;
+                self.send_to_page(&json!({ "op": "focus" }));
+                Ok(None)
+            }
+            "send-selection" => {
+                host::reveal_view(VIEW)?;
+                let Some(editor) = ctx.editor() else {
+                    return Err(Error::Invalid(
+                        "open a file and select some code first".into(),
+                    ));
+                };
+                let path = editor.path();
+                let document = editor.document()?;
+                // The first selection that actually holds code. A caret with no
+                // selection still inserts the file reference, so the shortcut is
+                // never a silent no-op. A real selection travels as a compact
+                // file+line-range chip (like ccgui's `@file#Lx-y`), not the raw
+                // code block: the composer stays readable and the agent reads
+                // the file itself.
+                let selected = editor
+                    .selections()?
+                    .into_iter()
+                    .find(|range| document.text_in(*range).is_some_and(|text| !text.trim().is_empty()));
+                match selected {
+                    None => {
+                        let text = format!("`{path}` ");
+                        self.deliver_compose(json!({ "op": "insert", "text": text }));
+                    }
+                    Some(range) => {
+                        let start_line = range.start.line + 1;
+                        let mut end_line = range.end.line + 1;
+                        // A selection ending at column 0 of the line after the
+                        // last selected character does not include that line.
+                        if end_line > start_line && range.end.character == 0 {
+                            end_line -= 1;
+                        }
+                        self.deliver_compose(json!({
+                            "op": "selection",
+                            "path": path,
+                            "startLine": start_line,
+                            "endLine": end_line,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            // Right-clicking file(s) in the project tree or on an editor tab
+            // sends their paths to the composer as `@` references. `ctx`
+            // already lists the files the menu ran on; from Find Action or a
+            // bare key binding (no selection) it falls back to the focused
+            // editor's file.
+            "send-file-path" => {
+                host::reveal_view(VIEW)?;
+                let mut paths: Vec<String> = ctx
+                    .selected_paths()
+                    .into_iter()
+                    .filter(|path| !path.trim().is_empty())
+                    .collect();
+                if paths.is_empty() {
+                    if let Some(editor) = ctx.editor() {
+                        let path = editor.path();
+                        if !path.trim().is_empty() {
+                            paths.push(path);
+                        }
+                    }
+                }
+                if paths.is_empty() {
+                    return Err(Error::Invalid(
+                        "right-click a file in the project tree first".into(),
+                    ));
+                }
+                self.deliver_compose(json!({ "op": "attach", "paths": paths }));
+                Ok(None)
+            }
+            // The Commit tool window / dialog toolbar button: has the selected
+            // agent write a commit message for the pending commit.
+            "generate-commit-message" => {
+                self.start_commit_generation(ctx)?;
+                Ok(None)
+            }
+            // The loading icon shown above the commit message while a
+            // generation runs (swapped in by the `commitBusy` context). Clicks
+            // on it do nothing; the real command returns when the run ends.
+            "generate-commit-message-busy" => Ok(None),
+            _ => Err(Error::NotFound(format!("command {id}"))),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[openidea_plugin::Event], _ctx: &Invocation) {
+        for event in events {
+            if let openidea_plugin::Event::Timer(id) = event {
+                match id.as_str() {
+                    JOB_TIMER => {
+                        self.pump_job();
+                        self.pump_model_fetch();
+                        self.pump_title_fetch();
+                        self.pump_title_cli();
+                    }
+                    POLL_TIMER => self.pump(),
+                    PROBE_TIMER => self.pump_probe_tick(),
+                    VERSION_TIMER => self.pump_versions(),
+                    COMMIT_TIMER => self.pump_commit(),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+impl Views for AgentGui {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        _ctx: &Invocation,
+    ) -> Result<View, Error> {
+        if view != VIEW {
+            return Err(Error::NotFound(view.into()));
+        }
+        // The panel is the plugin's web page; nothing is rendered here.
+        Ok(View::new(Body::Message(
+            "The chat is shown by the plugin's page.".into(),
+        )))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != VIEW {
+            return Err(Error::NotFound(view.into()));
+        }
+        if let ViewEvent::Message(text) = event {
+            self.handle_message(ctx, &text);
+        }
+        Ok(())
+    }
+}
+
+register_plugin!(AgentGui, views);
+
+// ---------------------------------------------------------------- helpers
+
+fn schedule_job() {
+    if let Err(error) = host::schedule(JOB_TIMER, 300) {
+        host::log(
+            LogLevel::Warn,
+            &format!("agent-gui: cannot schedule an install step: {error}"),
+        );
+    }
+}
+
+/// The staged changes as a diff document for the commit-message prompt: one
+/// section per file, relative to its repository, with the included diff. Capped
+/// so a huge commit cannot blow past what a CLI accepts on argv/stdin.
+const MAX_COMMIT_DIFF_BYTES: usize = 120 << 10;
+
+fn commit_diff(changes: &[CommitChange]) -> String {
+    let mut out = String::new();
+    for change in changes {
+        let rel = change
+            .path
+            .strip_prefix(change.repository.as_str())
+            .unwrap_or(&change.path)
+            .trim_start_matches(['/', '\\'])
+            .replace('\\', "/");
+        let mut header = format!("### {rel} ({})", change.status);
+        if let Some(old) = &change.old_path {
+            let old_rel = old
+                .strip_prefix(change.repository.as_str())
+                .unwrap_or(old)
+                .trim_start_matches(['/', '\\'])
+                .replace('\\', "/");
+            header.push_str(&format!(" [from {old_rel}]"));
+        }
+        if change.truncated {
+            header.push_str(" [diff truncated]");
+        }
+        out.push_str(&header);
+        out.push('\n');
+        match change.diff.as_deref() {
+            Some(diff) if !diff.trim().is_empty() => out.push_str(diff),
+            _ => out.push_str("(no text diff)"),
+        }
+        out.push_str("\n\n");
+        if out.len() >= MAX_COMMIT_DIFF_BYTES {
+            let mut end = MAX_COMMIT_DIFF_BYTES.min(out.len());
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            out.push_str("\n… (diff truncated)\n");
+            break;
+        }
+    }
+    out
+}
+
+/// The models a save form sent: objects with name/contextWindow/maxOutput/
+/// thinking/enabled. A bare string is accepted as a model name.
+fn provider_models(list: &[Value]) -> Vec<store::ProviderModel> {
+    list.iter()
+        .filter_map(|item| match item {
+            Value::String(name) if !name.trim().is_empty() => Some(store::ProviderModel {
+                name: name.trim().to_owned(),
+                enabled: true,
+                ..store::ProviderModel::default()
+            }),
+            Value::String(_) => None,
+            Value::Object(map) => {
+                let name = map.get("name").and_then(Value::as_str)?.trim().to_owned();
+                if name.is_empty() {
+                    return None;
+                }
+                let thinking = map
+                    .get("thinking")
+                    .and_then(Value::as_array)
+                    .map(|levels| {
+                        levels
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|level| THINKING_LEVELS.contains(level))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(store::ProviderModel {
+                    name,
+                    context_window: map
+                        .get("contextWindow")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32),
+                    max_output: map
+                        .get("maxOutput")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32),
+                    thinking,
+                    enabled: map.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The effort levels a model may list. `disabled` turns thinking off; the rest
+/// are the names the coding CLIs and reasoning APIs accept. A model's own list
+/// is the source of truth for what the composer offers.
+const THINKING_LEVELS: &[&str] = &["disabled", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Combines a freshly fetched model list with the models already configured:
+/// the user's own entries (and their toggles and details) win, fetched models
+/// fill in what is new, and the existing order is kept.
+fn merge_model_lists(
+    existing: &[store::ProviderModel],
+    fetched: Vec<store::ProviderModel>,
+) -> Vec<store::ProviderModel> {
+    let mut merged = existing.to_vec();
+    for model in fetched {
+        match merged.iter_mut().find(|current| current.name == model.name) {
+            Some(current) => {
+                // Fill only gaps; a configured value is not overwritten.
+                if current.context_window.is_none() {
+                    current.context_window = model.context_window;
+                }
+                if current.max_output.is_none() {
+                    current.max_output = model.max_output;
+                }
+                if current.thinking.is_empty() {
+                    current.thinking = model.thinking;
+                }
+            }
+            None => merged.push(model),
+        }
+    }
+    merged
+}
+
+/// An installed npm launcher must actually answer `--version`. A package whose
+/// postinstall was blocked (npm's `allow-scripts` policy) or whose
+/// platform-native optional dependency a mirror does not carry leaves a
+/// placeholder behind: claude code ships a `claude.exe` stub that only prints
+/// "native binary not installed", which Windows refuses to run at all. Such an
+/// install is reported as a failure with the reason, not as done.
+///
+/// Both the registry's program and its npm-bin alias are tried, since a
+/// package may ship only the alias (`mcode` / `minimax`, `codebuddy` / `cbc`).
+/// Why a launcher check failed, and whether an install can fix it.
+struct LauncherFailure {
+    /// What the panel shows.
+    detail: String,
+    /// `true` when the program itself is broken (a blocked postinstall, a
+    /// missing platform-native package), so retrying against npmjs.org may
+    /// help. `false` when the host merely refuses to run an approved program:
+    /// reinstalling replaces the approved file and provokes the same refusal,
+    /// so the only fix is in Settings › Plugins.
+    retryable: bool,
+}
+
+impl LauncherFailure {
+    fn broken(detail: String) -> Self {
+        Self { detail, retryable: true }
+    }
+
+    fn refused(detail: String) -> Self {
+        Self { detail, retryable: false }
+    }
+}
+
+fn verify_launcher(agent: &agents::AgentSpec) -> Result<(), LauncherFailure> {
+    let args: Vec<String> = agent.version_args.iter().map(|a| (*a).to_string()).collect();
+    let mut names: Vec<&str> = vec![agent.program];
+    if let Some(alt) = agent.alt_program {
+        names.push(alt);
+    }
+    let mut failure: Option<LauncherFailure> = None;
+    for program in names {
+        match host::run_process(program, &args, None) {
+            // The host refused to start it. Two different causes share this
+            // shape, and neither means "not usable": the grant was never given,
+            // or it was given while the program was still absent (a plugin
+            // approved before the CLI was installed pins nothing) and the
+            // program has since been replaced. Neither is fixed by a reinstall,
+            // so the job must not retry upstream — it reports what to do in
+            // Settings instead.
+            Err(error) if grant_refusal(&error) => {
+                failure.get_or_insert_with(|| {
+                    LauncherFailure::refused(grant_refusal_message(agent, &program, &error))
+                });
+                continue;
+            }
+            Err(error) => {
+                failure.get_or_insert_with(|| {
+                    LauncherFailure::broken(format!(
+                        "`{program}` was installed but cannot run ({error}). The platform-native package was probably not downloaded — the install was retried against the public registry; run `{program}` in a terminal to see the reason."
+                    ))
+                });
+                continue;
+            }
+            Ok(output) if output.status == Some(0) && !output.stdout.trim().is_empty() => return Ok(()),
+            Ok(output) => {
+                let said = first_line(&output.stderr);
+                let said = if said.is_empty() { first_line(&output.stdout) } else { said };
+                failure.get_or_insert_with(|| {
+                    LauncherFailure::broken(if said.is_empty() {
+                        format!(
+                            "`{program}` was installed but did not answer --version. Its postinstall step probably did not run; reinstall from the panel."
+                        )
+                    } else {
+                        format!("`{program}` was installed but is not usable: {said}")
+                    })
+                });
+            }
+        }
+    }
+    Err(failure.unwrap_or_else(|| {
+        LauncherFailure::broken(format!("`{}` was installed but is not usable.", agent.program))
+    }))
+}
+
+/// The one-line reason a probe records when the host refused to run an agent's
+/// launcher. Kept short: the panel shows it as the card's hint and the fix is
+/// the same for both causes (re-confirm the executable in Settings).
+fn grant_refusal_probe(agent: &agents::AgentSpec, program: &str, error: &Error) -> String {
+    format!(
+        "`{program}` is installed, but OpenIDEA will not run it — the `process:{program}` permission \
+         was approved before `{program}` was on PATH (or its approved file was replaced). Choose the \
+         executable again in Settings › Plugins › {label}. ({error})",
+        label = agent.label,
+    )
+}
+
+/// Whether the host refused a program whose pinned executable file no longer
+/// exists (commonly after uninstalling the CLI). A different refusal wording
+/// ("changed since it was approved") means the file is still there and was
+/// replaced by a reinstall, which does need re-approval.
+fn pinned_file_missing(error: &Error) -> bool {
+    let text = match error {
+        Error::Failed(text) | Error::Denied(text) => text,
+        _ => return false,
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("os error 2")
+        || lower.contains("no such file")
+        || lower.contains("cannot find the file")
+        || text.contains("找不到指定的文件")
+}
+
+/// Whether the host refused a program whose grant was confirmed before it
+/// ever reached PATH (so nothing was pinned). Unlike a replaced pin, this can
+/// simply mean the CLI was never installed.
+fn grant_missing_pin(error: &Error) -> bool {
+    let text = match error {
+        Error::Failed(text) | Error::Denied(text) => text,
+        _ => return false,
+    };
+    text.to_ascii_lowercase()
+        .contains("was not found on path when this permission was allowed")
+}
+
+/// Whether npm's global list reports `package` with a real installed version.
+/// Every agent the panel manages is an npm package; an entry without a version
+/// (or no entry at all) is a missing or half-installed CLI, not an install
+/// waiting for its executable to be re-approved.
+fn npm_package_present(json: &str, package: &str) -> bool {
+    serde_json::from_str::<Value>(json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("dependencies")
+                .and_then(|deps| deps.get(package))
+                .and_then(|entry| entry.get("version"))
+                .and_then(Value::as_str)
+                .map(|version| !version.trim().is_empty())
+        })
+        .unwrap_or(false)
+}
+
+/// Asks npm (`process:npm`, which the panel already uses to install agents)
+/// whether an agent's package is really installed.
+fn agent_installed_via_npm(agent: &agents::AgentSpec) -> bool {
+    let Some(package) = install::package(agent) else {
+        return false;
+    };
+    let args: Vec<String> = ["ls", "-g", "--depth=0", "--json"]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+    match host::run_process("npm", &args, None) {
+        Ok(out) => npm_package_present(&out.stdout, package),
+        Err(_) => false,
+    }
+}
+
+/// Whether a failed spawn is the host refusing to run an *approved* program
+/// rather than a missing or broken CLI. The host reports "this capability was
+/// never granted" as `Denied`, but a grant confirmed while the program was
+/// absent (or one whose pinned file has been replaced by a reinstall) as
+/// `Failed` with a message that names the fix. Both are permission problems:
+/// a reinstall provokes them again, so the panel must send the user to
+/// Settings › Plugins instead of retrying the install.
+/// Whether the host says the program is not on PATH right now. The current
+/// host reports a missing launcher this way (`pi was not found on PATH`), so a
+/// CLI that was never installed is absence — not a permission problem to send
+/// the user to re-approve. The older wording for a grant confirmed while the
+/// CLI was absent ("… when this permission was allowed") stays a refusal.
+fn program_not_on_path(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("was not found on path")
+        || lower.contains("not found on path")
+        || lower.contains("no such program"))
+        && !lower.contains("when this permission was allowed")
+}
+
+fn grant_refusal(error: &Error) -> bool {
+    match error {
+        Error::Denied(text) => !program_not_on_path(text),
+        Error::Failed(text) => {
+            if program_not_on_path(text) {
+                return false;
+            }
+            let lower = text.to_ascii_lowercase();
+            lower.contains("was not found on path when this permission was allowed")
+                || stale_program_denial(text)
+        }
+        _ => false,
+    }
+}
+
+/// What to tell the user when the host refused to run an approved program:
+/// the program was approved when it was not on PATH (so nothing was pinned),
+/// or its approved file has since been replaced.
+fn grant_refusal_message(agent: &agents::AgentSpec, program: &str, error: &Error) -> String {
+    let capability = format!("process:{program}");
+    format!(
+        "{label} is installed, but OpenIDEA will not run it: the `{capability}` permission was \
+         approved while `{program}` was not yet on PATH, so there is no executable to run, and \
+         installing the CLI again does not approve it retroactively.\n\n\
+         Open Settings › Plugins › Agent GUI › Permissions, find the `{capability}` row and choose \
+         **Choose executable…** (or **Reset executable**) to confirm `{program}` where it is now \
+         installed, then try again.\n\n(`{error}`)",
+        label = agent.label,
+    )
+}
+
+/// Short status strings for the install UI (the panel translates its own).
+fn t_job(key: &str) -> &'static str {
+    match key {
+        "busy" => "An install is already running. Wait for it to finish.",
+        "no-package" => "This agent has no npm package; install it by hand.",
+        "starting" => "Starting…",
+        "denied" => {
+            "The plugin is not allowed to run this program. Allow its permissions and try again"
+        }
+        "start-failed" => "Could not start the program",
+        "step-failed" => "The step failed",
+        "public-registry" => {
+            "The configured registry does not have a package this install needs; retrying against registry.npmjs.org…"
+        }
+        "scripts-allow" => {
+            "Some dependency install scripts were blocked; retrying with them allowed…"
+        }
+        "cleanup-skipped" => {
+            "No previous installation was found to remove; installing the requested version."
+        }
+        "same-version" => "The selected version is already installed.",
+        "step-stalled" => {
+            "The program stopped responding (no output for several minutes); it was stopped. Check your network and try again."
+        }
+        "step-timeout" => {
+            "The step ran too long and was stopped. Check your network and try again."
+        }
+        "cancelled" => "Cancelled.",
+        _ => "",
+    }
+}
+
+fn schedule_poll() {
+    if let Err(error) = host::schedule(POLL_TIMER, POLL_MS) {
+        host::log(
+            LogLevel::Warn,
+            &format!("agent-gui: cannot schedule a poll: {error}"),
+        );
+    }
+}
+
+fn schedule_probe() {
+    // Deferred detection retries on the next tick. 250 ms is the host's minimum
+    // timer, so an earlier value would be rejected and stall the sweep.
+    if let Err(error) = host::schedule(PROBE_TIMER, 250) {
+        host::log(
+            LogLevel::Warn,
+            &format!("agent-gui: cannot schedule a probe: {error}"),
+        );
+    }
+}
+
+/// Re-checks later while the agent or an install is busy; a probe must never
+/// compete with them.
+fn schedule_probe_later() {
+    if let Err(error) = host::schedule(PROBE_TIMER, 5_000) {
+        host::log(
+            LogLevel::Warn,
+            &format!("agent-gui: cannot schedule a probe: {error}"),
+        );
+    }
+}
+
+fn schedule_version_fetch() {
+    if let Err(error) = host::schedule(VERSION_TIMER, 250) {
+        host::log(
+            LogLevel::Warn,
+            &format!("agent-gui: cannot schedule a version listing: {error}"),
+        );
+    }
+}
+
+/// The UI language: the IDE's own, mapped to the two the panel ships.
+fn detect_locale() -> &'static str {
+    let tag = host::locale().to_ascii_lowercase();
+    if tag.starts_with("zh") { "zh" } else { "en" }
+}
+
+/// What a tool call tells us about the edit it is about to make, beyond the
+/// file it names. The `old_string`/`new_string` pair (dsh/claude/opencode edits)
+/// is the strongest signal: from the file's text *after* the tool ran, the pair
+/// lets the plugin reconstruct both sides exactly, even when the pump wakes up
+/// after the edit landed. `content` is a whole-file write's new text.
+#[derive(Clone, Debug, Default)]
+struct EditHints {
+    old_string: Option<String>,
+    new_string: Option<String>,
+    content: Option<String>,
+}
+
+/// The file a tool call changes, when it is one of the editing tools and its
+/// input names a path. File writes without a path (`apply_patch` bodies) are
+/// left out rather than guessed at.
+fn change_of_call(name: &str, input: &str) -> Option<(crate::store::Change, EditHints)> {
+    let lower = name.to_ascii_lowercase();
+    let edits = lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("create")
+        || lower.contains("replace")
+        || lower.contains("multiedit");
+    if !edits {
+        return None;
+    }
+    let value: Value = serde_json::from_str(input).ok()?;
+    // A notebook edit names its target with `notebook_path`; the rest use
+    // `path`/`file_path`/`filePath`. An opencode edit also nests its arguments
+    // under `state.input`, which the parser normalizes before this runs.
+    let path = value
+        .get("path")
+        .or_else(|| value.get("file_path"))
+        .or_else(|| value.get("filePath"))
+        .or_else(|| value.get("notebook_path"))
+        .and_then(Value::as_str)?;
+    if path.is_empty() {
+        return None;
+    }
+    // A create/write of a new file versus an edit of an existing one; the
+    // tool name is the only signal available before the run finishes.
+    let status = if lower.contains("create") || lower.contains("write") {
+        "added"
+    } else {
+        "modified"
+    };
+    let string = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let hints = EditHints {
+        old_string: string("old_string").or_else(|| string("old_str")),
+        new_string: string("new_string").or_else(|| string("new_str")),
+        content: string("content"),
+    };
+    Some((
+        crate::store::Change {
+            path: path.to_owned(),
+            status: status.into(),
+            added: 0,
+            removed: 0,
+            can_diff: false,
+            can_revert: false,
+        },
+        hints,
+    ))
+}
+
+/// Decides whether "compare"/"revert" can be offered for this change: exactly
+/// what the pre-image and (for a modified file) the post-image hold. A new file
+/// has no pre-image but can still be compared (its whole text is the "after")
+/// and deleted on revert.
+fn change_flags(content: Option<&ChangeContent>) -> (bool, bool) {
+    match content {
+        Some(entry) => {
+            let can_diff = entry.before.is_some() || entry.after.is_some();
+            let can_revert = entry.before.is_some() || entry.after.is_some();
+            (can_diff, can_revert)
+        }
+        None => (false, false),
+    }
+}
+
+/// Reads a project file for the change ledger: the plugin's `project.read`
+/// handle is looked up from the file's own path (the pump only carries the root
+/// string), and a missing file reads as empty — a `write` that creates it has
+/// no pre-image either way.
+fn read_project_text(path: &str) -> Option<String> {
+    let project = host::project_of(path)?;
+    project.read_file(path).ok()
+}
+
+/// The before/after text of one change, as best the plugin can reconstruct it.
+///
+/// The pump usually wakes up *after* the tool has already written, so the
+/// file's current text is the "after". For an edit tool (dsh/claude/opencode) the
+/// call carries `old_string`/`new_string`, so the "before" is the current text
+/// with the new string swapped back for the old — exact, even after the fact.
+/// For a whole-file `write`, the "before" could not be read, so it is left
+/// `None`; the whole new text is the "after". A file that existed before a
+/// `write` and is now unreadable is treated the same way.
+fn capture_change_content(path: &str, hints: &EditHints, status: &str) -> Option<ChangeContent> {
+    let current = read_project_text(path);
+    let after = current.clone().or_else(|| hints.content.clone());
+    let before = if let (Some(current), Some(old), Some(new)) =
+        (current.as_deref(), hints.old_string.as_deref(), hints.new_string.as_deref())
+    {
+        // Undo the edit against the text now on disk. A new string that does not
+        // occur (the tool failed, or a different edit landed) leaves the current
+        // text as the best guess at "after" and no "before".
+        if new.is_empty() {
+            // A pure insertion: put the old text back at the point it was
+            // removed from. Without the exact anchor, fall back to the current
+            // text and no before.
+            None
+        } else if let Some(at) = current.find(new) {
+            Some(format!("{}{}{}", &current[..at], old, &current[at + new.len()..]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // A whole-file `write` of a new file: nothing to compare a pre-image to, but
+    // the text itself is worth comparing against the (now empty) file, and its
+    // presence is what makes "revert" delete the file.
+    let after = if status == "added" { after.or_else(|| hints.content.clone()) } else { after };
+    if before.is_none() && after.is_none() {
+        return None;
+    }
+    Some(ChangeContent { before, after })
+}
+
+/// The in-memory ledger key for a change. Message ids are unique across every
+/// chat (`new_id("msg")` mixes a process-wide counter), so the message alone
+/// identifies the turn's ledger — the page does not need to remember which chat
+/// the card belonged to.
+fn change_key(message_id: &str, path: &str) -> (String, String) {
+    (message_id.to_owned(), path.to_owned())
+}
+
+/// Why a file's before/after cannot be produced: this is the one case left
+/// after the text is persisted beside the chat — a turn whose file side was
+/// too large to store, or a change captured by an older plugin version.
+const CHANGE_TEXT_GONE: &str =
+    "That file's before/after is no longer available: it was too large to keep, or the chat predates change capture.";
+
+/// Lowest non-off reasoning effort an agent names, so the auxiliary CLI title
+/// run stays quick. DeepSeek Harness and ZCode likewise pick the least
+/// supported reasoning effort for their title call. Only argv/config-delivered
+/// efforts are used here; a patch-file agent keeps its configured default.
+fn title_effort(agent: &agents::AgentSpec) -> Option<&'static str> {
+    if !matches!(
+        agent.thinking,
+        agents::ThinkingDelivery::Flag(_) | agents::ThinkingDelivery::Config(_)
+    ) {
+        return None;
+    }
+    ["minimal", "low"]
+        .into_iter()
+        .find(|level| agent.thinking_levels.contains(level))
+}
+
+/// The last path segment, for the diff viewer's tab title.
+fn file_name_of(path: &str) -> String {
+    path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path).to_owned()
+}
+
+/// Deletes a file a turn newly created, for "revert".
+///
+/// The plugin API has no delete call — `project.write` replaces text but cannot
+/// remove a file — so the approved `process:node` is asked to unlink it. The
+/// path travels as a JSON-encoded literal, so a quote or backslash in a name
+/// cannot break out of the script. A failure (the file is gone already, or a
+/// running editor holds it) is reported like any other revert error.
+fn delete_project_file(path: &str) -> Result<(), Error> {
+    let literal = serde_json::to_string(path).map_err(|e| Error::Invalid(e.to_string()))?;
+    let script = format!("require('fs').rmSync({literal}, {{ force: true }})");
+    let output = host::run_process("node", &["-e".into(), script], None)?;
+    if output.status == Some(0) {
+        Ok(())
+    } else {
+        let detail = output.stderr.trim();
+        Err(Error::Failed(if detail.is_empty() {
+            format!("could not delete {path}")
+        } else {
+            detail.to_owned()
+        }))
+    }
+}
+
+/// A readable message when the sandbox denies a model-list request by host:
+/// name the host and the permission to grant, since "can't run this program"
+/// would be misleading for a network denial.
+fn net_denied_message(url: &str, capability: &str) -> String {
+    format!(
+        "The plugin is not allowed to reach this API host. Allow `{capability}` in Settings › Plugins › Agent GUI › Permissions and try again (request: {url})."
+    )
+}
+
+/// The first non-empty line of a CLI's `--version` output.
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether a token is plausibly a model id rather than prose that happens to
+/// carry a full stop ("session.", "e.g.", "name.", "apply.") or a bare vendor
+/// word ("claude", "model"). Model ids are lowercase-ish ids that either
+/// contain a version-like dotted or slashed segment plus a digit, or carry a
+/// known vendor prefix with more to the id than the vendor alone.
+fn is_model_id(token: &str) -> bool {
+    if token.len() < 4
+        || token.starts_with('-')
+        || token.starts_with('.')
+        || token.starts_with('/')
+        || token.ends_with('.')
+        || token.contains("..")
+    {
+        return false;
+    }
+    if !token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '/' | '_'))
+    {
+        return false;
+    }
+    if !token.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    let has_digit = token.chars().any(|c| c.is_ascii_digit());
+    let vendors = [
+        "claude", "gpt", "deepseek", "kimi", "gemini", "qwen", "glm", "grok", "llama",
+        "mistral", "codex",
+    ];
+    if vendors.iter().any(|vendor| lower == *vendor) {
+        return false;
+    }
+    if vendors.iter().any(|vendor| lower.contains(vendor)) {
+        return has_digit || token.contains('-') || token.contains('/') || token.contains('_');
+    }
+    has_digit && (token.contains('.') || token.contains('/'))
+}
+
+/// Strips surrounding punctuation from a token on a `--help` line, keeping the
+/// dots, slashes, dashes and underscores a real model id may contain.
+fn model_token(token: &str) -> Option<&str> {
+    let token = token.trim_matches(|c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '/' | '_'))
+    });
+    let token = token.trim_matches(|c: char| matches!(c, '.' | '-' | '/'));
+    (is_model_id(token)).then_some(token)
+}
+
+/// Keeps the known model list, appending any model-looking tokens a CLI's
+/// help prints, so a picker is never empty when the agent supports models
+/// the panel already knows.
+fn merge_models(mut known: Vec<String>, help: &str) -> Vec<String> {
+    let lower = help.to_ascii_lowercase();
+    if !lower.contains("model") {
+        return known;
+    }
+    for line in help.lines() {
+        if !line.to_ascii_lowercase().contains("model") {
+            continue;
+        }
+        for token in line.split_whitespace() {
+            let Some(token) = model_token(token) else {
+                continue;
+            };
+            if !known.iter().any(|k| k == token) {
+                known.push(token.to_owned());
+            }
+        }
+    }
+    known
+}
+
+/// The prompt for one turn. Resumable agents get the message alone; the rest
+/// get the recent conversation as context.
+fn resolve_prompt(chat: &Chat, assistant_id: &str, native_history: bool) -> String {
+    let Some(last_user) = chat
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user" && m.id != assistant_id)
+    else {
+        return String::new();
+    };
+    if native_history && chat.native_session.is_some() {
+        return last_user.text.clone();
+    }
+    // Native-history CLIs reach here only when the session was just dropped
+    // (a different agent or provider): the new session starts empty, so the
+    // transcript has to travel in the prompt exactly as for a plain CLI.
+    // Returning the bare message lost the whole conversation in that case.
+    // Plain CLIs: prepend the tail of the conversation, bounded.
+    let mut context = String::new();
+    let mut size = 0usize;
+    let history: Vec<&Message> = chat
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| m.id != assistant_id)
+        .take(8)
+        .collect();
+    for message in history.into_iter().rev() {
+        let line = format!("{}: {}\n\n", message.role, message.text);
+        size += line.len();
+        if size > 24 << 10 {
+            break;
+        }
+        context.insert_str(0, &line);
+    }
+    if context.trim().is_empty() {
+        last_user.text.clone()
+    } else {
+        format!("{context}user: {}", last_user.text)
+    }
+}
+
+/// Adds the shared conversation-only instruction to a Chat-mode prompt for
+/// agents that have no system-prompt flag. Claude Code, CodeBuddy and Pi
+/// receive it through `--append-system-prompt` instead, so their prompts stay
+/// untouched and the instruction is not duplicated.
+fn with_chat_instruction(agent_id: &str, permission: Permission, prompt: String) -> String {
+    if permission != Permission::Chat || matches!(agent_id, "claude" | "codebuddy" | "pi") {
+        return prompt;
+    }
+    format!("{prompt}\n\n{}", agents::CHAT_ONLY_SYSTEM_PROMPT)
+}
+
+fn explain_spawn_error(agent: &agents::AgentSpec, error: &Error) -> String {
+    // Both a `Denied` and a `Failed` naming the grant mean "OpenIDEA will not
+    // run an approved program": either the grant was never given, it was given
+    // while the program was absent (so nothing was pinned), or the pinned file
+    // has since been replaced. Only the first wants "allow it"; the other two
+    // are already allowed and need the executable confirmed again.
+    if grant_refusal(error) {
+        return grant_refusal_message(agent, agent.program, error);
+    }
+    // The CLI is plainly installed (it just launched `cmd.exe`); blaming PATH
+    // sends the user to reinstall something that works. This is the Windows
+    // batch-shim limit on newlines in an argument.
+    if agents::batch_argument_rejection(error) {
+        return format!(
+            "Could not start {label} (`{program}`): Windows cannot pass a multi-line argument \
+             to the batch file an npm-installed CLI ships as.\n\nSend the message again — it is \
+             retried on a single line — or run `{program}` from a terminal to confirm it works.",
+            label = agent.label,
+            program = agent.program
+        );
+    }
+    format!(
+        "Could not start {label} (`{program}`): {error}\n\nIs the CLI installed and on PATH? Open a terminal and run `{program} --version`.",
+        label = agent.label,
+        program = agent.program
+    )
+}
+
+/// Whether a `Denied` message means the approved file is gone or changed
+/// (re-confirm it) rather than "this capability was never granted".
+fn stale_program_denial(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("confirm the plugin's permissions again")
+        || lower.contains("changed since it was approved")
+        || lower.contains("no program was confirmed")
+        || lower.contains("os error 2")
+}
+
+/// Claude Code's "there's an issue with the selected model" line is what a
+/// *transport* failure looks like: its own catalogue does not know a gateway
+/// model id, so it asks the endpoint and any 404 (a wrong base URL, a model the
+/// gateway does not serve) becomes that message. On its own it sends the user
+/// to `--model`, which is not the problem — the model id is fine and the route
+/// is wrong. Naming the route and the model makes the real cause visible.
+fn explain_model_error(agent: &agents::AgentSpec, text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let issue = lower.contains("issue with the selected model")
+        || lower.contains("may not exist or you may not have access");
+    if !issue {
+        return None;
+    }
+    // The provider this run used, if any: the panel set the CLI's base URL and
+    // key from it, so the fix lives there.
+    Some(format!(
+        "{label} could not use the selected model. It reached the API but the request failed \
+         (usually a 404), so the endpoint or the model id is not what it expects.\n\n\
+         Check these in Settings › Agent GUI › API & models:\n\
+         • the provider's **API base URL** — {label} appends `/v1/…` itself, so a URL ending in `/v1` is sent as `/v1/v1/…`;\n\
+         • the **model id** — it must be one the endpoint serves (copy it from *Fetch models*);\n\
+         • that the provider's key is valid for that endpoint.\n\n\
+         (`{}`)",
+        text.trim(),
+        label = agent.label
+    ))
+}
+
+/// A CLI that refuses to run because its *own account* is signed out. The
+/// message ("Not logged in · Please run /login") is truthful but reads like a
+/// failure of the panel: the plugin never had the account, and no provider or
+/// model in the panel can stand in for it. Naming the command that fixes it —
+/// and saying why the panel cannot — turns a dead end into one step.
+///
+/// This covers the CLIs whose auth is an account login rather than a key the
+/// panel can inject; the key-based ones (Claude Code, Codex, dsh, CodeBuddy)
+/// never print this, because a configured provider signs them in.
+fn explain_login_error(agent: &agents::AgentSpec, text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let login_hint = lower.contains("not logged in")
+        || lower.contains("not signed in")
+        || lower.contains("please run /login")
+        || lower.contains("/login to authenticate")
+        || lower.contains("use /login")
+        || lower.contains("no api key found");
+    // An agent that takes one of the panel's providers signs in with a key, and
+    // a generic auth failure on that path must not be rewritten as "sign in to
+    // your account". An own-account agent (no provider dialect: Pi, ZCode) has
+    // no such key, so even an "api key" mention is really "you are signed out".
+    let own_account = agent.provider_formats.is_empty();
+    let signed_out =
+        login_hint && (own_account || (!lower.contains("api key") && !lower.contains("authorization")));
+    if !signed_out {
+        return None;
+    }
+    // Each own-account CLI names its own sign-in differently: `zcode login`,
+    // `pi auth login <provider>` (or `/login` inside the Pi TUI). Everywhere
+    // else `<program> login` is right.
+    let command = match agent.id {
+        "zcode" => "zcode login".to_owned(),
+        "pi" => "pi auth login <provider>   (or run `pi` and type /login)".to_owned(),
+        _ => format!("{} login", agent.program),
+    };
+    Some(format!(
+        "{label} is installed but is not signed in, so it cannot answer yet.\n\n\
+         Run this once in a terminal, finish the sign-in, then send your message again:\n\n\
+         `{command}`\n\n\
+         {label} keeps its own account; the API providers configured in this panel are not \
+         used by it, so its login (not a provider key) is what it needs.\n\n(`{}`)",
+        text.trim(),
+        label = agent.label,
+    ))
+}
+
+/// The wire name for an agent's thinking delivery, so the page can tell the
+/// The wire name for an agent's thinking delivery, so the page can tell the
+/// cases apart: `none` (no effort setting), `flag`/`config` (a fixed list the
+/// CLI takes) and `patchFile` (the level rides in the per-run patch overlay).
+fn thinking_delivery_id(delivery: agents::ThinkingDelivery) -> &'static str {
+    match delivery {
+        agents::ThinkingDelivery::None => "none",
+        agents::ThinkingDelivery::Flag(_) => "flag",
+        agents::ThinkingDelivery::Config(_) => "config",
+        agents::ThinkingDelivery::PatchFile => "patchFile",
+    }
+}
+
+/// Rules to remember for an allowed tool call, taken from the CLI's own
+/// permission suggestions when it offered any, else the whole tool.
+fn permission_rules_from_suggestions(
+    tool: &str,
+    suggestions: Option<&Value>,
+) -> Vec<store::PermissionRule> {
+    let mut out = Vec::new();
+    if let Some(list) = suggestions.and_then(Value::as_array) {
+        for update in list {
+            if update.get("type").and_then(Value::as_str) == Some("addRules")
+                && update.get("behavior").and_then(Value::as_str) == Some("allow")
+            {
+                for rule in update
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(name) = rule.get("toolName").and_then(Value::as_str) {
+                        out.push(store::PermissionRule {
+                            tool: name.to_owned(),
+                            content: rule
+                                .get("ruleContent")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(store::PermissionRule {
+            tool: tool.to_owned(),
+            content: None,
+        });
+    }
+    out
+}
+
+fn merge_permission_rules(target: &mut Vec<store::PermissionRule>, rules: &[store::PermissionRule]) {
+    for rule in rules {
+        if !target.contains(rule) {
+            target.push(rule.clone());
+        }
+    }
+}
+
+/// Whether a remembered allow rule covers this tool call.
+fn permission_rule_matches(rule: &store::PermissionRule, tool: &str, input: &Value) -> bool {
+    if rule.tool != tool {
+        return false;
+    }
+    let Some(content) = rule.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+        return true;
+    };
+    if let Some(command) = input.get("command").and_then(Value::as_str) {
+        if let Some(prefix) = content.strip_suffix(":*") {
+            return command == prefix || command.starts_with(&format!("{prefix} "));
+        }
+        if content.ends_with('*') {
+            return command.starts_with(content.trim_end_matches('*'));
+        }
+        return command == content;
+    }
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+    {
+        return path == content || path.ends_with(content);
+    }
+    false
+}
+
+/// The CLI's `PermissionResult` for the decision the user picked.
+fn permission_result(
+    allow: bool,
+    decision: &str,
+    pending: &PendingPermission,
+    rules: &[store::PermissionRule],
+) -> Value {
+    if !allow {
+        return json!({
+            "behavior": "deny",
+            "message": "The user declined this.",
+            "toolUseID": pending.tool_use_id.clone(),
+        });
+    }
+    let mut result = json!({
+        "behavior": "allow",
+        "updatedInput": pending.input.clone(),
+        "toolUseID": pending.tool_use_id.clone(),
+    });
+    if decision == "allow-session" || decision == "allow-project" {
+        let destination = if decision == "allow-session" {
+            "session"
+        } else {
+            "localSettings"
+        };
+        let mut updates = pending
+            .suggestions
+            .as_ref()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if updates.is_empty() {
+            let rules_json: Vec<Value> = rules
+                .iter()
+                .map(|rule| {
+                    let mut entry = json!({ "toolName": rule.tool });
+                    if let Some(content) = &rule.content {
+                        entry["ruleContent"] = json!(content);
+                    }
+                    entry
+                })
+                .collect();
+            updates.push(json!({
+                "type": "addRules",
+                "rules": rules_json,
+                "behavior": "allow",
+                "destination": destination,
+            }));
+        } else {
+            for update in &mut updates {
+                if let Some(object) = update.as_object_mut() {
+                    object.insert("destination".into(), json!(destination));
+                }
+            }
+        }
+        result["updatedPermissions"] = json!(updates);
+    }
+    result
+}
+
+/// Writes one `control_response` line to a running CLI's stdin.
+fn write_control_response(child: &host::Child, request_id: &str, result: &Value) {
+    let message = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": result,
+        },
+    });
+    let _ = child.write(&format!("{message}\n"));
+}
+
+/// Asks a running Claude Code turn to change its permission mode, so a switch
+/// made in the permission dialog takes effect for the rest of this turn too.
+fn write_set_permission_mode(child: &host::Child, permission: Permission) {
+    let message = json!({
+        "type": "control_request",
+        "request_id": format!("perm-{}", new_uuid()),
+        "request": {
+            "subtype": "set_permission_mode",
+            "mode": agents::claude_permission(permission),
+        },
+    });
+    let _ = child.write(&format!("{message}\n"));
+}
+
+fn new_uuid() -> String {
+    let seed = new_id("uuid");
+    let hash = |salt: u64| -> u64 {
+        let mut value: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
+        for byte in seed.bytes() {
+            value ^= u64::from(byte);
+            value = value.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        value
+    };
+    let a = hash(0);
+    let b = hash(0x9e37_79b9_7f4a_7c15);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        (a >> 32) as u32,
+        (a >> 16) as u16,
+        (a & 0x0fff) as u16,
+        (((b >> 48) as u16 & 0x3fff) | 0x8000),
+        b & 0x0000_ffff_ffff_ffff,
+    )
+}
+
+fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mix = (time as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24;
+    format!("{prefix}-{time:x}-{mix:x}-{count:x}")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Unix time in milliseconds, for the turn's elapsed clock.
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Cuts a reply back to `len` characters, keeping the block cursor honest.
+///
+/// Used when a retried model attempt takes text back (see
+/// `parsers::Event::Rewind`). The cursor counts how much of the reply whole
+/// blocks already account for; leaving it past the new end would make the next
+/// block look like a repeat of text that is gone. Returns whether anything was
+/// cut, because the page has to replace the reply rather than append to it.
+fn rewind_text(text: &mut String, covered: &mut usize, len: usize) -> bool {
+    if text.len() <= len {
+        return false;
+    }
+    let mut cut = len;
+    // `len` comes from a length this same reply had, so it is already on a char
+    // boundary; guard anyway, since a panic aborts the whole plugin.
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    *covered = (*covered).min(cut);
+    true
+}
+
+/// Appends text to the reply's ordered segments, continuing the last one when
+/// it is the same kind and starting a new one otherwise. This is what lets the
+/// panel draw each reasoning round and each stretch of reply as its own block:
+/// a run of thinking deltas stays one fold, a following stretch of text opens
+/// a bubble below it, and thinking again opens a second fold under that.
+/// A pasted file or image the page sent with a turn: base64 bytes plus the
+/// display name and MIME type. Images are written to the plugin's private
+/// directory and referenced by absolute path in the prompt, which is how every
+/// CLI here can read them (through its own Read tool) without needing a
+/// multimodal flag on its command line.
+struct IncomingAttachment {
+    name: String,
+    mime: String,
+    data: String,
+}
+
+struct MaterializedAttachment {
+    path: String,
+    image: bool,
+}
+
+const MAX_ATTACHMENT_BYTES: usize = 8 << 20;
+const MAX_ATTACHMENTS_TOTAL: usize = 16 << 20;
+
+fn incoming_attachments(msg: &Value) -> Vec<IncomingAttachment> {
+    let list = msg
+        .get("attachments")
+        .or_else(|| msg.get("files"))
+        .and_then(Value::as_array);
+    let mut result = Vec::new();
+    for item in list.into_iter().flatten() {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let str_of = |keys: &[&str]| -> String {
+            keys.iter()
+                .find_map(|key| object.get(*key).and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let data = str_of(&["data"]);
+        if data.is_empty() {
+            continue;
+        }
+        let mime = {
+            let value = str_of(&["mime", "mediaType", "mimeType", "type"]);
+            if value.is_empty() { "application/octet-stream".to_owned() } else { value }
+        };
+        let name = {
+            let value = str_of(&["name", "fileName", "filename"]);
+            if value.is_empty() { "attachment".to_owned() } else { value }
+        };
+        result.push(IncomingAttachment { name, mime, data });
+    }
+    result
+}
+
+fn base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    let payload = match trimmed.strip_prefix("data:") {
+        Some(rest) => match rest.find(',') {
+            Some(index) => &rest[index + 1..],
+            None => return Err("invalid data URL".into()),
+        },
+        None => trimmed,
+    };
+    let mut values: Vec<u8> = Vec::with_capacity(payload.len() * 3 / 4);
+    for byte in payload.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        match base64_sextet(byte) {
+            Some(value) => values.push(value),
+            None => return Err("invalid base64 data".into()),
+        }
+    }
+    if values.len() % 4 == 1 {
+        return Err("truncated base64 data".into());
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        out.push((chunk[0] << 2) | ((chunk.get(1).copied().unwrap_or(0) & 0x30) >> 4));
+        if chunk.len() > 2 {
+            out.push(((chunk[1] & 0x0f) << 4) | ((chunk[2] & 0x3c) >> 2));
+        }
+        if chunk.len() > 3 {
+            out.push(((chunk[2] & 0x03) << 6) | chunk[3]);
+        }
+    }
+    Ok(out)
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "application/json" => "json",
+        _ => "bin",
+    }
+}
+
+fn safe_attachment_name(name: &str, mime: &str, index: usize) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("file");
+    let mut safe: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    if safe.is_empty() || safe.trim_matches('.').is_empty() {
+        safe = format!("pasted-{index}");
+    }
+    if !safe.contains('.') {
+        safe.push('.');
+        safe.push_str(extension_for_mime(mime));
+    }
+    safe
+}
+
+fn materialize_attachments(
+    attachments: &[IncomingAttachment],
+    errors: &mut Vec<String>,
+) -> Vec<MaterializedAttachment> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let Ok(dir) = host::fs::plugin_dir() else {
+        errors.push("Cannot store the attached file(s): the plugin directory is unavailable.".into());
+        return Vec::new();
+    };
+    let now = epoch_ms();
+    let mut total = 0usize;
+    let mut result = Vec::new();
+    for (index, attachment) in attachments.iter().enumerate() {
+        let estimated = attachment.data.len() * 3 / 4;
+        if estimated > MAX_ATTACHMENT_BYTES {
+            errors.push(format!("{} is too large to attach (limit 8 MB).", attachment.name));
+            continue;
+        }
+        let bytes = match decode_base64(&attachment.data) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                errors.push(format!("Could not attach {}: {error}.", attachment.name));
+                continue;
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            errors.push(format!("{} is too large to attach (limit 8 MB).", attachment.name));
+            continue;
+        }
+        total += bytes.len();
+        if total > MAX_ATTACHMENTS_TOTAL {
+            errors.push("The attached files exceed the 16 MB total limit.".into());
+            break;
+        }
+        let safe = safe_attachment_name(&attachment.name, &attachment.mime, index);
+        let file_name = format!("pasted-{now}-{index}-{safe}");
+        let path = std::path::Path::new(&dir)
+            .join(&file_name)
+            .to_string_lossy()
+            .into_owned();
+        if let Err(error) = host::fs::write_bytes(&path, &bytes) {
+            errors.push(format!("Could not save {}: {error}.", attachment.name));
+            continue;
+        }
+        result.push(MaterializedAttachment {
+            path,
+            image: attachment.mime.trim().to_ascii_lowercase().starts_with("image/"),
+        });
+    }
+    result
+}
+
+fn push_segment(segments: &mut Vec<store::Segment>, kind: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = segments.last_mut()
+        && last.kind == kind
+    {
+        last.text.push_str(text);
+        return;
+    }
+    segments.push(store::Segment {
+        kind: kind.to_owned(),
+        text: text.to_owned(),
+        group: None,
+    });
+}
+
+/// Records a tool call's stretch in the ordered segments. Calls of one stretch
+/// (the same `group`) share one segment; narration or reasoning that stayed
+/// under the new-line threshold keeps the same group number, so a segment for
+/// that group may already sit earlier in the list and is not added again — two
+/// segments with one group drew the same summary row twice.
+fn push_tool_segment(segments: &mut Vec<store::Segment>, group: u32) {
+    if segments
+        .iter()
+        .any(|segment| segment.kind == "tools" && segment.group == Some(group))
+    {
+        return;
+    }
+    segments.push(store::Segment {
+        kind: "tools".into(),
+        text: String::new(),
+        group: Some(group),
+    });
+}
+
+/// Trims the segment tails a rewound model attempt wrote. `text_len` and
+/// `thinking_len` are the reply's and reasoning's lengths at the attempt's
+/// checkpoint; each segment of that kind is cut back, and any it empties is
+/// dropped. A `tools` segment is kept: a retried attempt does not un-call a
+/// tool the previous one already ran.
+fn rewind_segments(segments: &mut Vec<store::Segment>, text_len: usize, thinking_len: usize) {
+    let mut rem_text = text_len;
+    let mut rem_thinking = thinking_len;
+    let mut kept: Vec<store::Segment> = Vec::with_capacity(segments.len());
+    for mut segment in std::mem::take(segments) {
+        let budget = match segment.kind.as_str() {
+            "text" => &mut rem_text,
+            "thinking" => &mut rem_thinking,
+            _ => {
+                kept.push(segment);
+                continue;
+            }
+        };
+        if *budget == 0 {
+            continue;
+        }
+        if segment.text.len() <= *budget {
+            *budget -= segment.text.len();
+            kept.push(segment);
+        } else {
+            let mut cut = *budget;
+            while cut > 0 && !segment.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            segment.text.truncate(cut);
+            *budget = 0;
+            kept.push(segment);
+        }
+    }
+    *segments = kept;
+}
+
+/// Which line a new tool call belongs to. Calls made with no reply text between
+/// them share a number, so the panel shows one row that advances from call to
+/// call instead of stacking a card per call. Only *content* starts a new line: a
+/// short remark between commands ("let me check the file") keeps the run on the
+/// row it is already on, while a real stretch of reply moves the next call to a
+/// fresh row. `text_since_tool` counts the non-whitespace characters of reply
+/// text since the previous call.
+///
+/// The threshold is what makes a row a *run of commands* rather than one row per
+/// step: an agent that narrates every command with half a sentence would
+/// otherwise still produce a row per command, which is the stacking this exists
+/// to avoid.
+fn tool_line(group: &mut u32, text_since_tool: &mut usize) -> u32 {
+    if *text_since_tool >= TOOL_LINE_TEXT_MIN {
+        *group += 1;
+    }
+    *text_since_tool = 0;
+    *group
+}
+
+/// Settles a reply whose turn is over: no call can still be running once the
+/// turn has ended, because a CLI that exits mid-call never sends its result and
+/// a stopped turn stops before the result arrives. Marking them here — at every
+/// path that ends or interrupts a turn — is what keeps a reloaded chat from
+/// showing a spinner on a command that finished minutes ago.
+fn settle_interrupted(message: &mut store::Message, detail: &str) {
+    if message.status == "streaming" {
+        message.status = "cancelled".into();
+    }
+    if message.status == "cancelled" && message.error.is_empty() {
+        message.error = detail.to_owned();
+    }
+    for tool in &mut message.tools {
+        if tool.status == "running" {
+            tool.status = if message.status == "error" { "error" } else { "completed" }.into();
+        }
+    }
+}
+
+/// Settles a chat that has no live turn: a message a closed panel left
+/// streaming, and subagent rows a CLI never settled before the process ended
+/// (or the plugin was reclaimed). Without the second part a conversation whose
+/// main task had finished kept showing a subagent "in progress" after reopen.
+fn settle_idle_chat(chat: &mut Chat) -> bool {
+    let mut changed = false;
+    for message in &mut chat.messages {
+        if message.status == "streaming" {
+            settle_interrupted(message, "Interrupted when the panel closed.");
+            changed = true;
+        }
+    }
+    changed |= activity::settle_running_subagents(&mut chat.subagents, false);
+    changed
+}
+
+/// Folds one usage report into a turn's running totals.
+///
+/// Counts accumulate across the API calls of a turn, but the *context* is a
+/// level: the newest report's prompt size is what the window holds. A
+/// whole-turn record is the turn's spend summed over every request — using its
+/// prompt as the context made a five-step turn report five prompts (20M tokens
+/// for a 128K window) — so the per-step level wins, and the aggregate only
+/// supplies the context for a turn that never reported per step.
+fn accumulate_usage(
+    totals: &mut store::TurnUsage,
+    window: &mut Option<u64>,
+    usage: parsers::Usage,
+) {
+    if usage.whole_turn {
+        let context = if totals.context > 0 {
+            totals.context
+        } else {
+            usage.context
+        };
+        // A window the CLI reports is authoritative over the fallback the
+        // turn started with (the model may have changed its route capacity).
+        let context_window = usage.context_window.or(totals.context_window).or(*window);
+        *totals = store::TurnUsage {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            reasoning: usage.reasoning,
+            prompt: usage.prompt,
+            context,
+            context_window,
+            elapsed_ms: 0,
+            decode_ms: 0,
+            ttft_ms: 0,
+        };
+    } else {
+        totals.input += usage.input;
+        totals.output += usage.output;
+        totals.cache_read += usage.cache_read;
+        totals.cache_write += usage.cache_write;
+        totals.reasoning += usage.reasoning;
+        if usage.prompt > 0 {
+            totals.prompt = usage.prompt;
+        }
+        if usage.context > 0 {
+            totals.context = usage.context;
+        }
+        if usage.context_window.is_some() {
+            totals.context_window = usage.context_window;
+        }
+    }
+    if usage.context_window.is_some() {
+        *window = usage.context_window;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_keep_each_round_in_order() {
+        // A turn that thinks, answers, runs tools and thinks again must draw a
+        // fold, a bubble, a tool line and a second fold — not one fold above
+        // one bubble. The segments are what carries that order.
+        let mut segments = Vec::new();
+        push_segment(&mut segments, "thinking", "let me look");
+        push_segment(&mut segments, "thinking", " at the file");
+        push_segment(&mut segments, "text", "I will check.");
+        push_tool_segment(&mut segments, 0);
+        push_tool_segment(&mut segments, 0);
+        push_segment(&mut segments, "thinking", "now it makes sense");
+        push_segment(&mut segments, "text", "Fixed.");
+        let shape: Vec<(&str, &str)> = segments
+            .iter()
+            .map(|s| (s.kind.as_str(), s.text.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("thinking", "let me look at the file"),
+                ("text", "I will check."),
+                ("tools", ""),
+                ("thinking", "now it makes sense"),
+                ("text", "Fixed."),
+            ]
+        );
+        assert_eq!(segments[2].group, Some(0));
+    }
+
+    #[test]
+    fn narration_between_tool_calls_does_not_repeat_the_group_segment() {
+        // A short remark keeps the same group number; the tool segment must be
+        // recorded once so the panel shows one summary row for the run.
+        let mut segments = Vec::new();
+        push_tool_segment(&mut segments, 0);
+        push_segment(&mut segments, "text", "let me check the next file");
+        push_tool_segment(&mut segments, 0);
+        let kinds: Vec<&str> = segments.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, ["tools", "text"]);
+        assert_eq!(segments[0].group, Some(0));
+    }
+
+    #[test]
+    fn a_new_tool_stretch_starts_its_own_segment() {
+        let mut segments = Vec::new();
+        push_tool_segment(&mut segments, 0);
+        push_segment(&mut segments, "text", "a real answer stretch that moved the reply on");
+        push_tool_segment(&mut segments, 1);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[2].kind, "tools");
+        assert_eq!(segments[2].group, Some(1));
+    }
+
+    #[test]
+    fn a_rewind_trims_segment_tails_and_drops_emptied_ones() {
+        let mut segments = Vec::new();
+        push_segment(&mut segments, "thinking", "old thought");
+        push_segment(&mut segments, "text", "kept");
+        push_segment(&mut segments, "thinking", " abandoned");
+        push_segment(&mut segments, "text", " thrown away");
+        push_tool_segment(&mut segments, 2);
+        // The retry rolled back to where "kept" ended in the reply and "old
+        // thought" in the reasoning.
+        rewind_segments(&mut segments, "kept".len(), "old thought".len());
+        let kinds: Vec<&str> = segments.iter().map(|s| s.kind.as_str()).collect();
+        assert_eq!(kinds, ["thinking", "text", "tools"], "case: {kinds:?}");
+        assert_eq!(segments[0].text, "old thought");
+        assert_eq!(segments[1].text, "kept");
+        assert_eq!(segments[2].group, Some(2), "a tool call is not un-run");
+    }
+
+#[test]
+    fn a_last_stderr_line_without_a_newline_is_kept() {
+        // dsh's own failure line (`dsh: NO_ADAPTER: …`) is written without a
+        // trailing newline. Splitting stderr per line for the tap must not
+        // swallow it: it is the only text that explains a failed turn.
+        let marker = agents::DSH_TAP_MARKER;
+        let mut stderr = String::new();
+        let mut pending = String::new();
+        let mut events = Vec::new();
+        // One poll: a tap delta, a diagnostic line, then dsh's un-terminated
+        // final line.
+        pending.push_str(&format!("{marker}{{\"kind\":\"text\",\"text\":\"hi\"}}\n"));
+        pending.push_str("dsh: unrelated warning\ndsh: NO_ADAPTER: no adapter registered");
+        let complete = pending.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let rest = pending.split_off(complete);
+        for line in pending.split_inclusive('\n') {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.starts_with(marker) {
+                events.extend(parsers::parse_tap_line(line));
+            } else if !line.is_empty() {
+                stderr.push_str(line);
+                stderr.push('\n');
+            }
+        }
+        pending = rest;
+        // Exit: the last line has no newline and must still be kept.
+        let line = pending.trim_end_matches(['\r', '\n']);
+        if line.starts_with(marker) {
+            events.extend(parsers::parse_tap_line(line));
+        } else if !line.is_empty() {
+            stderr.push_str(line);
+        }
+        assert_eq!(events, vec![parsers::Event::Text("hi".into())]);
+        assert!(stderr.contains("NO_ADAPTER: no adapter registered"), "{stderr}");
+        assert!(stderr.contains("dsh: unrelated warning"));
+    }
+
+    #[test]
+    fn a_retried_attempt_takes_its_text_back() {
+        // The tap checkpoints at each attempt start and rewinds one that was
+        // not settled as a message. What the abandoned attempt streamed must
+        // not stay in front of the retry's answer.
+        let mut text = String::from("DOOMED ");
+        let mut covered = text.len();
+        assert!(rewind_text(&mut text, &mut covered, 0));
+        assert_eq!(text, "");
+        // The block cursor followed the cut, so the retry's committed block is
+        // not mistaken for a repeat of text that is gone.
+        assert_eq!(covered, 0);
+        text.push_str("Second attempt answer.");
+        let (rest, next) = parsers::append_block(&text, covered, "Second attempt answer.");
+        assert_eq!(rest, "");
+        assert_eq!(next, text.len());
+    }
+
+    #[test]
+    fn a_rewind_that_cuts_nothing_is_not_a_rewrite() {
+        // A retried attempt that streamed nothing (the request failed before the
+        // first token) leaves the reply alone, so the page gets no rewrite.
+        let mut text = String::from("kept");
+        let mut covered = 4;
+        assert!(!rewind_text(&mut text, &mut covered, 4));
+        assert_eq!(text, "kept");
+        assert!(!rewind_text(&mut text, &mut covered, 9));
+        assert_eq!(text, "kept");
+    }
+
+    #[test]
+    fn a_tool_run_shares_a_line_until_the_reply_moves_on() {
+        // Calls with no reply text between them land on one line; a real
+        // stretch of reply moves the next call onto a new line, and the calls
+        // that follow it share that one. This is the rule that keeps a long
+        // agent run from stacking a card per command.
+        let mut group = 0;
+        let mut text_since_tool = 0;
+        assert_eq!(tool_line(&mut group, &mut text_since_tool), 0);
+        assert_eq!(tool_line(&mut group, &mut text_since_tool), 0, "back-to-back calls share the line");
+        // A short remark between commands — "let me check the file" — does not
+        // end the run, so the row still advances in place.
+        text_since_tool = 12;
+        assert_eq!(tool_line(&mut group, &mut text_since_tool), 0, "a one-line remark keeps the run");
+        text_since_tool = TOOL_LINE_TEXT_MIN;
+        assert_eq!(tool_line(&mut group, &mut text_since_tool), 1, "reply content opens a new line");
+        assert_eq!(tool_line(&mut group, &mut text_since_tool), 1, "the following calls join it");
+    }
+
+    #[test]
+    fn whitespace_between_commands_is_not_reply_text() {
+        // A blank line or indentation before a command is not the reply moving
+        // on: only characters count, so a run separated by newlines stays one
+        // line.
+        let mut group = 0;
+        let mut text_since_tool = 0;
+        text_since_tool += "\n\n   \t\n".chars().filter(|c| !c.is_whitespace()).count();
+        assert_eq!(tool_line(&mut group, &mut text_since_tool), 0);
+    }
+
+    #[test]
+    fn a_streaming_dialect_is_parsed_per_line_not_buffered_until_exit() {
+        // The pump must not hold a streaming dialect's output back until the
+        // process exits: each line reaches the parser as it arrives — buffering
+        // would put the reply back to appearing all at once.
+        assert!(
+            !parsers::frames_whole_document(agents::Dialect::Claude),
+            "a streaming dialect must not be buffered until exit"
+        );
+        let mut pending = String::new();
+        let mut delivered = Vec::new();
+        let line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"1 2\"}}}\n";
+        for chunk in line.as_bytes().chunks(7) {
+            pending.push_str(std::str::from_utf8(chunk).unwrap());
+            while let Some(index) = pending.find('\n') {
+                let complete: String = pending.drain(..=index).collect();
+                delivered.extend(parsers::parse_line(
+                    agents::Dialect::Claude,
+                    complete.trim_end_matches(['\r', '\n']),
+                ));
+            }
+        }
+        assert_eq!(
+            delivered.len(),
+            1,
+            "the delta should arrive mid-stream: {delivered:?}"
+        );
+        assert!(matches!(delivered[0], parsers::Event::Text(ref t) if t == "1 2"));
+    }
+
+    #[test]
+    fn a_per_step_context_survives_the_whole_turn_report() {
+        use parsers::Usage;
+        let mut totals = store::TurnUsage::default();
+        let mut window = Some(200_000);
+        // Two steps of one turn, each naming the prompt it actually sent.
+        accumulate_usage(&mut totals, &mut window, Usage {
+            input: 19_000,
+            output: 200,
+            context: 19_200,
+            context_window: Some(200_000),
+            prompt: 19_000,
+            ..Usage::default()
+        });
+        accumulate_usage(&mut totals, &mut window, Usage {
+            input: 20_000,
+            output: 300,
+            context: 20_300,
+            context_window: Some(200_000),
+            prompt: 20_000,
+            ..Usage::default()
+        });
+        assert_eq!(totals.context, 20_300, "the newest step's level");
+        // The closing whole-turn record sums the turn's spend, not occupancy.
+        accumulate_usage(&mut totals, &mut window, Usage {
+            input: 39_000,
+            output: 500,
+            context: 39_500,
+            whole_turn: true,
+            prompt: 39_000,
+            ..Usage::default()
+        });
+        assert_eq!(totals.output, 500, "the whole-turn totals replace the sums");
+        assert_eq!(totals.context, 20_300, "but not the measured context level");
+        assert_eq!(totals.context_window, Some(200_000));
+    }
+
+    #[test]
+    fn zcode_summed_turn_usage_does_not_inflate_context() {
+        use parsers::Event;
+        let mut totals = store::TurnUsage::default();
+        let mut window = Some(128_000);
+        // turn.completed reports the whole turn's spend summed over four calls.
+        for event in parsers::parse_line(
+            agents::Dialect::Zcode,
+            r#"{"type":"turn.completed","payload":{"response":"DONE","usage":{"inputTokens":120000,"outputTokens":800,"cacheReadTokens":90000,"modelRequestCount":4}},"sessionId":"s1"}"#,
+        ) {
+            if let Event::Usage(usage) = event {
+                accumulate_usage(&mut totals, &mut window, usage);
+            }
+        }
+        assert_eq!(totals.context, 0, "summed prompt is not a context level");
+        // The closing result projection fits the same turn into a 200K window.
+        for event in parsers::parse_line(
+            agents::Dialect::Zcode,
+            r#"{"type":"result","sessionId":"s1","response":"DONE","usage":{"inputTokens":120000,"outputTokens":800,"cacheReadTokens":90000,"modelRequestCount":4},"projection":{"contextUsed":41200,"contextWindow":200000}}"#,
+        ) {
+            if let Event::Usage(usage) = event {
+                accumulate_usage(&mut totals, &mut window, usage);
+            }
+        }
+        assert_eq!(totals.context, 41_200, "occupancy comes from the projection");
+        assert_eq!(totals.context_window, Some(200_000));
+        assert_eq!(totals.input, 30_000, "spend totals are preserved");
+        assert_eq!(totals.output, 800);
+    }
+
+    #[test]
+    fn ids_are_unique_and_prefixed() {
+        let a = new_id("chat");
+        let b = new_id("chat");
+        assert!(a.starts_with("chat-"));
+        assert_ne!(a, b);
+    }
+
+    /// `send-selection` reads the editor's selection, which the host gates on
+    /// `editor.read`; this also proves the post carries a `seq` the page can
+    /// acknowledge (the action would otherwise be replayed forever). The
+    /// selection arrives as a file+line-range chip, not a pasted code block.
+    #[test]
+    fn send_selection_posts_a_line_range_selection_with_a_sequence() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::Plugin;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.open_editor(
+            "/project/src/app.rs",
+            "rust",
+            "fn main() {\n    let x = 1;\n}\n",
+            &[(1, 4, 1, 14)], // line 2 (0-based line 1), the `let x = 1;`
+        );
+        let mut gui = AgentGui::default();
+        Plugin::run_command(&mut gui, "send-selection", &mock.invocation(), None)
+            .expect("the command runs");
+        assert_eq!(mock.revealed_views(), vec![VIEW.to_owned()]);
+
+        let messages = mock.view_messages();
+        assert_eq!(messages.len(), 1, "one composer action");
+        assert_eq!(messages[0].0, VIEW);
+        let action: Value = serde_json::from_str(&messages[0].1).unwrap();
+        assert_eq!(action["op"], "selection");
+        assert_eq!(action["path"], "/project/src/app.rs");
+        assert_eq!(action["startLine"], 2);
+        assert_eq!(action["endLine"], 2);
+        assert!(action["seq"].as_u64().is_some(), "the action carries a seq");
+    }
+
+    #[test]
+    fn selection_ending_at_the_next_line_start_does_not_include_that_line() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::Plugin;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.open_editor(
+            "/project/src/app.rs",
+            "rust",
+            "fn main() {\n    let x = 1;\n}\n",
+            &[(1, 4, 2, 0)], // from line 2 through the newline, ending at line 3 col 0
+        );
+        let mut gui = AgentGui::default();
+        Plugin::run_command(&mut gui, "send-selection", &mock.invocation(), None).unwrap();
+        let action: Value = serde_json::from_str(&mock.view_messages()[0].1).unwrap();
+        assert_eq!(action["op"], "selection");
+        assert_eq!(action["startLine"], 2);
+        assert_eq!(action["endLine"], 2);
+    }
+
+    /// A caret (empty selection) still sends the file reference, not an empty
+    /// code block, so the shortcut is never a silent no-op.
+    #[test]
+    fn send_selection_without_a_selection_sends_the_path() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::Plugin;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.open_editor("/project/a.ts", "typescript", "const a = 1;\n", &[(0, 0, 0, 0)]);
+        let mut gui = AgentGui::default();
+        Plugin::run_command(&mut gui, "send-selection", &mock.invocation(), None).unwrap();
+        let action: Value = serde_json::from_str(&mock.view_messages()[0].1).unwrap();
+        assert_eq!(action["op"], "insert");
+        let text = action["text"].as_str().unwrap();
+        assert_eq!(text, "`/project/a.ts` ");
+    }
+
+    /// `send-file-path` turns the menu's selected files into one `attach`
+    /// action (structured paths, so a space in a name never splits a path).
+    #[test]
+    fn send_file_path_attaches_every_selected_path() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::Plugin;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.select_paths(&["/project/a.ts", "/project/dir with space/b.ts"]);
+        let mut gui = AgentGui::default();
+        Plugin::run_command(&mut gui, "send-file-path", &mock.invocation(), None).unwrap();
+        let action: Value = serde_json::from_str(&mock.view_messages()[0].1).unwrap();
+        assert_eq!(action["op"], "attach");
+        assert!(action["seq"].as_u64().is_some());
+        let paths = action["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], "/project/a.ts");
+        assert_eq!(paths[1], "/project/dir with space/b.ts");
+    }
+
+    /// With no tree selection (a bare key binding), the focused editor's file
+    /// is sent, so the command does something useful from the editor too.
+    #[test]
+    fn send_file_path_falls_back_to_the_editor_file() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::Plugin;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.open_editor("/project/only.ts", "typescript", "x\n", &[(0, 0, 0, 0)]);
+        let mut gui = AgentGui::default();
+        Plugin::run_command(&mut gui, "send-file-path", &mock.invocation(), None).unwrap();
+        let action: Value = serde_json::from_str(&mock.view_messages()[0].1).unwrap();
+        assert_eq!(action["paths"], json!(["/project/only.ts"]));
+    }
+
+    /// A command can fire while the panel frame is still mounting, so the action
+    /// stays pending and `ready` replays it — until the page acknowledges its
+    /// `seq`, which stops the replay. The stamp is reused, so a replayed action
+    /// cannot be applied as a new one.
+    #[test]
+    fn a_pending_compose_action_is_replayed_until_acknowledged() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.select_paths(&["/project/a.ts"]);
+        let mut gui = AgentGui::default();
+        Plugin::run_command(&mut gui, "send-file-path", &mock.invocation(), None).unwrap();
+        let first: Value = serde_json::from_str(&mock.view_messages()[0].1).unwrap();
+        let seq = first["seq"].as_u64().unwrap();
+
+        // A page that just came up asks for its snapshot: the action replays.
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let replayed = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|value| value["op"] == "attach" && value["seq"] == json!(seq))
+            .expect("the pending attach replays on ready");
+        assert_eq!(replayed["seq"], json!(seq), "same stamp, so the page dedupes it");
+
+        // Once acknowledged, `ready` no longer replays it.
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(format!(r#"{{"op":"attach-ack","seq":{seq}}}"#).into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let before = mock.view_messages().len();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let after = mock.view_messages();
+        assert!(
+            after[before..]
+                .iter()
+                .all(|(_, raw)| serde_json::from_str::<Value>(raw).map(|v| v["op"] != "attach").unwrap_or(true)),
+            "a cleared action is not replayed"
+        );
+    }
+
+    /// The host rebuilds an idle plugin instance after five minutes, and a
+    /// fresh instance has no cached project. A chat operation that trusted
+    /// that cache was then a silent no-op: "New chat" and "Delete" did
+    /// nothing, and nothing was posted back for the page to show. Each one
+    /// now re-derives the project from the invoking window.
+    #[test]
+    fn chat_operations_work_on_a_freshly_rebuilt_instance() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let invocation = mock.invocation();
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(
+                gui,
+                VIEW,
+                ViewEvent::Message(text.into()),
+                &mock.invocation(),
+            )
+            .expect("the view accepts its own messages");
+        };
+        // No `ready` first: this is the state right after a reclaim.
+        drive(&mut gui, r#"{"op":"new-chat"}"#);
+        let created = mock.view_messages();
+        assert_eq!(
+            created.len(),
+            1,
+            "a new chat must answer with a snapshot even on a fresh instance"
+        );
+        let snapshot: Value = serde_json::from_str(&created[0].1).unwrap();
+        let id = snapshot["chat"]["id"]
+            .as_str()
+            .expect("the snapshot names the new chat")
+            .to_owned();
+        assert_eq!(snapshot["active"], json!(id));
+        // Deleting it must work from that same rebuilt instance too.
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"delete-chat","id":"{id}"}}"#),
+        );
+        let deleted: Value = serde_json::from_str(&mock.view_messages()[1].1).unwrap();
+        assert!(
+            !deleted["chats"]
+                .as_array()
+                .expect("chats is a list")
+                .iter()
+                .any(|chat| chat["id"] == json!(id)),
+            "the deleted chat is gone from the list: {}",
+            deleted["chats"]
+        );
+        drop(invocation);
+    }
+
+    #[test]
+    fn a_batch_delete_removes_every_ticked_chat_in_one_snapshot() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(
+                gui,
+                VIEW,
+                ViewEvent::Message(text.into()),
+                &mock.invocation(),
+            )
+            .expect("the view accepts its own messages");
+        };
+        // Three fresh chats to delete together.
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            drive(&mut gui, r#"{"op":"new-chat"}"#);
+            let messages = mock.view_messages();
+            let last = messages.last().expect("a snapshot answered");
+            let snapshot: Value = serde_json::from_str(&last.1).unwrap();
+            ids.push(snapshot["chat"]["id"].as_str().unwrap().to_owned());
+        }
+        // Delete the first and third; the middle one must survive, and one
+        // snapshot must answer the whole batch.
+        let before = mock.view_messages().len();
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"delete-chats","ids":["{}","{}"]}}"#, ids[0], ids[2]),
+        );
+        assert_eq!(
+            mock.view_messages().len(),
+            before + 1,
+            "one batch must answer with one snapshot, not one per chat"
+        );
+        let after: Value = mock.view_messages().last().map(|(_, body)| {
+            serde_json::from_str(body).unwrap()
+        }).unwrap();
+        let remaining: Vec<&str> = after["chats"]
+            .as_array()
+            .expect("chats is a list")
+            .iter()
+            .filter_map(|chat| chat["id"].as_str())
+            .collect();
+        assert!(!remaining.contains(&ids[0].as_str()), "the first chat is gone");
+        assert!(remaining.contains(&ids[1].as_str()), "the unticked chat survives");
+        assert!(!remaining.contains(&ids[2].as_str()), "the third chat is gone");
+    }
+
+    #[test]
+    fn plain_prompts_carry_the_conversation_tail() {
+        let mut chat = Chat::new("c".into(), "opencode", "ask");
+        chat.messages
+            .push(Message::user("u1".into(), "first".into()));
+        chat.messages
+            .push(Message::user("u2".into(), "second".into()));
+        let prompt = resolve_prompt(&chat, "a1", false);
+        assert!(prompt.contains("user: first"));
+        assert!(prompt.contains("user: second"));
+    }
+
+    #[test]
+    fn resumable_prompts_are_just_the_message() {
+        let mut chat = Chat::new("c".into(), "dsh", "ask");
+        chat.native_session = Some("session-1".into());
+        chat.messages
+            .push(Message::user("u1".into(), "hello".into()));
+        assert_eq!(resolve_prompt(&chat, "a1", true), "hello");
+    }
+
+    /// Two conversations can work at once: each turn owns its process and the
+    /// panel can switch between them while both run. This is what the "open
+    /// several chats in parallel" feature rests on, so it is pinned here —
+    /// the old single `run` slot refused the second send and blocked switching.
+    #[test]
+    fn chats_run_in_parallel_and_switching_keeps_them_running() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:opencode"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        // The mock's children print "started: <program>" and stay open, so two
+        // turns start and neither ends by itself.
+        let send_a = r#"{"op":"send","text":"first task","agent":"opencode"}"#;
+        assert!(
+            drive(&mut gui, r#"{"op":"ready"}"#).is_ok(),
+            "the panel opens"
+        );
+        assert!(drive(&mut gui, send_a).is_ok(), "the first turn starts");
+        let first_chat = gui
+            .runs
+            .keys()
+            .next()
+            .cloned()
+            .expect("the first turn is running");
+        // A second conversation, started without stopping the first.
+        assert!(drive(&mut gui, r#"{"op":"new-chat"}"#).is_ok());
+        let second_chat = gui
+            .chat
+            .as_ref()
+            .expect("a new chat is open")
+            .id
+            .clone();
+        assert_ne!(first_chat, second_chat);
+        let send_b = format!(
+            r#"{{"op":"send","text":"second task","agent":"opencode","chatId":"{second_chat}"}}"#
+        );
+        assert!(
+            drive(&mut gui, &send_b).is_ok(),
+            "a second chat may run its own turn"
+        );
+        assert_eq!(gui.runs.len(), 2, "both turns are in flight");
+        // Switching back to the first chat must not stop either turn.
+        assert!(
+            drive(
+                &mut gui,
+                &format!(r#"{{"op":"open-chat","id":"{first_chat}"}}"#)
+            )
+            .is_ok(),
+            "a running chat can be opened"
+        );
+        assert_eq!(gui.runs.len(), 2, "switching stopped nothing");
+        assert_eq!(
+            gui.chat.as_ref().map(|c| c.id.clone()).as_deref(),
+            Some(first_chat.as_str())
+        );
+        // And one chat's stop leaves the other alone.
+        assert!(drive(
+            &mut gui,
+            &format!(r#"{{"op":"cancel","chatId":"{first_chat}"}}"#)
+        )
+        .is_ok());
+        assert_eq!(gui.runs.len(), 1, "only the named turn stopped");
+        assert!(gui.runs.contains_key(&second_chat));
+    }
+
+    /// A tab shows a conversation of its own. Its turn must not become the
+    /// panel's open chat — the transcript on screen would change under the
+    /// user — and it must run beside a turn in the first tab.
+    #[test]
+    fn a_tab_turn_leaves_the_main_chat_alone() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:opencode"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+
+        // Opening the second window starts (and answers with) another chat.
+        drive(&mut gui, &format!(r#"{{"op":"tab-chat","tab":"tab-1","id":""}}"#));
+        let answered = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("tab-chat"))
+            .expect("the window is answered with its chat");
+        let float_chat = answered["chat"]["id"].as_str().unwrap().to_owned();
+        assert_ne!(float_chat, main_chat, "the window gets its own conversation");
+
+        // A turn in the window runs, and leaves the main panel's open chat be.
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"send","text":"in the window","agent":"opencode","chatId":"{float_chat}"}}"#),
+        );
+        assert_eq!(
+            gui.state.as_ref().and_then(|state| state.active.clone()).as_deref(),
+            Some(main_chat.as_str()),
+            "a turn in the second window moved the main panel's open chat"
+        );
+        assert_eq!(
+            gui.chat.as_ref().map(|chat| chat.id.clone()).as_deref(),
+            Some(main_chat.as_str()),
+            "the main panel stopped showing its own conversation"
+        );
+        assert!(gui.runs.contains_key(&float_chat), "the window's turn started");
+
+        // The main pane can still run its own turn at the same time.
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"send","text":"in the panel","agent":"opencode","chatId":"{main_chat}"}}"#),
+        );
+        assert_eq!(gui.runs.len(), 2, "both conversations work at once");
+
+        // Closing the window forgets its chat; the panel keeps its own.
+        drive(&mut gui, &format!(r#"{{"op":"tab-close","id":"{float_chat}"}}"#));
+        assert!(!gui.tabs.contains(&float_chat), "the closed tab is forgotten");
+    }
+
+    #[test]
+    fn a_reply_keeps_the_agent_that_wrote_it_after_a_switch() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:opencode", "process:claude"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        drive(&mut gui, &format!(r#"{{"op":"send","text":"first","agent":"opencode","chatId":"{chat}"}}"#));
+        // The reply is stamped with the agent that runs it …
+        let assistant = gui
+            .chat
+            .as_ref()
+            .and_then(|open| open.messages.iter().rev().find(|m| m.role == "assistant"))
+            .expect("the turn's reply");
+        assert_eq!(assistant.agent, "opencode", "the reply records its author");
+        // End that turn, then send the next one under a different agent: the
+        // first reply must not be relabelled.
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat}"}}"#));
+        drive(&mut gui, &format!(r#"{{"op":"send","text":"second","agent":"claude","chatId":"{chat}"}}"#));
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat}"}}"#));
+        let replies: Vec<String> = gui
+            .chat
+            .as_ref()
+            .map(|open| {
+                open.messages
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .map(|m| m.agent.clone())
+                    .collect()
+            })
+            // The chat may be held in `background` after a run ended.
+            .or_else(|| {
+                gui.background.get(&chat).map(|open| {
+                    open.messages
+                        .iter()
+                        .filter(|m| m.role == "assistant")
+                        .map(|m| m.agent.clone())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        assert_eq!(replies, vec!["opencode", "claude"], "earlier replies keep their author");
+    }
+
+    /// Every tab gets its own conversation, and the page may open as many as it
+    /// likes: each `tab-chat` answers the tab that asked, and a fresh chat
+    /// carries the agent, permission, model and thinking the page sent for that
+    /// tab. So two tabs can show two different agents without either moving the
+    /// panel's own open chat.
+    #[test]
+    fn each_tab_opens_its_own_chat_with_the_picks_it_was_given() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:opencode", "process:claude"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+
+        let ask = |gui: &mut AgentGui, tab: &str, agent: &str, model: &str| -> (String, String) {
+            drive(
+                gui,
+                &format!(
+                    r#"{{"op":"tab-chat","tab":"{tab}","id":"","agent":"{agent}","permission":"ask","model":"{model}","thinking":"high"}}"#
+                ),
+            );
+            let answered = mock
+                .view_messages()
+                .iter()
+                .rev()
+                .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+                .filter(|value: &Value| value["op"] == json!("tab-chat"))
+                .expect("the tab is answered");
+            assert_eq!(answered["tab"], json!(tab), "the answer names the tab that asked");
+            let chat = &answered["chat"];
+            (
+                chat["id"].as_str().unwrap().to_owned(),
+                chat["agent"].as_str().unwrap().to_owned(),
+            )
+        };
+
+        let (first_tab_chat, first_agent) = ask(&mut gui, "tab-1", "opencode", "qwen-max");
+        let (second_tab_chat, second_agent) = ask(&mut gui, "tab-2", "claude", "claude-opus-4-5");
+        assert_ne!(first_tab_chat, second_tab_chat, "each tab gets its own chat");
+        assert_ne!(first_tab_chat, main_chat, "a tab is not the panel's chat");
+        assert_eq!(first_agent, "opencode");
+        assert_eq!(second_agent, "claude");
+        assert!(gui.tabs.contains(&first_tab_chat) && gui.tabs.contains(&second_tab_chat));
+
+        // The fresh chat kept the picks the page sent with it.
+        let answered = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("tab-chat"))
+            .expect("a tab answer");
+        assert_eq!(answered["chat"]["model"], json!("claude-opus-4-5"));
+        assert_eq!(answered["chat"]["permission"], json!("ask"));
+        assert_eq!(answered["chat"]["thinking"], json!("high"));
+
+        // Focusing a tab moves only the id the panel restores on reopen.
+        drive(&mut gui, &format!(r#"{{"op":"tab-focus","id":"{second_tab_chat}"}}"#));
+        assert_eq!(
+            gui.state.as_ref().and_then(|state| state.active.clone()).as_deref(),
+            Some(second_tab_chat.as_str()),
+            "the focused tab is the conversation the panel restores"
+        );
+        assert_eq!(
+            gui.chat.as_ref().map(|chat| chat.id.clone()).as_deref(),
+            Some(main_chat.as_str()),
+            "focusing a tab must not move the chat held on screen"
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_forgets_a_chat_held_only_for_it() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-1","id":""}"#);
+        assert_eq!(gui.tabs.len(), 1, "the tab is remembered");
+        let chat = gui.tabs.iter().next().cloned().expect("a tab chat id");
+        assert!(gui.background.contains_key(&chat), "its chat is held for the tab");
+
+        drive(&mut gui, &format!(r#"{{"op":"tab-close","id":"{chat}"}}"#));
+        // Closing a tab used to leave the chat in `background` for the life of
+        // the instance: one transcript per tab ever opened.
+        assert!(gui.tabs.is_empty(), "the tab membership is gone");
+        assert!(!gui.background.contains_key(&chat), "its idle chat is released too");
+    }
+
+    #[test]
+    fn a_state_snapshot_carries_the_stored_thinking_level() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"prefs","thinking":"high"}"#);
+        // `prefs` stores the choice; the snapshot is what carries it back to a
+        // reopened panel, so ask for one the way the page does.
+        drive(&mut gui, r#"{"op":"snapshot"}"#);
+        let snapshot = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("snapshot"))
+            .expect("a snapshot answers the preference");
+        // The composer reopens on the level last chosen only if it travels in
+        // the snapshot; `state_json` used to omit it.
+        assert_eq!(snapshot["thinking"], json!("high"));
+    }
+    /// under another one. The native session is therefore dropped when the
+    /// provider changes, and the new thread has to be given the conversation
+    /// through the prompt — a resumable CLI with no session is *not* resuming.
+    #[test]
+    fn a_dropped_native_session_carries_the_transcript() {
+        let mut chat = Chat::new("c".into(), "codex", "ask");
+        chat.native_session = None;
+        chat.messages
+            .push(Message::user("u1".into(), "first question".into()));
+        chat.messages.push(Message::assistant("a1".into()));
+        chat.messages[1].text = "first answer".into();
+        chat.messages
+            .push(Message::user("u2".into(), "follow up".into()));
+        let prompt = resolve_prompt(&chat, "a2", true);
+        assert!(
+            prompt.contains("first question") && prompt.contains("first answer"),
+            "the earlier turns must travel with a fresh native session: {prompt:?}"
+        );
+        assert!(prompt.ends_with("follow up"), "{prompt:?}");
+    }
+
+    #[test]
+    fn a_changed_provider_starts_a_new_native_thread() {
+        // The persisted field is what the next turn compares against, so it has
+        // to survive a storage round trip.
+        let mut chat = Chat::new("c".into(), "codex", "ask");
+        chat.native_session = Some("th1".into());
+        chat.native_provider = Some("provider-a".into());
+        let json = serde_json::to_string(&chat).unwrap();
+        let back: Chat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.native_provider.as_deref(), Some("provider-a"));
+        // A chat stored before this field existed reads as "created under the
+        // CLI's own login", which is what an unset provider means.
+        let old: Chat = serde_json::from_str(
+            r#"{"id":"c","title":"t","agent":"codex","permission":"ask","updated":1,"messages":[]}"#,
+        )
+        .unwrap();
+        assert!(old.native_provider.is_none());
+    }
+
+    #[test]
+    fn denied_spawn_errors_point_at_permissions() {
+        let agent = agents::spec("dsh").unwrap();
+        let text = explain_spawn_error(agent, &Error::Denied("process:dsh".into()));
+        assert!(text.contains("Settings › Plugins"));
+        assert!(text.contains("process:dsh"));
+    }
+
+    #[test]
+    fn a_stale_program_pin_asks_for_reconfirmation_not_a_new_grant() {
+        let agent = agents::spec("dsh").unwrap();
+        // What the host reports after an npm reinstall replaced the launcher:
+        // the capability *is* granted, but the pinned file no longer exists.
+        let text = explain_spawn_error(
+            agent,
+            &Error::Denied(
+                "D:\\software\\nvm\\v26.13.1\\dsh.CMD: 系统找不到指定的文件。 (os error 2)".into(),
+            ),
+        );
+        assert!(text.contains("Reset executable"), "names the actual fix");
+        assert!(
+            !text.contains("needs permission to run"),
+            "it is not a missing grant"
+        );
+        assert!(stale_program_denial("x changed since it was approved"));
+        assert!(stale_program_denial(
+            "process:dsh: no program was confirmed for dsh"
+        ));
+        // An ungranted capability keeps the "allow it" wording.
+        assert!(!stale_program_denial("process:dsh"));
+        // A missing launcher is absence, not an approved program to re-confirm:
+        // Pi and ZCode sat in the picker as "checking" / "needs approval" when
+        // they had never been installed.
+        assert!(!grant_refusal(&Error::Denied("`pi` was not found on PATH".into())));
+        assert!(!grant_refusal(&Error::Failed("`zcode` was not found on PATH".into())));
+        assert!(grant_refusal(&Error::Denied("process:pi is not granted".into())));
+    }
+
+    #[test]
+    fn a_batch_argument_rejection_does_not_blame_the_install() {
+        // A CLI is on PATH and launches, but Windows rejected the multi-line
+        // argument its `.cmd` shim received. Asking "is the CLI installed?"
+        // would send the user to reinstall a working package.
+        let agent = agents::spec("opencode").unwrap();
+        let text = explain_spawn_error(
+            agent,
+            &Error::Failed(
+                "D:\\software\\nvm\\v26.13.1\\opencode.CMD: batch file arguments are invalid".into(),
+            ),
+        );
+        assert!(text.contains("multi-line argument"), "{text}");
+        assert!(text.contains("single line"), "names the retry: {text}");
+        assert!(
+            !text.contains("Is the CLI installed and on PATH?"),
+            "the install is not the problem: {text}"
+        );
+    }
+
+    #[test]
+    fn a_grant_confirmed_before_the_cli_existed_asks_for_the_executable_again() {
+        // The exact message the host returns when `process:codex` was allowed
+        // while codex was not yet on PATH: nothing was pinned, so restarting or
+        // reinstalling approves nothing retroactively. This is a permission
+        // problem, not the "platform-native package was not downloaded" the
+        // panel used to blame.
+        let agent = agents::spec("codex").unwrap();
+        let error = Error::Failed(
+            "process:codex: `codex` was not found on PATH when this permission was allowed. \
+             Restarting doesn't approve a program installed later: once `codex` is on PATH, \
+             clear process:codex in Settings › Plugins and select it again"
+                .into(),
+        );
+        assert!(grant_refusal(&error), "recognised as the host refusing to run it");
+        let text = explain_spawn_error(agent, &error);
+        assert!(text.contains("Choose executable"), "names the fix: {text}");
+        assert!(text.contains("process:codex"));
+        assert!(
+            !text.contains("platform-native"),
+            "the native-package explanation is about npm installs, not this: {text}"
+        );
+        // The same refusal must not be mistaken for an install worth retrying.
+        assert!(!stale_program_denial("process:codex"), "not a stale pin");
+        assert!(!grant_refusal(&Error::Failed("spawn failed: ENOENT".into())));
+    }
+
+    #[test]
+    fn a_pinned_file_removed_by_uninstall_is_absence_not_a_stale_pin() {
+        let removed = Error::Denied(
+            "process:claude: C:\\npm\\claude.cmd: 系统找不到指定的文件。 (os error 2)".into(),
+        );
+        assert!(grant_refusal(&removed));
+        assert!(pinned_file_missing(&removed));
+        assert!(!grant_missing_pin(&removed));
+        let replaced = Error::Denied(
+            "process:claude: C:\\npm\\claude.cmd changed since it was approved; review the plugin's permissions in Settings › Plugins".into(),
+        );
+        assert!(grant_refusal(&replaced));
+        assert!(!pinned_file_missing(&replaced), "a replaced file is still installed");
+    }
+
+    #[test]
+    fn a_stale_pin_without_npm_install_is_not_reported_as_installed() {
+        // The host's "allowed while absent" refusal covers two cases: the CLI
+        // was never installed (Pi, ZCode on a machine that only granted the
+        // optional permissions), or it was installed after the grant. The npm
+        // global list tells them apart before the panel claims it is installed.
+        let missing = Error::Failed(
+            "process:pi: `pi` was not found on PATH when this permission was allowed. \
+             Restarting doesn't approve a program installed later: once `pi` is on PATH, \
+             clear process:pi in Settings › Plugins and select it again"
+                .into(),
+        );
+        assert!(grant_refusal(&missing));
+        assert!(grant_missing_pin(&missing));
+        assert!(!grant_missing_pin(&Error::Failed("`pi` was not found on PATH".into())));
+        let npm = r#"{"dependencies":{
+            "claude-code":{"version":"1.0.0"},
+            "pi-coding-agent":{"overridden":false}
+        }}"#;
+        assert!(npm_package_present(npm, "claude-code"));
+        assert!(
+            !npm_package_present(npm, "pi-coding-agent"),
+            "a half-installed package has no version and no launcher"
+        );
+        assert!(!npm_package_present(npm, "zcode-app-cli"));
+        assert!(!npm_package_present("not json", "claude-code"));
+    }
+
+    #[test]
+    fn a_fresh_cache_missing_new_agents_still_probes_them() {
+        // The cache was written before Pi and ZCode joined the registry. A
+        // fresh `at` used to skip the sweep for a whole day, leaving those two
+        // entries `installed: None` — "checking…" in the picker forever.
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["storage"]);
+        store::save_detection(&store::DetectionCache {
+            at: now(),
+            agents: vec![store::AgentProbe {
+                id: "claude".into(),
+                installed: true,
+                version: Some("1.0".into()),
+                models: Vec::new(),
+                program: None,
+            }],
+        });
+        let mut gui = AgentGui::default();
+        gui.maybe_daily_probe();
+        assert!(gui.probe_queue.contains(&"pi"), "new agent queued: {:?}", gui.probe_queue);
+        assert!(gui.probe_queue.contains(&"zcode"), "new agent queued: {:?}", gui.probe_queue);
+        assert!(!gui.probe_queue.contains(&"claude"), "cached agent is not re-probed");
+        assert!(!gui.probe_sweep, "the cache's sweep timestamp stays intact");
+        assert!(mock.timers().contains_key(PROBE_TIMER));
+    }
+
+    #[test]
+    fn an_idle_chat_settles_running_subagents_with_its_interrupted_reply() {
+        let mut chat = Chat::new("chat-1".into(), "claude", "ask");
+        let mut message = Message::assistant("msg-1".into());
+        message.status = "streaming".into();
+        chat.messages.push(message);
+        chat.subagents.push(store::Subagent {
+            id: "call-1".into(),
+            agent_id: String::new(),
+            kind: "Explore".into(),
+            description: "look around".into(),
+            prompt: String::new(),
+            status: "running".into(),
+            result: String::new(),
+            started_at: 1,
+            duration_ms: 0,
+            tokens: 0,
+            tools: 0,
+            background: true,
+        });
+        chat.subagents.push(store::Subagent {
+            id: "call-2".into(),
+            agent_id: String::new(),
+            kind: "Plan".into(),
+            description: "done".into(),
+            prompt: String::new(),
+            status: "completed".into(),
+            result: String::new(),
+            started_at: 1,
+            duration_ms: 0,
+            tokens: 0,
+            tools: 0,
+            background: false,
+        });
+        assert!(settle_idle_chat(&mut chat));
+        assert_eq!(chat.messages[0].status, "cancelled");
+        assert_eq!(chat.subagents[0].status, "completed", "a finished task must not keep a subagent spinning");
+        assert_eq!(chat.subagents[1].status, "completed");
+        assert!(!settle_idle_chat(&mut chat), "settling twice changes nothing");
+    }
+
+    #[test]
+    fn a_network_denial_names_the_host_permission() {
+        let text = net_denied_message("http://127.0.0.1:11434/v1/models", "net:127.0.0.1");
+        assert!(
+            text.contains("net:127.0.0.1"),
+            "the capability to grant is named"
+        );
+        assert!(text.contains("127.0.0.1:11434"), "the request URL is shown");
+        assert!(
+            !text.contains("run this program"),
+            "a network denial is not a program denial"
+        );
+    }
+
+    #[test]
+    fn claude_codes_model_error_explains_the_route_instead_of_the_model() {
+        let claude = agents::spec("claude").unwrap();
+        // What the CLI prints when the gateway answers 404 for the model.
+        let explained = explain_model_error(
+            claude,
+            "There's an issue with the selected model (huawei-deepseek-v4.1-flash-1017). \
+             It may not exist or you may not have access to it. Run --model to pick a different model.",
+        )
+        .expect("recognised");
+        assert!(explained.contains("API base URL"), "names the real cause");
+        assert!(explained.contains("/v1/v1"), "explains the doubled prefix");
+        assert!(explained.contains("Fetch models"), "says where the id comes from");
+        // Other failures are left alone.
+        assert!(explain_model_error(claude, "connection reset by peer").is_none());
+    }
+
+    #[test]
+    fn a_signed_out_cli_is_told_how_to_sign_in() {
+        // Any account-login CLI can answer with this instead of a reply.
+        let opencode = agents::spec("opencode").unwrap();
+        let explained = explain_login_error(opencode, "Not logged in · Please run /login")
+            .expect("recognised");
+        assert!(explained.contains("opencode login"), "names the command");
+        assert!(
+            explained.contains("own account"),
+            "says the panel's providers do not stand in for it"
+        );
+        // A key problem on a provider-based CLI is not a login problem.
+        let claude = agents::spec("claude").unwrap();
+        assert!(
+            explain_login_error(claude, "401 authentication_error: invalid api key").is_none(),
+            "an API-key failure must keep its own message"
+        );
+        assert!(explain_login_error(claude, "connection reset by peer").is_none());
+        // The own-account agents say so even when their text mentions a key:
+        // they have no provider of the panel's to sign in with.
+        let zcode = agents::spec("zcode").unwrap();
+        let z = explain_login_error(zcode, "not logged in · please run /login").expect("zcode login");
+        assert!(z.contains("zcode login"), "{z}");
+        let pi = agents::spec("pi").unwrap();
+        let p = explain_login_error(pi, "No API key found for the selected model. Use /login to log in")
+            .expect("pi login");
+        assert!(p.contains("pi auth login"), "{p}");
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn provider_env_maps_to_the_agents_own_variables() {
+        let dsh = agents::spec("dsh").unwrap();
+        assert_eq!(dsh.env_keys, ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"));
+        let claude = agents::spec("claude").unwrap();
+        assert_eq!(claude.env_keys, ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"));
+        let codex = agents::spec("codex").unwrap();
+        assert_eq!(codex.env_keys, ("OPENAI_API_KEY", "OPENAI_BASE_URL"));
+    }
+
+    #[test]
+    fn a_saved_provider_keeps_its_key_when_the_form_leaves_it_empty() {
+        // The page sends null when the key field was not touched; the stored
+        // key must survive. An empty string is a deliberate clear. This
+        // mirrors the branch in `op_save_provider`.
+        let stored = "sk-old".to_string();
+        let untouched: Option<String> = None;
+        let kept = match &untouched {
+            Some(key) => key.clone(),
+            None => stored.clone(),
+        };
+        assert_eq!(kept, "sk-old");
+        let cleared = Some(String::new());
+        let result = match &cleared {
+            Some(key) => key.clone(),
+            None => stored.clone(),
+        };
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn a_modified_file_reconstructs_its_before_from_the_edit_pair() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        // The pump usually wakes after the write, so the file on disk is the
+        // "after"; the edit's old/new pair undoes it into the "before".
+        mock.add_file("src/a.txt", "a B c\n");
+        let hints = EditHints {
+            old_string: Some("b".into()),
+            new_string: Some("B".into()),
+            content: None,
+        };
+        let content = capture_change_content("/project/src/a.txt", &hints, "modified").expect("read");
+        assert_eq!(content.after.as_deref(), Some("a B c\n"));
+        assert_eq!(content.before.as_deref(), Some("a b c\n"));
+        // Both sides present: a compare works and a revert is offered.
+        let (can_diff, can_revert) = change_flags(Some(&content));
+        assert!(can_diff && can_revert);
+    }
+
+    #[test]
+    fn a_new_file_has_no_before_but_can_still_be_compared_and_reverted() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        // A `write` of a file that did not exist: the whole text is the "after".
+        mock.add_file("src/new.txt", "fresh\n");
+        let hints = EditHints {
+            old_string: None,
+            new_string: None,
+            content: Some("fresh\n".into()),
+        };
+        let content = capture_change_content("/project/src/new.txt", &hints, "added").expect("read");
+        assert_eq!(content.after.as_deref(), Some("fresh\n"));
+        assert_eq!(content.before, None);
+        let (can_diff, can_revert) = change_flags(Some(&content));
+        // Revert of an added file is a delete, which needs no pre-image, so the
+        // flag is on even though "before" is None.
+        assert!(can_diff && can_revert);
+    }
+
+    #[test]
+    fn change_flags_are_off_without_a_captured_image() {
+        let (can_diff, can_revert) = change_flags(None);
+        assert!(!can_diff && !can_revert);
+    }
+
+    #[test]
+    fn reverting_a_modified_file_writes_the_pre_image_back() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        // The file now holds the turn's edit; the ledger holds the before.
+        mock.add_file("src/a.txt", "after\n");
+        let mut gui = AgentGui::default();
+        gui.change_content.insert(
+            change_key("msg-1", "/project/src/a.txt"),
+            ChangeContent { before: Some("before\n".into()), after: Some("after\n".into()) },
+        );
+        gui.handle_message(&mock.invocation(), &json!({ "op": "revert", "path": "/project/src/a.txt", "messageId": "msg-1", "status": "modified" }).to_string());
+        // The write landed: the file reads the pre-image again.
+        let now = host::project_of("/project/src/a.txt").unwrap().read_file("/project/src/a.txt").unwrap();
+        assert_eq!(now, "before\n");
+        // And the ledger entry is gone, so a second revert would not reuse it.
+        assert!(!gui.change_content.contains_key(&change_key("msg-1", "/project/src/a.txt")));
+    }
+
+    #[test]
+    fn a_change_saved_with_the_chat_still_reverts_after_the_ledger_is_gone() {
+        // The host rebuilds an idle plugin instance, which starts with an empty
+        // in-memory ledger. The text saved beside the chat is what keeps
+        // compare/revert working then.
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_file("src/a.txt", "after\n");
+        let mut chat = store::Chat::new("chat-1".into(), "dsh", "workspace-write");
+        let mut message = Message::assistant("msg-1".into());
+        message.changes.push(store::Change {
+            path: "/project/src/a.txt".into(),
+            status: "modified".into(),
+            added: 1,
+            removed: 1,
+            can_diff: true,
+            can_revert: true,
+        });
+        chat.messages.push(message);
+        // The text lives in storage, keyed by (message, path), as the pump
+        // leaves it while a turn runs.
+        store::save_change_text(
+            "/project",
+            "chat-1",
+            &change_key("msg-1", "/project/src/a.txt"),
+            &store::ChangeText { before: Some("before\n".into()), after: Some("after\n".into()) },
+        );
+        let mut gui = AgentGui::default();
+        gui.project = Some("/project".into());
+        // No ledger entry: only the stored text can answer.
+        gui.chat = Some(chat);
+        gui.handle_message(
+            &mock.invocation(),
+            &json!({
+                "op": "revert",
+                "chatId": "chat-1",
+                "path": "/project/src/a.txt",
+                "messageId": "msg-1",
+                "status": "modified"
+            })
+            .to_string(),
+        );
+        let now = host::project_of("/project/src/a.txt").unwrap().read_file("/project/src/a.txt").unwrap();
+        assert_eq!(now, "before\n");
+        // The stored text is gone, so the row no longer offers a stale revert.
+        assert!(store::load_change_text("/project", "chat-1", &change_key("msg-1", "/project/src/a.txt")).is_none());
+        let stored = &gui.chat.as_ref().unwrap().messages[0].changes[0];
+        assert!(!stored.can_revert && !stored.can_diff);
+    }
+
+    #[test]
+    fn reverting_a_whole_turn_restores_every_file_and_deletes_a_new_one() {
+        use openidea_plugin::mock::MockHost;
+        // `process:node` is not among the mock's default grants, and deleting a
+        // reverted new file goes through it.
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "process:node",
+            "storage",
+            "secrets",
+            "editor.read",
+        ]);
+        mock.set_project_root(Some("/project"));
+        // One edited file, one file the turn created.
+        mock.add_file("src/a.txt", "after\n");
+        mock.add_file("src/new.txt", "created\n");
+        let mut gui = AgentGui::default();
+        gui.change_content.insert(
+            change_key("msg-1", "/project/src/a.txt"),
+            ChangeContent { before: Some("before\n".into()), after: Some("after\n".into()) },
+        );
+        gui.change_content.insert(
+            change_key("msg-1", "/project/src/new.txt"),
+            ChangeContent { before: None, after: Some("created\n".into()) },
+        );
+        // The plugin API has no delete call: a reverted new file is removed by
+        // an approved `node -e` unlink. The mock answers that process, so the
+        // whole batch runs here instead of stopping on the delete.
+        let removed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = removed.clone();
+        mock.on_process("node", move |args, _| {
+            seen.borrow_mut().push(args.to_vec());
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        gui.handle_message(
+            &mock.invocation(),
+            &json!({
+                "op": "revert-many",
+                "messageId": "msg-1",
+                "paths": [
+                    { "path": "/project/src/a.txt", "status": "modified" },
+                    { "path": "/project/src/new.txt", "status": "added" }
+                ]
+            })
+            .to_string(),
+        );
+        let project = host::project_of("/project/src/a.txt").unwrap();
+        assert_eq!(project.read_file("/project/src/a.txt").unwrap(), "before\n");
+        // The created file was handed to node's unlink, and both ledger entries
+        // are gone.
+        let runs = removed.borrow();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].join(" ").contains("src/new.txt"));
+        assert!(gui.change_content.is_empty());
+    }
+
+    #[test]
+    fn change_of_call_reads_notebooks_and_opencode_paths() {
+        // Claude Code's notebook edit names the target `notebook_path`.
+        let (change, _) = change_of_call(
+            "NotebookEdit",
+            r#"{"notebook_path":"nb.ipynb","new_source":"x"}"#,
+        )
+        .expect("notebook edit is a change");
+        assert_eq!(change.path, "nb.ipynb");
+        // An edit tool carrying old/new strings yields both as hints.
+        let (_, hints) = change_of_call(
+            "edit",
+            r#"{"file_path":"a.rs","old_string":"old","new_string":"new"}"#,
+        )
+        .expect("edit is a change");
+        assert_eq!(hints.old_string.as_deref(), Some("old"));
+        assert_eq!(hints.new_string.as_deref(), Some("new"));
+        // A plain command names no path and is not a change.
+        assert!(change_of_call("Bash", r#"{"command":"ls"}"#).is_none());
+    }
+
+    #[test]
+    fn the_notify_preference_defaults_on_and_round_trips() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        // Fresh storage: the preference is on, which is the pre-existing behavior.
+        assert!(store::notify_on_finish());
+        store::set_notify_on_finish(false).expect("write the preference");
+        assert!(!store::notify_on_finish());
+        store::set_notify_on_finish(true).expect("write the preference");
+        assert!(store::notify_on_finish());
+        drop(mock);
+    }
+
+    #[test]
+    fn help_models_ignore_prose_and_keep_real_model_ids() {
+        // Lines from `claude --help`: prose around `--model` carries full
+        // stops that used to be listed as models ("session.", "e.g.", "name.",
+        // "apply.").
+        let help = "  --model <model>                       Model for the current session. Use an\n\
+                                        alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') or a\n\
+                                        model's full name.\n\
+  --mcp-config <configs...>             Load MCP servers from JSON files; plugins still apply.\n\
+  --models claude-opus-4-5 gpt-5.1 deepseek-chat gemini-2.5-pro\n";
+        let models = merge_models(Vec::new(), help);
+        assert_eq!(
+            models,
+            ["claude-opus-4-5", "gpt-5.1", "deepseek-chat", "gemini-2.5-pro"]
+        );
+        for junk in ["session.", "e.g.", "name.", "apply.", "model", "<model>"] {
+            assert!(!models.iter().any(|m| m == junk), "{junk} was treated as a model");
+        }
+        // Old detection caches are filtered the same way.
+        assert!(!is_model_id("session."));
+        assert!(!is_model_id("e.g."));
+        assert!(!is_model_id("claude"));
+        assert!(is_model_id("claude-opus-4-5"));
+        assert!(is_model_id("deepseek-chat"));
+    }
+
+    #[test]
+    fn pasted_attachments_decode_base64_and_get_safe_names() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello".as_slice());
+        assert_eq!(decode_base64("data:image/png;base64,aGk=").unwrap(), b"hi".as_slice());
+        assert!(decode_base64("not base64!").is_err());
+        assert_eq!(safe_attachment_name("../evil shot.png", "image/png", 0), "evil_shot.png");
+        assert_eq!(safe_attachment_name("photo", "image/jpeg", 1), "photo.jpg");
+        // The incoming JSON shape the page posts is read with either key set.
+        let incoming = incoming_attachments(&json!({
+            "attachments": [
+                { "name": "shot.png", "mime": "image/png", "data": "aGk=" },
+                { "fileName": "notes.txt", "type": "text/plain", "data": "aGk=" },
+                { "name": "empty.png", "mime": "image/png", "data": "" }
+            ]
+        }));
+        assert_eq!(incoming.len(), 2);
+        assert_eq!(incoming[0].mime, "image/png");
+        assert_eq!(incoming[1].name, "notes.txt");
+    }
+
+    #[test]
+    fn the_title_is_generated_only_for_the_first_question() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:opencode",
+            "net:api.deepseek.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.on_fetch(|_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: b"data: {\"choices\":[{\"delta\":{\"content\":\"Fix login bug\"}}]}\n\ndata: [DONE]\n\n".to_vec(),
+            })
+        });
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(
+            &mut gui,
+            r#"{"op":"save-provider","id":"p1","name":"DeepSeek","baseUrl":"https://api.deepseek.com","apiKey":"sk","apiFormat":"openai-chat-completions"}"#,
+        );
+        drive(
+            &mut gui,
+            r#"{"op":"send","text":"first question","agent":"opencode","provider":"p1","model":"deepseek-chat"}"#,
+        );
+        let after_first = mock.requests().len();
+        assert_eq!(after_first, 1, "the first question asks for a title once");
+        // Let the title request finish so its guard is no longer pending.
+        gui.pump_title_fetch();
+        let chat = gui.runs.keys().next().cloned().expect("the first turn is running");
+        let title = gui.chat.as_ref().map(|c| c.title.clone()).unwrap_or_default();
+        assert_eq!(title, "Fix login bug", "the fetched title is applied");
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat}"}}"#));
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"send","text":"second question","agent":"opencode","provider":"p1","model":"deepseek-chat","chatId":"{chat}"}}"#),
+        );
+        assert_eq!(
+            mock.requests().len(),
+            after_first,
+            "a follow-up question must not request another title"
+        );
+    }
+
+    #[test]
+    fn editing_a_question_rewrites_from_that_turn_and_resets_the_native_session() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage", "process:opencode"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            let _ = Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation());
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat_id = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+
+        let send = |gui: &mut AgentGui, text: &str, extra: &str| {
+            let body = format!(
+                r#"{{"op":"send","text":"{text}","agent":"opencode","chatId":"{chat_id}"{extra}}}"#
+            );
+            drive(gui, &body);
+        };
+        // First turn.
+        send(&mut gui, "first question", "");
+        let first_user = gui.chat.as_ref().expect("chat").messages[0].id.clone();
+        let first_assistant = gui.chat.as_ref().expect("chat").messages[1].id.clone();
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat_id}"}}"#));
+        // Second turn.
+        send(&mut gui, "second question", "");
+        let second_user = gui.chat.as_ref().expect("chat").messages[2].id.clone();
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat_id}"}}"#));
+        gui.chat.as_mut().expect("chat").native_session = Some("sess-old".into());
+
+        // Editing the second question replaces it and everything after it.
+        send(
+            &mut gui,
+            "second edited",
+            &format!(r#","rewriteFrom":"{second_user}""#),
+        );
+        {
+            let chat = gui.chat.as_ref().expect("chat");
+            assert_eq!(chat.messages.len(), 4, "the rewritten turn replaces the old pair: {:?}", chat.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+            assert_eq!(chat.messages[0].id, first_user);
+            assert_eq!(chat.messages[1].id, first_assistant);
+            assert_eq!(chat.messages[2].text, "second edited");
+            assert_eq!(chat.messages[2].role, "user");
+            assert_eq!(chat.messages[3].role, "assistant");
+            assert_eq!(chat.native_session, None, "the old branch's native session is dropped");
+        }
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat_id}"}}"#));
+
+        // Editing the first question drops every later turn too.
+        send(
+            &mut gui,
+            "first edited",
+            &format!(r#","rewriteFrom":"{first_user}""#),
+        );
+        let chat = gui.chat.as_ref().expect("chat");
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.messages[0].text, "first edited");
+        assert_ne!(chat.messages[0].id, first_user);
+        assert_eq!(chat.messages[1].role, "assistant");
+    }
+
+    #[test]
+    fn chat_mode_instruction_is_added_only_to_agents_without_a_system_prompt_flag() {
+        for agent in ["codex", "dsh", "opencode", "zcode"] {
+            let prompt = with_chat_instruction(agent, Permission::Chat, "question".into());
+            assert!(
+                prompt.starts_with("question") && prompt.contains(agents::CHAT_ONLY_SYSTEM_PROMPT),
+                "{agent} Chat prompt must carry the shared instruction: {prompt:?}"
+            );
+            assert_eq!(
+                with_chat_instruction(agent, Permission::Ask, "question".into()),
+                "question",
+                "{agent} Ask mode keeps the plain prompt"
+            );
+        }
+        for agent in ["claude", "codebuddy", "pi"] {
+            assert_eq!(
+                with_chat_instruction(agent, Permission::Chat, "question".into()),
+                "question",
+                "{agent} passes the instruction through --append-system-prompt"
+            );
+        }
+    }
+
+}

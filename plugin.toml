@@ -1,0 +1,165 @@
+id = "openidea.agent-gui"
+name = "Agent GUI"
+version = "0.1.0"
+description = """A chat panel for terminal coding agents inside OpenIDEA.
+
+Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness `dsh`, OpenCode, Pi CLI, ZCode), type a task, and talk to it in a real conversation: streamed replies, tool calls with their results, thinking, permission modes, per-project sessions you can resume, and `@file` references taken from the project index. Run several conversations in tabs, manage agent installs and versions, configure API providers and models, and generate commit messages from the pending changes.
+
+Note: the ZCode entry runs `zcode-app-cli`, a community-packaged terminal client for the ZCode agent runtime — it is not the official ZCode build (the first-party agent CLI is built from source in github.com/zai-org/ZCode). The panel labels it as a community package.
+
+The panel is a sandboxed page with no network of its own; every agent is a program you approve on install, run in the project root. Conversations are stored in the plugin's own storage so they survive restarts."""
+authors = ["Agent GUI contributors"]
+license = "MIT"
+change-notes = """0.1.0 — Initial release. A chat panel for terminal coding agents in OpenIDEA with streamed replies and Markdown rendering, tool calls and live output, thinking folds, selectable permission modes (including Chat), per-project resumable sessions, `@file` references, multiple conversation tabs, task/subagent/changed-file panels, agent installation and version management, API provider and model configuration, and Generate Commit Message for the pending commit."""
+categories = ["ai", "tools"]
+icon = "icons/plugin.svg"
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:agent-gui", "on-command:*"]
+
+[capabilities]
+required = ["storage", "project.read", "project.write", "editor.read", "vcs.read", "vcs.write", "ide.commands"]
+optional = [
+  "process:npm",
+  "process:dsh",
+  "process:claude",
+  "process:codebuddy",
+  "process:cbc",
+  "process:codex",
+  "process:opencode",
+  "process:pi",
+  "process:zcode",
+  "clipboard",
+  "net:ask",
+  "net:127.0.0.1",
+  "net:localhost",
+  "net:api.openai.com",
+  "net:api.anthropic.com",
+  "net:generativelanguage.googleapis.com",
+  "net:api.deepseek.com",
+  "net:dashscope.aliyuncs.com",
+  "net:open.bigmodel.cn",
+]
+
+[capabilities.reasons]
+storage = "Keeps your conversations and the selected agent per project, so reopening the panel shows the same chat."
+"project.read" = "Lists the project's files for @file references and reads the agent's working directory."
+"project.write" = "Restores a changed file to its content before the turn when you click Revert on the changed-files card."
+"editor.read" = "Reads the code you select and the file you right-click (Send Selection / Send File Path) to drop it into the chat input."
+"process:npm" = "Installs, updates and removes the agents' npm packages (`npm install -g …`)."
+"process:dsh" = "Runs DeepSeek Harness (`dsh --profile headless --json`) to answer your messages."
+"process:claude" = "Runs the Claude Code CLI to answer your messages."
+"process:codex" = "Runs the Codex CLI (`codex exec --json`) to answer your messages."
+"process:opencode" = "Runs the OpenCode CLI to answer your messages."
+"process:pi" = "Runs the Pi CLI (`pi --print --mode json`) to answer your messages."
+"process:zcode" = "Runs the community ZCode CLI (`zcode --output-format stream-json`) to answer your messages. This is the `zcode-app-cli` community package, not the official ZCode build."
+"process:codebuddy" = "Runs the CodeBuddy CLI (`codebuddy -p --output-format stream-json`) to answer your messages."
+"process:cbc" = "Runs the CodeBuddy CLI's `cbc` alias to answer your messages."
+clipboard = "Lets the chat page copy a reply or paste an image into the composer."
+"vcs.read" = "Reads the pending commit's selected changes and diff for Generate Commit Message."
+"vcs.write" = "Writes the generated commit message into the Commit tool window or dialog."
+"ide.commands" = "Shows or hides OpenIDEA's built-in agent UI (the Agents tool window button, its commit-message button and the Send to Agent menus) from Settings › System Agent."
+"net:ask" = "Asks before fetching a model list from an API host you configured, the first time it connects to it."
+"net:127.0.0.1" = "Lists the models from a provider you run locally on this machine (http://127.0.0.1)."
+"net:localhost" = "Lists the models from a provider you run locally on this machine (http://localhost)."
+"net:api.openai.com" = "Lists the models an OpenAI API key can use."
+"net:api.anthropic.com" = "Lists the models an Anthropic API key can use."
+"net:generativelanguage.googleapis.com" = "Lists the models a Google AI API key can use."
+"net:api.deepseek.com" = "Lists the models a DeepSeek API key can use."
+"net:dashscope.aliyuncs.com" = "Lists the models an Alibaba Qwen API key can use."
+"net:open.bigmodel.cn" = "Lists the models a Zhipu GLM API key can use."
+
+[[contributes.views]]
+id = "agent-gui"
+title = "Agent GUI"
+icon = "icons/agent-gui.svg"
+location = "right"
+web = "web/index.html"
+header = "none"
+
+[[contributes.commands]]
+id = "open"
+title = "Agent GUI: Open Chat"
+category = "Agent GUI"
+
+[[contributes.commands]]
+id = "new-chat"
+title = "Agent GUI: New Chat"
+category = "Agent GUI"
+
+[[contributes.commands]]
+id = "send-selection"
+title = "Agent GUI: Send Selection to Chat"
+category = "Agent GUI"
+
+[[contributes.commands]]
+id = "send-file-path"
+title = "Agent GUI: Send File Path to Chat"
+category = "Agent GUI"
+
+[[contributes.commands]]
+id = "focus-input"
+title = "Agent GUI: Focus Chat Input"
+category = "Agent GUI"
+
+[[contributes.commands]]
+id = "generate-commit-message"
+title = "Agent GUI: Generate Commit Message"
+category = "Agent GUI"
+icon = "icons/commit-message.svg"
+when = "!plugin.openidea.agent-gui.commitBusy"
+
+# The busy-state button shown in the same toolbar spot while the generation
+# runs. `icon = "loading"` is the host's in-progress marker; the host keeps the
+# plugin's commit icon from the idle command and sweeps a light across it. The
+# menu entry's `when` swaps the two as the plugin's `commitBusy` context changes.
+[[contributes.commands]]
+id = "generate-commit-message-busy"
+title = "Agent GUI: Generate Commit Message"
+category = "Agent GUI"
+icon = "loading"
+when = "plugin.openidea.agent-gui.commitBusy"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "send-selection"
+
+# Right-clicking files sends their paths as @ references. The editor-tab menu
+# covers "send this file while I'm in it"; the project tree covers any file,
+# including ones not yet opened.
+[[contributes.menus]]
+menu = "projectView.context"
+command = "send-file-path"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "send-file-path"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "send-file-path"
+
+# A button in the toolbar above the commit message (Commit tool window and
+# dialog): has the selected agent write the commit message for the staged
+# changes. Its agent, provider, model and extra instructions are configured in
+# the panel's Settings › Commit section. While a generation is in flight the
+# plugin sets its `commitBusy` context, which swaps this button for the loading
+# one until the message has been written (or the run ends).
+[[contributes.menus]]
+menu = "commit.message"
+command = "generate-commit-message"
+when = "!plugin.openidea.agent-gui.commitBusy"
+
+[[contributes.menus]]
+menu = "commit.message"
+command = "generate-commit-message-busy"
+when = "plugin.openidea.agent-gui.commitBusy"
+
+[[contributes.keymaps]]
+command = "send-selection"
+key = "Ctrl+Alt+G"
+mac = "Meta+Alt+G"
+
+[contributes.settings]
+title = "Agent GUI"
+schema = "settings.schema.json"

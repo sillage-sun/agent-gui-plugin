@@ -1,0 +1,22 @@
+<!-- Agent GUI mark: the same tile as the plugin icon, scaled for the tool
+     window stripe; the panel header draws the same shape inline. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="agentGuiTile" x1="5" y1="2" x2="43" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3F8CFF"/>
+      <stop offset="0.52" stop-color="#5B55F2"/>
+      <stop offset="1" stop-color="#8E3FE6"/>
+    </linearGradient>
+    <linearGradient id="agentGuiGloss" x1="24" y1="0" x2="24" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.2"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="48" height="48" rx="11" fill="url(#agentGuiTile)"/>
+  <rect width="48" height="48" rx="11" fill="url(#agentGuiGloss)"/>
+  <path d="M14.5 33V39L21 33Z" fill="#FFFFFF"/>
+  <rect x="9.5" y="13" width="24" height="21" rx="6.5" fill="#FFFFFF"/>
+  <path d="M15.5 18.75L19.75 23L15.5 27.25" stroke="#4A40DB" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M23 27.25H28.25" stroke="#4A40DB" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M38 4.5C38.65 8.72 40.53 10.6 44.75 11.25C40.53 11.9 38.65 13.78 38 18C37.35 13.78 35.47 11.9 31.25 11.25C35.47 10.6 37.35 8.72 38 4.5Z" fill="#FFD166"/>
+</svg>

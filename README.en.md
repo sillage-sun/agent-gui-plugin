@@ -1,0 +1,255 @@
+# Agent GUI
+
+[简体中文](README.md) · **English**
+
+A chat panel for terminal coding agents inside OpenIDEA, built on OpenIDEA's WebAssembly plugin API.
+
+Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness, OpenCode, Pi CLI or ZCode), type a task, and talk to it in a real conversation — right in the IDE's right sidebar: streamed replies, tool calls with their live output, thinking, permission modes, per-project resumable sessions, and `@file` references taken from the project index. The panel also supports multiple conversation tabs, agent installation and version management, shared API providers and model configuration, and generating commit messages for the pending commit.
+
+> **About ZCode**: the `zcode` entry installs the community npm package `zcode-app-cli` (binary `zcode`) — it is **not the official ZCode build**. The official ZCode agent CLI lives in `apps/zcode-cli` of github.com/zai-org/ZCode and is built from source. The panel labels it as a community package on the agent card, in the install confirmation, in the plugin description and in the permission reason.
+
+## Contents
+
+- [Supported agents](#supported-agents)
+- [Features](#features)
+- [Commands and shortcuts](#commands-and-shortcuts)
+- [Install and build](#install-and-build)
+- [Permissions and capabilities](#permissions-and-capabilities)
+- [Project layout](#project-layout)
+- [Page ⇄ plugin protocol](#page--plugin-protocol)
+- [Development and testing](#development-and-testing)
+- [License](#license)
+
+## Supported agents
+
+| ID | Name | Program | npm package | Notes |
+| --- | --- | --- | --- | --- |
+| `claude` | Claude Code | `claude` | `@anthropic-ai/claude-code` | Native session resume; shared providers speak Anthropic Messages |
+| `codebuddy` | CodeBuddy CLI | `codebuddy` (alias `cbc`) | `@tencent-ai/codebuddy-code` | Native session resume; shared providers speak OpenAI Chat Completions |
+| `codex` | Codex | `codex` | `@openai/codex` | Native session resume; shared providers speak OpenAI Responses / Chat Completions |
+| `dsh` | DeepSeek Harness | `dsh` | `@deepseek-ai/dsh` | Native session resume; model and thinking effort go through a generated `--patch` overlay |
+| `opencode` | OpenCode | `opencode` | `opencode-ai` | No native resume — recent turns are sent as context; OpenAI Chat Completions |
+| `pi` | Pi CLI | `pi` | `@earendil-works/pi-coding-agent` | Native session resume; uses its own login; accepts a typed `provider/model` |
+| `zcode` | ZCode (community) | `zcode` | `zcode-app-cli` | Community package, not the official build; uses its own login; accepts a typed `provider/model` |
+
+**Models and thinking effort**
+
+- Model: Claude Code, CodeBuddy, Codex, OpenCode, Pi and ZCode take `--model` or environment variables; Pi and ZCode have no fixed catalogue and accept a typed `provider/model`; DeepSeek Harness has no `--model` flag, so the model is written into the `agent-default-model` entry of the `--patch` overlay.
+- Thinking effort: offered only within what each CLI actually accepts — Claude Code `disabled`/`low`/`medium`/`high`/`xhigh`/`max` (`--effort`); CodeBuddy adds `minimal`; Codex `low`/`medium`/`high`/`xhigh` (`-c model_reasoning_effort=…`); DeepSeek Harness `disabled`–`max` (overlay `reasoningEffort`); Pi `disabled`–`max` (`--thinking`); ZCode `disabled`/`low`/`high`/`max` (`--effort`); OpenCode has no thinking-effort setting.
+- An agent with no usable effort setting hides the control instead of offering values it would ignore; once a model is selected, the list narrows to the levels that model advertises.
+
+## Features
+
+### Chat and rendering
+
+- **Streamed replies and Markdown rendering**: replies are rendered as Markdown from the first character (paragraphs, lists, task lists, code blocks, tables, images, links). Streaming updates rebuild only the blocks that changed, so settled paragraphs, code blocks or tables are never re-rendered.
+- **Code blocks and tables**: code blocks carry a language label, a wrap toggle and a copy button (which copies the exact source), with lightweight highlighting for common languages and diffs; tables get their own horizontal scroll frame with edge shadows.
+- **Thinking**: CLIs that stream reasoning show it live; the thinking fold collapses to "Thought for Ns" once the answer starts and can be pinned open or closed. A "work log" fold above the answer summarizes the turn's thinking, command runs and file changes; the answer itself always stays open.
+- **Tool calls and process log**: each call keeps its own name, summary, clock and status marker; command output scrolls in live, and every leftover running state settles when the turn ends — no stuck spinner or fake "still working" state.
+- **Usage and speed**: input, output, cache read/write, reasoning tokens, context occupancy, time to first token, generation time and output speed. Click the token pill for the full breakdown and a context meter.
+- **Message actions**: hover a user message to copy or edit it. Editing re-sends from that question, drops that question and every later turn, and resets the agent's native session branch.
+- **Queue while running**: press Enter while a turn runs to queue the text; queued messages can be edited back into the field or deleted. The queue is per tab.
+- **Scrolling and notifications**: new output follows only while the view is at the bottom; scrolling up pauses the follow and offers a "jump to latest" chip. **Notify when a task ends** can be toggled in Settings › About (on by default).
+
+### Sessions and tabs
+
+- **Multiple tabs**: the new-tab button in the header opens another conversation as a tab. Each tab keeps its own agent, configuration, model, thinking effort, permission mode, draft and attachments; background tabs keep streaming without disturbing the one on screen.
+- **History**: conversations are stored per project in plugin storage and survive restarts and idle reclaim (up to 40 chats per project, 300 messages per chat). The history page supports rename, delete, batch-select delete and starting a new chat.
+- **Native session resume**: CLIs with native sessions continue the same conversation (Claude Code `--resume`, Codex `resume`, DeepSeek Harness `--session-id`, Pi `--session-id`, ZCode `--resume`, CodeBuddy `--resume`); the rest receive recent turns as context.
+- **Automatic titles**: a fresh conversation gets a short title derived from its first question as soon as the turn starts (terminal controls and Markdown framing cleaned, at most 5 words / 40 bytes). When the turn runs over a shared API provider, a parallel request asks the model for a title (up to 5 words / 10 CJK characters, in the question's language); a failed request or a user rename is not overwritten.
+
+### Permission modes
+
+Four permission modes, mapped to each CLI's own flags:
+
+| Mode | Meaning |
+| --- | --- |
+| **Chat mode** | Conversation and read-only analysis only — no files are changed |
+| **Ask** | The agent asks before changing files or running commands |
+| **Auto edit** (workspace-write) | Edits inside the project are approved automatically; wider actions still ask |
+| **Full access** | Nothing asks — the agent can do anything (enabling it requires confirmation) |
+
+- Chat mode disables tools where the CLI allows it and adds a conversation-only system instruction: Claude Code uses `--tools "" --strict-mcp-config --safe-mode` and also turns off MCP servers and customizations; CodeBuddy uses `--tools "" --strict-mcp-config --setting-sources none` and plan mode; Pi disables tools, MCP, extensions, skills, context files and project trust; ZCode denies built-in tools with `--disallowedTools`; Codex keeps its read-only sandbox and disables MCP, web search, AGENTS.md context and exec-policy rules; DeepSeek Harness keeps its read-only preset; OpenCode uses its plan agent. CLIs that cannot fully remove read-only tools additionally receive the conversation-only instruction.
+- Every row of the permission picker has an info icon whose hover shows what that mode allows.
+- Pre-execution permission requests offer **Allow once**, **Allow for this session**, **Allow for this project** and **Deny**; choosing a higher permission mode also approves the current request.
+
+### Agent management
+
+- **Detection and cache**: installed CLIs are probed with `--version` and the result is cached in plugin storage; opening the panel reuses the cache and runs one quiet background refresh per day while idle. Refresh buttons live in the Settings › Agents toolbar, on every agent card and beside the version picker.
+- **Install / update / uninstall**: for npm-managed agents you can pick a version and install, update or uninstall from the panel. Updates compare versions: the same version is disabled, a newer one updates, and an older one (downgrade) uninstalls the current version before installing the selected one. A running job can be cancelled and shows its current step and elapsed clock.
+- **Version list**: the version picker lists published versions (the newest is the default), and platform-suffixed builds (such as `-win32-x64`, `-darwin-arm64`) are cleaned from cached lists. A list that cannot be fetched shows an error and a retry button on that agent's own card.
+- **npm script policy aware**: npm 11+'s `allow-scripts` policy is handled automatically, allowing lifecycle scripts where needed and merging every blocked dependency script reported by npm with the user's existing config. If an install exits 0 but the launcher still does not run, `--version` verifies it and the install is retried once against `registry.npmjs.org`.
+- **Approval and re-approval**: if a reinstall replaced the approved executable, or the CLI was not on `PATH` when the permission was confirmed, the host refuses to start it; the panel identifies both cases, explains why, and links to the permissions page instead of repeating an install.
+- **Manual install and docs**: cards offer copying the install command, opening the docs, manual install instructions and the permissions entry; clicking an installed agent that is not current selects it as the current agent.
+
+### API providers and models
+
+- **Shared providers**: configure a name, base URL, API key and API format in Settings › API & models. Supported formats:
+  - `openai-chat-completions`
+  - `openai-responses`
+  - `anthropic-messages`
+  - `google-generative-ai`
+  - `google-interactions`
+- One gateway can be marked as serving several API formats, so different agents can share it.
+- **Fetch models**: a model list can be fetched from the endpoint. Per model you can set the context window, max output (in `K`/`M`, e.g. `128K`, `1M`), supported thinking levels, enabled state and order; unknown details are filled from presets for popular model families (DeepSeek, Qwen, Tencent Hunyuan, MiniMax, Zhipu GLM, Claude, GPT, Gemini, Kimi, Grok, Llama, …).
+- **Key safety**: API keys stay in plugin storage and are never sent back to the page; the page only sees a saved/not-saved status.
+- **Enable / disable**: disabling a provider only removes it from every picker while keeping its key, endpoint and models; re-enabling makes it selectable again.
+- **Per-agent configuration switch**: the configuration picker in the composer lets an agent use its own login and settings (default) or a shared provider. Only API formats that CLI can parse are offered; when a provider serves several formats, you can expand it and pick the format that agent uses, remembered per agent.
+- **Model selection**: switching configuration clears the selected model. Claude Code, CodeBuddy, Codex and OpenCode pick from known/custom models; Pi and ZCode accept a typed `provider/model`; DeepSeek Harness applies the model through the patch overlay. Agents with no shared-provider support (Pi, ZCode) hide the configuration picker.
+
+### Tasks, subagents and changed files
+
+- **Task list**: normalizes Claude Code / CodeBuddy's `TodoWrite` and structured `TaskCreate` / `TaskUpdate`, Codex's `update_plan` / `todo_list`, and ZCode / OpenCode todo tools. Above the composer it shows the current step and completed count; it expands and collapses, is saved with the conversation and updates live.
+- **Subagent list**: recognizes subagents launched via `Agent` / `Task` / `spawn_agent` plus background notification/state events, showing type, description, running/completed/failed state, duration, tool and token counts and a result summary; rows still marked running are settled when the turn ends.
+- **Changed-files card**: lists the files a turn changed below the reply, folded by default. Each row offers **Compare** (opens before/after in the IDE diff viewer), **Accept** (keeps the change and disables revert) and **Revert** (writes the pre-turn content back; a newly created file is removed); the card header offers **Accept all** / **Revert all**. Pre-images live only in the running plugin instance, so compare/revert hide themselves when the conversation is reopened in a fresh instance.
+
+### Input and references
+
+- **`@` file references**: typing `@` in the composer completes project files.
+- **Send selection**: `Ctrl+Alt+G` (macOS `Meta+Alt+G`) sends the editor selection to the composer as a compact file + line-range reference; with no selection it sends the file reference.
+- **Send file path**: right-click files in the Project tree, an editor tab or the editor and pick "Send File Path to Chat" to send their paths as `@` references.
+- **Attachments**: paste screenshots/files, drop files, or paste a `file://` URI list to create attachment chips (images show a thumbnail). On send, attachments are written to the plugin's private directory and their absolute paths plus a read hint are appended to the prompt; they can be removed or edited back out.
+- **File links**: file references in replies (such as `src/app.ts:42`) open in the editor on click.
+- **Composer toolbar**: agent, configuration, model, thinking effort and permission mode, in that order, using themed dropdown pickers rather than native `<select>` controls; the composer can expand to full screen.
+
+### Generate commit message
+
+- The **Agent GUI: Generate Commit Message** button in the commit toolbar reads the pending changes and diff, has the chosen agent write a Conventional Commits message and writes it into the Commit window or dialog.
+- Configure it in Settings › Commit: agent (can follow the current agent), configuration (can follow the agent's configuration), model (can follow the agent's model) and additional instructions (appended to the built-in prompt).
+- While generating, the button switches to a busy state (plugin context `commitBusy`) without start or completion popups; it returns when generation ends.
+
+### Settings and UI
+
+- Settings is split into five sections: **Agents**, **API & models**, **Commit**, **System Agent** and **About**.
+- **System Agent**: shows or hides OpenIDEA's built-in agent UI (the right-sidebar Agents button, its commit-message button, the Send to Agent menus and the status bar item) through the host's `agents.getAgentUiVisible` / `agents.setAgentUiVisible` actions (requires the `ide.commands` capability).
+- **About**: command and shortcut notes, why agents need approval, and the **Notify when a task ends** toggle.
+- **Theme**: uses theme variables and the expui icon set, working in Light, Dark and High Contrast themes.
+- **Bilingual UI**: follows the IDE's language setting, offering Chinese and English. Panel text lives in `web/i18n.js`; manifest text (plugin description, change notes, permission reasons, setting fields) has Chinese translations in `locales/zh.json`.
+- The page has no network access and no IDE API of its own; every privileged operation runs in the Rust side of the plugin.
+
+## Commands and shortcuts
+
+| Command ID | Title | Description |
+| --- | --- | --- |
+| `open` | Agent GUI: Open Chat | Opens and focuses the chat panel |
+| `new-chat` | Agent GUI: New Chat | Starts a new chat in the current tab |
+| `send-selection` | Agent GUI: Send Selection to Chat | Sends the editor selection as a file + line-range reference; with no selection, sends the file reference |
+| `send-file-path` | Agent GUI: Send File Path to Chat | Sends the selected file paths as `@` references |
+| `focus-input` | Agent GUI: Focus Chat Input | Focuses the chat input field |
+| `generate-commit-message` | Agent GUI: Generate Commit Message | Generates a commit message for the pending changes |
+| `generate-commit-message-busy` | Agent GUI: Generate Commit Message | Busy-state button shown while generating (switched by the `commitBusy` context) |
+
+- **Shortcut**: `send-selection` is bound to `Ctrl+Alt+G`, or `Meta+Alt+G` on macOS.
+- **Menu contributions**: editor context menu (`send-selection`, `send-file-path`), Project tree context menu (`send-file-path`), editor-tab context menu (`send-file-path`), commit message menu (`generate-commit-message` and its busy state).
+- **View**: right-sidebar tool window `agent-gui`, titled "Agent GUI", with `web/index.html` as its page.
+
+## Install and build
+
+### Requirements
+
+- OpenIDEA `^1.21` (matches the plugin API of OpenIDEA 0.1.58)
+- Rust (`openidea-plugin build` installs the `wasm32-wasip2` target via rustup if missing)
+- The `openidea-plugin` CLI (build, validate, link)
+- Node.js (only for the page check script)
+
+### Build and link
+
+```sh
+cargo test                     # unit tests against the SDK's mock host
+node tools/check-web.mjs       # page checks: module syntax, i18n key parity, no duplicate CSS blocks
+openidea-plugin build          # produces dist/plugin.wasm and validates it like an install
+openidea-plugin link           # links this folder into the IDE (no install needed during development)
+```
+
+- The build artifact is `dist/plugin.wasm`.
+- After changing the page or source, select the plugin in **Settings › Plugins** and click **Reload from Disk** (or run **Reload Plugins**).
+- Use `openidea-plugin build --debug` for a debug build.
+- With a real `dsh` installed, `cargo test --test real_dsh` runs an end-to-end parsing test against the local `dsh`; it is skipped when `dsh` is absent.
+
+### Quick start
+
+1. Open the panel from the right-sidebar **Agent GUI** tool window or the command **Agent GUI: Open Chat**.
+2. Install the agent CLIs you need in **Settings › Agents** (or use ones already installed).
+3. Pick agent, configuration, model, thinking effort and permission mode in the composer toolbar.
+4. Type a task and press Enter; use `@` to reference project files, or paste/drop attachments.
+
+## Permissions and capabilities
+
+The plugin declares required and optional capabilities in `plugin.toml`. After installing or linking, go to **Settings › Plugins › Agent GUI → View Permissions… → Allow** and grant the programs you actually use.
+
+**Required capabilities**
+
+| Capability | Purpose |
+| --- | --- |
+| `storage` | Stores conversations and the selected agent per project |
+| `project.read` | Lists project files for `@` references and reads the agent's working directory |
+| `project.write` | Restores a changed file to its pre-turn content when you click Revert |
+| `editor.read` | Reads the selection and the right-clicked file (Send Selection / Send File Path) |
+| `vcs.read` | Reads the pending changes and diff for Generate Commit Message |
+| `vcs.write` | Writes the generated commit message into the Commit window or dialog |
+| `ide.commands` | Shows or hides OpenIDEA's built-in agent UI from Settings › System Agent |
+
+**Optional capabilities**
+
+| Capability | Purpose |
+| --- | --- |
+| `process:npm` | Installs, updates and removes agent npm packages |
+| `process:claude`, `process:codebuddy`, `process:cbc`, `process:codex`, `process:dsh`, `process:opencode`, `process:pi`, `process:zcode` | Runs the corresponding agent CLI |
+| `clipboard` | Copies a reply or pastes an image into the composer |
+| `net:ask` | Asks before first connecting to a user-configured API host |
+| `net:127.0.0.1`, `net:localhost` | Fetches model lists from local services |
+| `net:api.openai.com`, `net:api.anthropic.com`, `net:generativelanguage.googleapis.com`, `net:api.deepseek.com`, `net:dashscope.aliyuncs.com`, `net:open.bigmodel.cn` | Fetches model lists from the corresponding API hosts |
+
+Optional capabilities are off until granted; agent processes are spawned in the project root and terminate with the plugin process.
+
+## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `plugin.toml` | Manifest: right-sidebar view, commands and menus, keymap, settings page and capability declarations (including each `process:` grant) |
+| `settings.schema.json` | Settings page field declarations (default agent, default permission mode, reply limit in KiB) |
+| `src/agents.rs` | Agent registry: program, argv, stdin framing, permission mapping, how model/effort travel, dsh patch overlay |
+| `src/install.rs` | npm-based install, update, downgrade, uninstall jobs and version lookup |
+| `src/models.rs` | API format definitions, model-list URLs and parsing, model presets, commit-message prompt |
+| `src/parsers.rs` | Event parsers per CLI dialect (Claude, Codex, Dsh, StreamJson, Pi, Zcode) |
+| `src/activity.rs` | Normalizes task lists and subagent state from tool calls |
+| `src/store.rs` | Persistence and size limits for chats, project state, API providers and panel settings |
+| `src/lib.rs` | Plugin and view implementation: spawns and polls agent processes, forwards events, saves chats, handles permissions/notifications, generates commit messages, talks to the page |
+| `web/index.html` | Panel page skeleton |
+| `web/app.js` | Panel interaction and page logic |
+| `web/markdown.js` | Markdown renderer (incremental rendering, code blocks, tables, task lists, etc.) |
+| `web/i18n.js` | Chinese/English UI strings |
+| `web/dialog.js` | In-page dialogs (replaces `confirm`/`prompt`, unavailable in the sandboxed iframe) |
+| `web/icons.js`, `icons/` | Panel icons and plugin/command icons |
+| `web/core/dom.js`, `web/core/list.js` | DOM builders and keyed list reconciler |
+| `web/style.css` | Theme-variable-driven stylesheet |
+| `locales/zh.json` | Chinese translations of manifest text |
+| `tools/check-web.mjs` | Page static checks (module syntax, i18n key parity, duplicate CSS blocks) |
+| `tests/real_dsh.rs` | End-to-end test against a real local `dsh` (skipped when absent) |
+
+## Page ⇄ plugin protocol
+
+The page is a sandboxed web view that exchanges JSON messages with the plugin via `openidea.postMessage`; the Rust side owns the project, processes, storage and network.
+
+**Page → plugin (main operations)**
+
+`ready`, `send` (with `chatId`), `cancel`, `permission-response`, `new-chat`, `open-chat`, `delete-chat`, `delete-chats`, `rename-chat`, `tab-chat`, `tab-focus`, `tab-close`, `files`, `open`, `diff`, `revert`, `revert-many`, `prefs`, `set-notify`, `set-commit-config`, `system-agent-ui`, `refresh-agents`, `install`, `update`, `downgrade`, `uninstall`, `cancel-job`, `versions`, `fetch-models`, `provider-key`, `save-provider`, `delete-provider`, `toggle-provider`, `permissions`, `open-url`, `setup`, `locale`, etc.
+
+**Plugin → page (main events)**
+
+`snapshot`, `agents`, `accepted`, `stream`, `tool`, `tool-result`, `done`, `permission-request`, `permission-cancel`, `changes`, `revert`, `reverted`, `files`, `title`, `tab-chat`, `system-agent-ui`, `job`, `versions`, `versions-loading`, `models-fetched`, `provider-key`, `toast`, `insert`, `selection`, `attach`, `focus`, `new-chat`, `locale`, etc.
+
+- Every host call is bounded (5 s), and one plugin actor handles messages in order; slow work runs on timers: agent output is polled on a timer (about 250 ms by default), version detection probes one agent per timer tick, and model lists stream their response body.
+- Agent output is parsed into panel events per CLI dialect; during streaming, chats are saved on a throttled interval and always saved when a turn ends.
+
+## Development and testing
+
+- `cargo test` — unit tests against the SDK's mock host, covering: argv and permission mapping per agent, every dialect's event parsing, version comparison, model-list parsing and presets, storage trimming, prompt building, base-URL normalization, install steps and script policy, approval-refusal cases, streaming delta reconciliation and retry rewind, etc.
+- `cargo test --test real_dsh` — runs a real end-to-end test against a locally installed `dsh`.
+- `node tools/check-web.mjs` — run after touching anything under `web/`: checks every module's syntax, that `i18n.js`'s `en`/`zh` keys match, and that no CSS blocks are duplicated.
+- Adding an agent: add an entry to `AGENTS` in `src/agents.rs`, declare the matching optional `process:<program>` capability in `plugin.toml` (and add its Chinese permission reason to `locales/zh.json` and any i18n strings as needed).
+- This is not a conventional front-end project: `web/` uses plain ES modules with no build step.
+
+## License
+
+MIT (see the `license` field in `plugin.toml`).
