@@ -131,6 +131,12 @@ struct Run {
     /// the permission dialog mid-turn; the running CLI is told to switch its
     /// own mode, and Full auto-approves every later request of the turn.
     permission: Permission,
+    /// What the disk looked like when each file-changing tool call was first
+    /// seen, keyed by tool id. The pump may observe a call before or after the
+    /// tool runs, so the settled "after" is read at the tool result and the
+    /// observation is used to recover a pre-image only when it is verifiably
+    /// the earlier text.
+    change_observations: std::collections::HashMap<String, ChangeObservation>,
 }
 
 impl Run {
@@ -275,6 +281,20 @@ struct ChangeContent {
     after: Option<String>,
 }
 
+/// What a file looked like when a tool call was first observed. `existed` is
+/// `None` when the host could not be asked; `had_prior_change` records whether
+/// the ledger already held this file from an earlier call in the same turn, so
+/// a later edit keeps the turn's first pre-image instead of overwriting it.
+#[derive(Clone, Debug)]
+struct ChangeObservation {
+    path: String,
+    hints: EditHints,
+    existed: Option<bool>,
+    text: Option<String>,
+    had_prior_change: bool,
+    status: String,
+}
+
 /// What a probe found for one agent. `installed` is `None` until the first
 /// probe reaches it, so the panel can say "checking…" instead of guessing.
 #[derive(Clone)]
@@ -308,6 +328,7 @@ struct VersionRun {
 /// A model-list response whose body is still being read.
 struct ModelFetch {
     id: String,
+    request_id: Option<String>,
     status: u16,
     stream: openidea_plugin::host::ResponseStream,
     body: Vec<u8>,
@@ -781,6 +802,12 @@ impl AgentGui {
             entry.denied = if installed { None } else { denied };
         }
         self.save_detection_cache(false);
+        // A probe can be the first moment an installed agent becomes known
+        // (a fresh install has no cache yet): pick the default now so the
+        // panel and the next snapshot agree.
+        if let Some(project) = self.project.clone() {
+            self.ensure_default_agent(&project);
+        }
         // Each per-agent result is reported as it lands; the sweep's caller
         // pushes the final state below.
         self.push_agents(false);
@@ -839,6 +866,7 @@ impl AgentGui {
         self.project = Some(root.to_owned());
         self.chat = None;
         self.files = None;
+        self.tabs.clear();
         // Idle background chats of the old project are already in storage;
         // running ones stay so the pump can keep writing to them.
         let runs = &self.runs;
@@ -871,13 +899,16 @@ impl AgentGui {
     /// Records a chat in the project's list. The chat a turn belongs to is
     /// normally the open one, but the panel's second window shows a chat of its
     /// own: a turn there must not make that chat the main panel's open one.
-    fn record_chat(&mut self, project: &str, chat: &Chat) {
-        let background = self.tabs.contains(&chat.id);
+    /// Records a chat in the project's list. Only the chat the main panel is
+    /// showing (`main`) may move the project's `active` pointer; a tab's chat
+    /// and a running chat the reader switched away from update only their list
+    /// entry.
+    fn record_chat(&mut self, project: &str, chat: &Chat, main: bool) {
         let state = self.ensure_state(project);
-        if background {
-            state.touch_meta(chat);
-        } else {
+        if main {
             state.touch(chat);
+        } else {
+            state.touch_meta(chat);
         }
     }
 
@@ -963,7 +994,13 @@ impl AgentGui {
         if id.is_empty() {
             return;
         }
-        self.tabs.insert(id.to_owned());
+        // The panel's first tab holds the main chat; focusing it must not mark
+        // that chat as a background tab chat, or later updates would stop
+        // recording it as the project's active conversation.
+        let is_main = self.chat.as_ref().is_some_and(|chat| chat.id == id);
+        if !is_main {
+            self.tabs.insert(id.to_owned());
+        }
         let state = self.ensure_state(&project);
         state.active = Some(id.to_owned());
         self.save_state(&project);
@@ -993,6 +1030,57 @@ impl AgentGui {
             .or_insert_with(|| store::load_state(project))
     }
 
+    /// The first agent whose CLI is known to be installed, in registry order
+    /// (the same order the agent list shows installed CLIs). `None` until a
+    /// probe has confirmed at least one install.
+    fn first_installed_agent(&self) -> Option<&'static str> {
+        let detected = self.detected.as_ref()?;
+        agents::AGENTS
+            .iter()
+            .find(|a| {
+                detected
+                    .iter()
+                    .any(|d| d.id == a.id && d.installed == Some(true))
+            })
+            .map(|a| a.id)
+    }
+
+    /// Fills in the project's default agent when it has none (a fresh plugin
+    /// or a newly opened project), or when the stored choice is known to be
+    /// gone. The first installed agent wins; with none installed the selection
+    /// stays empty so the panel shows no agent icon or name.
+    fn ensure_default_agent(&mut self, project: &str) -> bool {
+        self.ensure_detection();
+        let current = self.ensure_state(project).agent.clone();
+        let current_absent = !current.is_empty()
+            && (agents::spec(&current).is_none()
+                || self.detected.as_ref().is_some_and(|list| {
+                    list.iter()
+                        .find(|d| d.id == current)
+                        .is_some_and(|d| d.installed == Some(false) || d.denied.is_some())
+                }));
+        if !current.is_empty() && !current_absent {
+            return false;
+        }
+        let next = configured_default_agent()
+            .map(str::to_owned)
+            .or_else(|| self.first_installed_agent().map(str::to_owned))
+            .unwrap_or_default();
+        if next == current {
+            return false;
+        }
+        self.ensure_state(project).agent = next.clone();
+        self.save_state(project);
+        if let Some(chat) = self.chat.as_mut()
+            && chat.agent == current
+            && chat.messages.is_empty()
+        {
+            chat.agent = next;
+            let _ = store::save_chat(project, chat);
+        }
+        true
+    }
+
     fn ensure_chat(&mut self, project: &str) -> &mut Chat {
         if self.chat.is_none() {
             let state = self.ensure_state(project);
@@ -1009,6 +1097,16 @@ impl AgentGui {
             let _ = store::save_chat(project, &mut chat);
             self.ensure_state(project).touch(&chat);
             self.chat = Some(chat);
+        }
+        // A chat saved before an agent was selected adopts the project's
+        // resolved default once one exists.
+        let state_agent = self.ensure_state(project).agent.clone();
+        if let Some(chat) = self.chat.as_mut()
+            && chat.agent.is_empty()
+            && !state_agent.is_empty()
+        {
+            chat.agent = state_agent;
+            let _ = store::save_chat(project, chat);
         }
         self.chat.as_mut().expect("chat just created")
     }
@@ -1030,6 +1128,8 @@ impl AgentGui {
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.ensure_detection();
+        self.ensure_default_agent(&project);
         let mut payload = store::state_json(&project, self.ensure_state(&project));
         let object = payload.as_object_mut().expect("state is an object");
         object.insert("op".into(), json!("snapshot"));
@@ -1070,6 +1170,8 @@ impl AgentGui {
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.ensure_detection();
+        self.ensure_default_agent(&project);
         let mut payload = store::state_json(&project, self.ensure_state(&project));
         let object = payload.as_object_mut().expect("state is an object");
         object.insert("op".into(), json!("snapshot"));
@@ -1218,8 +1320,17 @@ impl AgentGui {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        let msg_chat_id = msg
+            .get("chatId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let incoming = incoming_attachments(msg);
         if text.is_empty() && incoming.is_empty() {
+            self.send_to_page(&json!({
+                "op": "send-rejected",
+                "chatId": msg_chat_id.as_deref().unwrap_or_default(),
+            }));
             return Ok(());
         }
         let mut attachment_errors = Vec::new();
@@ -1228,6 +1339,10 @@ impl AgentGui {
             self.send_to_page(&json!({ "op": "toast", "level": "warning", "text": error }));
         }
         if text.is_empty() && materialized.is_empty() {
+            self.send_to_page(&json!({
+                "op": "send-rejected",
+                "chatId": msg_chat_id.as_deref().unwrap_or_default(),
+            }));
             return Ok(());
         }
         let mut image_paths = Vec::new();
@@ -1280,6 +1395,10 @@ impl AgentGui {
                 "level": "warning",
                 "text": "That chat is still running. Stop it before sending another message.",
             }));
+            self.send_to_page(&json!({
+                "op": "send-rejected",
+                "chatId": target_chat.as_deref().unwrap_or_default(),
+            }));
             return Ok(());
         }
 
@@ -1288,6 +1407,9 @@ impl AgentGui {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| self.ensure_state(&project).agent.clone());
+        if agent_id.is_empty() {
+            return Err(Error::Invalid("select an agent before sending a message".into()));
+        }
         let permission_id = msg
             .get("permission")
             .and_then(Value::as_str)
@@ -1431,7 +1553,8 @@ impl AgentGui {
         // The transcript is used below for the prompt and the run's ids; a full
         // clone of it here was a second copy of up to 300 messages per send, so
         // the live chat is borrowed until the run takes it.
-        self.record_chat(&project, &chat);
+        let main_chat = !self.tabs.contains(&chat.id);
+        self.record_chat(&project, &chat, main_chat);
         self.save_state(&project);
         let _ = store::save_chat(&project, &mut chat);
         // The turn's chat is now owned by the run; the page shows it when it is
@@ -1548,22 +1671,28 @@ impl AgentGui {
                 match host::start(&retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(error) => {
-                        if self.tabs.contains(&chat.id) {
-                            self.background.insert(chat.id.clone(), chat);
-                        } else {
-                            self.chat = Some(chat);
-                        }
-                        return self.fail_turn(agent, &project, &assistant.id, &error);
+                        return self.fail_turn(
+                            agent,
+                            &project,
+                            chat,
+                            &user.id,
+                            &assistant.id,
+                            permission,
+                            &error,
+                        );
                     }
                 }
             }
             Err(error) => {
-                if self.tabs.contains(&chat.id) {
-                    self.background.insert(chat.id.clone(), chat);
-                } else {
-                    self.chat = Some(chat);
-                }
-                return self.fail_turn(agent, &project, &assistant.id, &error);
+                return self.fail_turn(
+                    agent,
+                    &project,
+                    chat,
+                    &user.id,
+                    &assistant.id,
+                    permission,
+                    &error,
+                );
             }
         };
         if stdin_prompt {
@@ -1625,6 +1754,7 @@ impl AgentGui {
                 ttft_ms: 0,
                 stream_input,
                 permission,
+                change_observations: std::collections::HashMap::new(),
             },
         );
         // The transcript being pumped lives with the run; the page reads it
@@ -1653,6 +1783,17 @@ impl AgentGui {
         // empty result falls back to the deterministic short title.
         schedule_poll();
         if fresh_title {
+            // The deterministic short title lands at once; a model-written
+            // title may replace it later only while the chat still carries
+            // that fallback (a user rename wins).
+            let expected_title = if title_fallback.is_empty() {
+                "New chat".to_owned()
+            } else {
+                title_fallback.clone()
+            };
+            if !title_fallback.is_empty() {
+                self.apply_generated_title(&project, &chat_id, "New chat", &title_fallback);
+            }
             let mut title_started = false;
             if self.title_fetch.is_none() && self.title_cli.is_none() {
                 if let Some(route) = turn_provider.as_ref() {
@@ -1668,7 +1809,7 @@ impl AgentGui {
                         title_started = self.start_title_fetch(
                             &project,
                             &chat_id,
-                            "New chat",
+                            &expected_title,
                             &title_fallback,
                             &text,
                             route,
@@ -1681,7 +1822,7 @@ impl AgentGui {
                         ctx,
                         &project,
                         &chat_id,
-                        "New chat",
+                        &expected_title,
                         &title_fallback,
                         &text,
                         agent,
@@ -1691,9 +1832,7 @@ impl AgentGui {
                     );
                 }
             }
-            if !title_started && !title_fallback.is_empty() {
-                self.apply_generated_title(&project, &chat_id, "New chat", &title_fallback);
-            }
+            let _ = title_started;
         }
         Ok(())
     }
@@ -1891,6 +2030,7 @@ impl AgentGui {
         // The chat the turn belongs to, wherever it is: on screen, held for a
         // background run, or only in storage (a chat that was switched away
         // from while its turn ran).
+        let main_chat = self.chat.as_ref().is_some_and(|open| open.id == chat_id);
         let mut owned = self.take_chat(project, chat_id);
         if let Some(chat) = owned.as_mut() {
             if let Some(message) = chat.messages.iter_mut().find(|m| m.id == message_id) {
@@ -1949,7 +2089,7 @@ impl AgentGui {
             // The list entry only needs four fields, so it is recorded from the
             // live chat instead of a full clone of the transcript (up to 300
             // messages) per finished turn.
-            self.record_chat(project, chat);
+            self.record_chat(project, chat, main_chat);
         }
         // Save before restoring: the chat then has the turn's final state wherever
         // the panel shows it from.
@@ -2046,6 +2186,7 @@ impl AgentGui {
         let Some(mut run) = self.runs.remove(chat_id) else {
             return;
         };
+        let main_chat = self.chat.as_ref().is_some_and(|open| open.id == chat_id);
         let project = run.project.clone();
         // The transcript this turn writes to, taken out of the panel for the
         // duration so `self` stays free for saving and messages.
@@ -2149,32 +2290,38 @@ impl AgentGui {
                 break;
             }
         }
-        // A whole-document dialect parses only once the process has exited: its
-        // buffer holds a half-written JSON object until then, so parsing earlier
-        // would consume it and throw it away, leaving the exit pass with nothing.
-        if parsers::frames_whole_document(run.dialect) {
-            if ended {
+        // Only once the child has exited is a buffer without a trailing newline
+        // a complete final line. Flushing it on every poll would throw away a
+        // half-written event that straddles two reads (a long JSON line cut at
+        // MAX_POLL_BYTES, or a 250 ms tick landing mid-line), leaving the next
+        // chunk to parse as a fragment and the reply empty.
+        if ended {
+            // A whole-document dialect parses only once the process has exited:
+            // its buffer holds a half-written JSON object until then, so parsing
+            // earlier would consume it and throw it away, leaving the exit pass
+            // with nothing.
+            if parsers::frames_whole_document(run.dialect) {
                 let text = std::mem::take(&mut run.pending);
                 events.extend(parsers::parse_whole_document(run.dialect, &text));
+            } else if !run.pending.is_empty() {
+                let line = std::mem::take(&mut run.pending);
+                events.extend(parsers::parse_line(
+                    run.dialect,
+                    line.trim_end_matches(['\r', '\n']),
+                ));
             }
-        } else if !run.pending.is_empty() {
-            let line = std::mem::take(&mut run.pending);
-            events.extend(parsers::parse_line(
-                run.dialect,
-                line.trim_end_matches(['\r', '\n']),
-            ));
-        }
-        // A last stderr line without its newline: a tap delta the process never
-        // finished writing is still real text, and a diagnostic without a
-        // trailing newline is the usual shape of a CLI's final error line, so
-        // it must reach the turn's error detail either way.
-        if !run.stderr_pending.is_empty() {
-            let line = std::mem::take(&mut run.stderr_pending);
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line.starts_with(agents::DSH_TAP_MARKER) {
-                events.extend(parsers::parse_tap_line(line));
-            } else if !line.is_empty() {
-                run.stderr.push_str(line);
+            // A last stderr line without its newline: a tap delta the process
+            // never finished writing is still real text, and a diagnostic
+            // without a trailing newline is the usual shape of a CLI's final
+            // error line, so it must reach the turn's error detail either way.
+            if !run.stderr_pending.is_empty() {
+                let line = std::mem::take(&mut run.stderr_pending);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if line.starts_with(agents::DSH_TAP_MARKER) {
+                    events.extend(parsers::parse_tap_line(line));
+                } else if !line.is_empty() {
+                    run.stderr.push_str(line);
+                }
             }
         }
 
@@ -2202,39 +2349,43 @@ impl AgentGui {
             return;
         };
         let poll_at = epoch_ms();
+        let reply_limit = store::max_message_text();
         for event in events {
             match event {
                 AgentEvent::Text(text) => {
-                    message.text.push_str(&text);
-                    push_segment(&mut message.segments, "text", &text);
-                    delta_events.push(json!({ "kind": "text", "text": text }));
-                    if !text.is_empty() {
+                    let chunk = append_reply_chunk(message, "text", &text, reply_limit);
+                    if !chunk.is_empty() {
+                        delta_events.push(json!({ "kind": "text", "text": chunk.clone() }));
                         run.note_output(poll_at);
+                        run.text_since_tool +=
+                            chunk.chars().filter(|c| !c.is_whitespace()).count();
                     }
-                    run.text_since_tool += text.chars().filter(|c| !c.is_whitespace()).count();
                 }
                 // A whole assistant block repeats the deltas already appended
                 // (Claude Code sends the reply twice with
                 // --include-partial-messages). Add only the part the deltas
                 // did not cover, so the reply is not rendered twice.
                 AgentEvent::TextBlock(block) => {
-                    let rest =
-                        parsers::append_block(&message.text, run.text_covered, &block);
-                    if !rest.0.is_empty() {
-                        message.text.push_str(&rest.0);
-                        push_segment(&mut message.segments, "text", &rest.0);
-                        delta_events.push(json!({ "kind": "text", "text": rest.0 }));
-                        run.note_output(poll_at);
-                        run.text_since_tool +=
-                            rest.0.chars().filter(|c| !c.is_whitespace()).count();
+                    if message.text.len() < reply_limit {
+                        let rest =
+                            parsers::append_block(&message.text, run.text_covered, &block);
+                        if !rest.0.is_empty() {
+                            let chunk =
+                                append_reply_chunk(message, "text", &rest.0, reply_limit);
+                            if !chunk.is_empty() {
+                                delta_events.push(json!({ "kind": "text", "text": chunk.clone() }));
+                                run.note_output(poll_at);
+                                run.text_since_tool +=
+                                    chunk.chars().filter(|c| !c.is_whitespace()).count();
+                            }
+                        }
+                        run.text_covered = rest.1;
                     }
-                    run.text_covered = rest.1;
                 }
                 AgentEvent::Thinking(text) => {
-                    message.thinking.push_str(&text);
-                    push_segment(&mut message.segments, "thinking", &text);
-                    delta_events.push(json!({ "kind": "thinking", "text": text }));
-                    if !text.is_empty() {
+                    let chunk = append_reply_chunk(message, "thinking", &text, reply_limit);
+                    if !chunk.is_empty() {
+                        delta_events.push(json!({ "kind": "thinking", "text": chunk }));
                         run.note_output(poll_at);
                     }
                 }
@@ -2242,18 +2393,22 @@ impl AgentGui {
                 // committed `thinking` projection after the stream tap). Same
                 // overlap rule as the reply text.
                 AgentEvent::ThinkingBlock(block) => {
-                    let (text, covered) = parsers::append_block(
-                        &message.thinking,
-                        run.thinking_covered,
-                        &block,
-                    );
-                    if !text.is_empty() {
-                        message.thinking.push_str(&text);
-                        push_segment(&mut message.segments, "thinking", &text);
-                        delta_events.push(json!({ "kind": "thinking", "text": text }));
-                        run.note_output(poll_at);
+                    if message.thinking.len() < reply_limit {
+                        let (text, covered) = parsers::append_block(
+                            &message.thinking,
+                            run.thinking_covered,
+                            &block,
+                        );
+                        if !text.is_empty() {
+                            let chunk =
+                                append_reply_chunk(message, "thinking", &text, reply_limit);
+                            if !chunk.is_empty() {
+                                delta_events.push(json!({ "kind": "thinking", "text": chunk }));
+                                run.note_output(poll_at);
+                            }
+                        }
+                        run.thinking_covered = covered;
                     }
-                    run.thinking_covered = covered;
                 }
                 // A new model attempt: remember where the reply and reasoning
                 // stand, so a retry can drop what the abandoned attempt wrote.
@@ -2277,18 +2432,55 @@ impl AgentGui {
                     run.rewind_output();
                 }
                 AgentEvent::ToolCall { id, name, input } => {
+                    // A CLI may repeat one call (Codex's item.started followed by
+                    // item.updated): update the existing card instead of adding a
+                    // duplicate that would spin forever beside the real one.
+                    let existing_index = if id.is_empty() {
+                        None
+                    } else {
+                        message.tools.iter().position(|tool| tool.id == id)
+                    };
+                    if let Some(index) = existing_index {
+                        let tool = &message.tools[index];
+                        if tool.name == name && tool.input == input {
+                            continue;
+                        }
+                    }
                     // Generation pauses while the tool runs; the next model
                     // stretch starts its own decode window.
                     run.close_output();
-                    if let Some((change, hints)) = change_of_call(&name, &input) {
-                        // Capture the pre-image (and the post-image when it can
-                        // already be read) while this turn holds the project
-                        // handle. `chat_id`/`message_id` are the same pair the
-                        // page will send back to compare or revert, so the
-                        // ledger key is stable across polls.
-                        let content = capture_change_content(&change.path, &hints, &change.status);
-                        let (can_diff, can_revert) = change_flags(content.as_ref());
-                        if let Some(content) = content.clone() {
+                    if !run.change_observations.contains_key(&id)
+                        && let Some((mut change, hints)) = change_of_call(&name, &input)
+                    {
+                        // Observe the file now. The pump can wake before or
+                        // after the tool runs: only an absent file at this
+                        // point confirms the tool created it, and a text that
+                        // later differs from the settled "after" is a real
+                        // pre-image rather than a guess.
+                        let existed = host::project_of(&change.path)
+                            .and_then(|project| project.exists(&change.path).ok());
+                        let observed_text = read_project_text(&change.path);
+                        if hints.creates && existed == Some(false) {
+                            change.status = "added".into();
+                        }
+                        // `chat_id`/`message_id` are the same pair the page
+                        // will send back to compare or revert, so the ledger
+                        // key is stable across polls.
+                        let key = change_key(&message_id, &change.path);
+                        let had_prior_change = self.change_content.contains_key(&key)
+                            || message.changes.iter().any(|c| c.path == change.path);
+                        let content = capture_change_content_from(
+                            observed_text.clone(),
+                            &hints,
+                            &change.status,
+                        );
+                        let mut flags = (false, false);
+                        if let Some(content) = content {
+                            let merged = merge_change_content(
+                                self.change_content.get(&key),
+                                had_prior_change,
+                                content,
+                            );
                             // Keep the ledger bounded: an entry can hold two
                             // 64 KB sides, so an unbounded map grew with every
                             // edit for the life of the instance. An entry from
@@ -2296,46 +2488,62 @@ impl AgentGui {
                             // all one turn does another of its files go. The
                             // text is also stored beside the chat, so a dropped
                             // entry is reloaded from there on compare/revert.
-                            while self.change_content.len() >= MAX_CHANGE_LEDGER {
-                                let key = change_key(&message_id, &change.path);
+                            while self.change_content.len() >= MAX_CHANGE_LEDGER
+                                && !self.change_content.contains_key(&key)
+                            {
                                 if !self.evict_change_content(&message_id) {
-                                    self.change_content.remove(&key);
-                                    break;
+                                    let victim = self.change_content.keys().next().cloned();
+                                    match victim {
+                                        Some(victim) => {
+                                            self.change_content.remove(&victim);
+                                        }
+                                        None => break,
+                                    }
                                 }
                             }
-                            self.change_content.insert(
-                                change_key(&message_id, &change.path),
-                                content,
-                            );
-                        }
-                        match message.changes.iter_mut().find(|c| c.path == change.path) {
-                            Some(existing) => {
-                                if change.status != "modified" {
-                                    existing.status = change.status.clone();
-                                }
-                                // A later edit of the same file refreshes the
-                                // ledger and keeps the flags truthful.
-                                if can_diff || can_revert {
-                                    existing.can_diff = can_diff;
-                                    existing.can_revert = can_revert;
-                                }
-                            }
-                            None => message.changes.push(change.clone()),
-                        }
-                        // The text is stored beside the chat, not in it: the
-                        // transcript goes to the page on every snapshot, and a
-                        // reloaded chat still needs its before/after to compare
-                        // and revert (the ledger does not survive a rebuild).
-                        if let Some(content) = &content {
+                            self.change_content.insert(key.clone(), merged.clone());
+                            flags = change_flags(Some(&merged));
+                            // The text is stored beside the chat, not in it:
+                            // the transcript goes to the page on every snapshot,
+                            // and a reloaded chat still needs its before/after
+                            // to compare and revert (the ledger does not survive
+                            // a rebuild).
                             store::save_change_text(
                                 &project,
                                 &chat_id,
-                                &change_key(&message_id, &change.path),
+                                &key,
                                 &store::ChangeText {
-                                    before: content.before.clone(),
-                                    after: content.after.clone(),
+                                    before: merged.before.clone(),
+                                    after: merged.after.clone(),
                                 },
                             );
+                        }
+                        run.change_observations.insert(
+                            id.clone(),
+                            ChangeObservation {
+                                path: change.path.clone(),
+                                hints,
+                                existed,
+                                text: observed_text,
+                                had_prior_change,
+                                status: change.status.clone(),
+                            },
+                        );
+                        match message.changes.iter_mut().find(|c| c.path == change.path) {
+                            Some(existing) => {
+                                // Status belongs to the turn's first observation:
+                                // an existing "modified" must never become
+                                // "added" because a later write tool ran.
+                                if flags.0 || flags.1 {
+                                    existing.can_diff = flags.0;
+                                    existing.can_revert = flags.1;
+                                }
+                            }
+                            None => {
+                                change.can_diff = flags.0;
+                                change.can_revert = flags.1;
+                                message.changes.push(change.clone());
+                            }
                         }
                         change_events.push(json!({ "op": "changes", "messageId": message_id, "changes": message.changes }));
                     }
@@ -2351,17 +2559,37 @@ impl AgentGui {
                     );
                     activity_changed.todos |= call_changed.todos;
                     activity_changed.subagents |= call_changed.subagents;
-                    let group = tool_line(&mut run.tool_group, &mut run.text_since_tool);
-                    push_tool_segment(&mut message.segments, group);
-                    message.tools.push(Tool {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input,
-                        output: String::new(),
-                        status: "running".into(),
-                        group: Some(group),
-                    });
-                    tool_events.push(json!({ "op": "tool", "messageId": message_id, "tool": message.tools.last() }));
+                    match existing_index {
+                        Some(index) => {
+                            let tool = &mut message.tools[index];
+                            tool.name = name;
+                            tool.input = input;
+                            let updated = tool.clone();
+                            tool_events.push(json!({
+                                "op": "tool",
+                                "messageId": message_id,
+                                "tool": updated,
+                            }));
+                        }
+                        None => {
+                            let group =
+                                tool_line(&mut run.tool_group, &mut run.text_since_tool);
+                            push_tool_segment(&mut message.segments, group);
+                            message.tools.push(Tool {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input,
+                                output: String::new(),
+                                status: "running".into(),
+                                group: Some(group),
+                            });
+                            tool_events.push(json!({
+                                "op": "tool",
+                                "messageId": message_id,
+                                "tool": message.tools.last(),
+                            }));
+                        }
+                    }
                 }
                 AgentEvent::ToolResult { id, output, status } => {
                     let result_changed =
@@ -2369,32 +2597,23 @@ impl AgentGui {
                     activity_changed.todos |= result_changed.todos;
                     activity_changed.subagents |= result_changed.subagents;
                     // The tool has finished, so the file's text is settled: read
-                    // it once as the "after" side, unless the call already
-                    // captured a final text. This makes a compare work even for
-                    // a tool that reports its result without an earlier call.
-                    if let Some(tool) = message.tools.iter().find(|t| t.id == id)
-                        && let Some((change, _)) = change_of_call(&tool.name, &tool.input)
-                    {
-                        let key = change_key(&message_id, &change.path);
-                        if let Some(text) = read_project_text(&change.path) {
-                            let entry = self
-                                .change_content
-                                .entry(key.clone())
-                                .or_insert_with(|| ChangeContent { before: None, after: None });
-                            if entry.after.is_none() {
-                                entry.after = Some(text);
-                            }
-                            // The ledger is memory-only; the settled "after"
-                            // (and any "before" it carries) is also stored
-                            // beside the chat, so a reloaded one still compares
-                            // and reverts.
-                            let settled = entry.clone();
+                    // it as the final "after" and reconcile it with what was
+                    // observed when the call started. A result with no earlier
+                    // call is handled from the tool record alone.
+                    if let Some(obs) = run.change_observations.remove(&id) {
+                        let key = change_key(&message_id, &obs.path);
+                        let existing = self.change_content.get(&key).cloned();
+                        let after_now = read_project_text(&obs.path);
+                        if let Some(settled) =
+                            settle_change_content(&obs, existing.as_ref(), after_now)
+                        {
+                            self.change_content.insert(key.clone(), settled.clone());
+                            let (can_diff, can_revert) = change_flags(Some(&settled));
                             if let Some(record) =
-                                message.changes.iter_mut().find(|c| c.path == change.path)
+                                message.changes.iter_mut().find(|c| c.path == obs.path)
                             {
-                                record.can_diff =
-                                    record.can_diff || settled.before.is_some() || settled.after.is_some();
-                                record.can_revert = record.can_diff;
+                                record.can_diff = can_diff;
+                                record.can_revert = can_revert;
                             }
                             store::save_change_text(
                                 &project,
@@ -2405,12 +2624,60 @@ impl AgentGui {
                                     after: settled.after.clone(),
                                 },
                             );
+                            change_events.push(json!({
+                                "op": "changes",
+                                "messageId": message_id,
+                                "changes": message.changes,
+                            }));
+                        }
+                    } else if let Some(tool) = message.tools.iter().find(|t| t.id == id)
+                        && let Some((change, hints)) = change_of_call(&tool.name, &tool.input)
+                    {
+                        let key = change_key(&message_id, &change.path);
+                        let existing = self.change_content.get(&key).cloned();
+                        let had_prior_change = existing.is_some();
+                        let after_now = read_project_text(&change.path);
+                        let content = capture_change_content_from(
+                            after_now.or_else(|| hints.content.clone()),
+                            &hints,
+                            "modified",
+                        );
+                        if let Some(content) = content {
+                            let merged = merge_change_content(
+                                existing.as_ref(),
+                                had_prior_change,
+                                content,
+                            );
+                            self.change_content.insert(key.clone(), merged.clone());
+                            let (can_diff, can_revert) = change_flags(Some(&merged));
+                            if let Some(record) =
+                                message.changes.iter_mut().find(|c| c.path == change.path)
+                            {
+                                record.can_diff = can_diff;
+                                record.can_revert = can_revert;
+                            }
+                            store::save_change_text(
+                                &project,
+                                &chat_id,
+                                &key,
+                                &store::ChangeText {
+                                    before: merged.before.clone(),
+                                    after: merged.after.clone(),
+                                },
+                            );
+                            change_events.push(json!({
+                                "op": "changes",
+                                "messageId": message_id,
+                                "changes": message.changes,
+                            }));
                         }
                     }
                     let matched = message
                         .tools
                         .iter()
-                        .position(|t| t.id == id && t.status == "running")
+                        .position(|t| {
+                            t.id == id && (t.status == "running" || !id.is_empty())
+                        })
                         .map(|index| {
                             let tool = &mut message.tools[index];
                             tool.output = output.clone();
@@ -2547,10 +2814,16 @@ impl AgentGui {
             && reply_empty
             && !text.trim().is_empty()
         {
-            message.text = text;
-            push_segment(&mut message.segments, "text", &message.text);
-            delta_events.push(json!({ "kind": "text", "text": message.text.clone() }));
-            run.note_output(poll_at);
+            let chunk = append_reply_chunk(
+                message,
+                "text",
+                &text,
+                store::max_message_text(),
+            );
+            if !chunk.is_empty() {
+                delta_events.push(json!({ "kind": "text", "text": chunk }));
+                run.note_output(poll_at);
+            }
         }
         if ended || error.is_some() {
             // The model is done generating: close the last decode window.
@@ -2613,7 +2886,7 @@ impl AgentGui {
             run.saved_len = text_len;
             // `record_chat` only reads the chat's list fields, so the list entry
             // is updated from the live transcript without cloning it.
-            self.record_chat(&project, &chat);
+            self.record_chat(&project, &chat, main_chat);
             let _ = store::save_chat(&project, &mut chat);
         }
         if ended {
@@ -2673,19 +2946,34 @@ impl AgentGui {
             .project
             .clone()
             .ok_or_else(|| Error::Invalid("no project".into()))?;
+        if id.is_empty() || !store::valid_storage_id(id) {
+            return Err(Error::NotFound(format!("chat {id}")));
+        }
+        // Re-opening the chat already on screen is a no-op: reloading it from
+        // storage would replace the live transcript (and lose unsaved deltas).
+        if self.chat.as_ref().is_some_and(|open| open.id == id) {
+            self.tabs.remove(id);
+            let state = self.ensure_state(&project);
+            state.active = Some(id.to_owned());
+            self.save_state(&project);
+            self.snapshot(json!({}));
+            return Ok(());
+        }
         // Switching chats never stops a turn. The visible chat goes back to
-        // `background` (keeping it for the pump when its turn still runs), and
-        // the requested one comes from there or from storage, so several
-        // conversations can be visited while each one works on its own.
+        // `background` when its turn still runs, and the requested one comes
+        // from there or from storage, so several conversations can be visited
+        // while each one works on its own.
         if let Some(mut open) = self.chat.take() {
             if open.id != id {
-                if !self.runs.contains_key(&open.id) {
+                if self.runs.contains_key(&open.id) {
+                    self.background.insert(open.id.clone(), open);
+                } else {
                     for message in &mut open.messages {
                         settle_interrupted(message, "Interrupted when the panel closed.");
                     }
                     activity::settle_running_subagents(&mut open.subagents, false);
+                    let _ = store::save_chat(&project, &mut open);
                 }
-                self.background.insert(open.id.clone(), open);
             } else {
                 self.chat = Some(open);
             }
@@ -2704,6 +2992,7 @@ impl AgentGui {
             let _ = store::save_chat(&project, &mut chat);
         }
         self.chat = Some(chat);
+        self.tabs.remove(id);
         let state = self.ensure_state(&project);
         state.active = Some(id.to_owned());
         self.save_state(&project);
@@ -2723,9 +3012,12 @@ impl AgentGui {
         );
         let _ = store::save_chat(&project, &mut chat);
         self.ensure_state(&project).touch(&chat);
-        // The chat being left stays reachable (and keeps its turn running).
+        // The chat being left stays reachable when its turn still runs; an
+        // idle one is already in storage and must not pile up in memory.
         if let Some(open) = self.chat.take() {
-            self.background.insert(open.id.clone(), open);
+            if self.runs.contains_key(&open.id) {
+                self.background.insert(open.id.clone(), open);
+            }
         }
         self.chat = Some(chat);
         self.save_state(&project);
@@ -2798,6 +3090,7 @@ impl AgentGui {
         if title.is_empty() {
             return;
         }
+        let main_chat = self.chat.as_ref().is_some_and(|chat| chat.id == id);
         // The chat may be the visible one, held for a background turn, or only
         // in storage: locate it wherever it is.
         let mut found = match self.take_chat(&project, id) {
@@ -2805,7 +3098,7 @@ impl AgentGui {
             None => return,
         };
         found.title = title.chars().take(80).collect();
-        self.record_chat(&project, &found);
+        self.record_chat(&project, &found, main_chat);
         let _ = store::save_chat(&project, &mut found);
         self.restore_chat(&project, found);
         self.save_state(&project);
@@ -2829,9 +3122,14 @@ impl AgentGui {
                 }
             }
             files.retain(|path| {
-                !path.contains("/.git/")
-                    && !path.contains("\\target\\")
-                    && !path.contains("/node_modules/")
+                let normalized = path.replace('\\', "/");
+                let normalized = normalized.trim_start_matches("./");
+                !normalized.starts_with(".git/")
+                    && !normalized.contains("/.git/")
+                    && !normalized.starts_with("node_modules/")
+                    && !normalized.contains("/node_modules/")
+                    && !normalized.starts_with("target/")
+                    && !normalized.contains("/target/")
             });
             self.files = Some(files);
         }
@@ -2926,9 +3224,11 @@ impl AgentGui {
         }
     }
 
-    /// The roll-back itself: a modified file is overwritten with its pre-image;
-    /// a new file is deleted. On success the stored ledger entry is dropped (the
-    /// file no longer matches what the bar reported) and `reverted` is answered.
+    /// The roll-back itself: a modified file is overwritten with its pre-image
+    /// only after checking that the file still holds the turn's post-image. A
+    /// newly created file has no pre-image and cannot be deleted through the
+    /// plugin API, so it is refused rather than removing it. On success the
+    /// stored ledger entry is dropped and `reverted` is answered.
     fn revert_one(
         &mut self,
         chat_id: &str,
@@ -2936,17 +3236,37 @@ impl AgentGui {
         path: &str,
         status: &str,
     ) -> Result<(), Error> {
-        let result = match self.change_content_for(chat_id, message_id, path) {
-            Some(_) if status == "added" => delete_project_file(path),
-            Some(content) => match content.before {
-                Some(before) => host::project_of(path)
-                    .ok_or_else(|| Error::NotFound(path.to_owned()))
-                    .and_then(|project| project.write_file(path, &before)),
-                None => Err(Error::Invalid("no pre-image to restore".into())),
-            },
-            None => Err(Error::Invalid(CHANGE_TEXT_GONE.into())),
-        };
-        result?;
+        let content = self
+            .change_content_for(chat_id, message_id, path)
+            .ok_or_else(|| Error::Invalid(CHANGE_TEXT_GONE.into()))?;
+        let before = content.before.clone().ok_or_else(|| {
+            Error::Invalid(if status == "added" {
+                "This file was newly created; the plugin cannot delete files, so it cannot be reverted."
+                    .into()
+            } else {
+                "no pre-image to restore".into()
+            })
+        })?;
+        let project = host::project_of(path).ok_or_else(|| Error::NotFound(path.to_owned()))?;
+        let current = project.read_file(path).map_err(|error| {
+            if matches!(error, Error::NotFound(_)) {
+                Error::Invalid("the file no longer exists; refusing to recreate it".into())
+            } else {
+                error
+            }
+        })?;
+        let after = content.after.as_deref().ok_or_else(|| {
+            Error::Invalid(
+                "cannot verify the file still matches the turn's result; refusing to overwrite it"
+                    .into(),
+            )
+        })?;
+        if current != after {
+            return Err(Error::Invalid(
+                "the file changed after this turn; refusing to overwrite your newer edits".into(),
+            ));
+        }
+        project.write_file(path, &before)?;
         self.change_content.remove(&change_key(message_id, path));
         // Drop the stored text too: the file no longer matches it, and a later
         // revert must not write the same stale pre-image over a further edit.
@@ -3196,17 +3516,49 @@ impl AgentGui {
         &mut self,
         agent: &agents::AgentSpec,
         project: &str,
+        mut chat: Chat,
+        user_id: &str,
         assistant_id: &str,
+        permission: Permission,
         error: &Error,
     ) -> Result<(), Error> {
         let message = explain_spawn_error(agent, error);
-        if let Some(chat) = &mut self.chat
-            && let Some(assistant) = chat.messages.iter_mut().find(|m| m.id == assistant_id)
-        {
+        if let Some(assistant) = chat.messages.iter_mut().find(|m| m.id == assistant_id) {
             assistant.status = "error".into();
             assistant.error = message.clone();
         }
-        self.save_chat(project);
+        chat.updated = now();
+        let chat_id = chat.id.clone();
+        let title = chat.title.clone();
+        let _ = store::save_chat(project, &mut chat);
+        let main_chat = !self.tabs.contains(&chat_id);
+        self.record_chat(project, &chat, main_chat);
+        if self.project.as_deref() == Some(project) && self.tabs.contains(&chat_id) {
+            self.background.insert(chat_id.clone(), chat);
+        } else {
+            self.chat = Some(chat);
+        }
+        self.save_state(project);
+        // The page has an optimistic placeholder for this turn; hand it the
+        // real ids first, then settle the turn so a failed launch in a tab
+        // does not leave the tab waiting forever for an `accepted`.
+        self.send_to_page(&json!({
+            "op": "accepted",
+            "chatId": chat_id,
+            "userId": user_id,
+            "messageId": assistant_id,
+            "agent": agent.id,
+            "permission": permission.id(),
+            "title": title,
+        }));
+        self.send_to_page(&json!({
+            "op": "done",
+            "chatId": chat_id,
+            "messageId": assistant_id,
+            "status": "error",
+            "error": message,
+            "title": title,
+        }));
         self.snapshot(json!({ "error": message }));
         Ok(())
     }
@@ -3278,11 +3630,12 @@ impl AgentGui {
             return;
         };
         let mut providers = store::load_providers();
-        let id = msg
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
+        let requested_id = msg.get("id").and_then(Value::as_str).map(str::to_owned);
+        let id = requested_id
+            .filter(|id| {
+                store::valid_provider_id(id)
+                    || providers.iter().any(|provider| &provider.id == id)
+            })
             .unwrap_or_else(|| new_id("provider"));
         let name = msg
             .get("name")
@@ -3296,6 +3649,14 @@ impl AgentGui {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        if base_url.chars().any(char::is_control) {
+            self.send_to_page(&json!({
+                "op": "toast",
+                "level": "error",
+                "text": "The API base URL contains control characters.",
+            }));
+            return;
+        }
         let api_key = msg.get("apiKey").and_then(Value::as_str).map(str::to_owned);
         let api_format = msg
             .get("apiFormat")
@@ -3372,10 +3733,16 @@ impl AgentGui {
     /// request's body arrives on the job timer, so the click handler returns
     /// immediately and the panel stays responsive.
     fn op_fetch_models(&mut self, msg: &Value) {
+        let request_id = msg
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         if self.model_fetch.is_some() {
             self.send_to_page(&json!({
                 "op": "models-fetched",
                 "id": msg.get("id").and_then(Value::as_str).unwrap_or_default(),
+                "requestId": request_id,
                 "error": "another model list is still loading",
             }));
             return;
@@ -3411,7 +3778,12 @@ impl AgentGui {
         let url = match models::models_url(&api_format, &base_url) {
             Ok(url) => url,
             Err(error) => {
-                self.send_to_page(&json!({ "op": "models-fetched", "id": id, "error": error }));
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": id,
+                    "requestId": request_id,
+                    "error": error,
+                }));
                 return;
             }
         };
@@ -3428,6 +3800,7 @@ impl AgentGui {
                 // A non-2xx answer is read too: its body explains the failure.
                 self.model_fetch = Some(ModelFetch {
                     id,
+                    request_id,
                     status,
                     stream,
                     body: Vec::new(),
@@ -3442,13 +3815,17 @@ impl AgentGui {
                 self.send_to_page(&json!({
                     "op": "models-fetched",
                     "id": id,
+                    "requestId": request_id,
                     "error": net_denied_message(&url, &capability),
                 }));
             }
             Err(error) => {
-                self.send_to_page(
-                    &json!({ "op": "models-fetched", "id": id, "error": error.to_string() }),
-                );
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": id,
+                    "requestId": request_id,
+                    "error": error.to_string(),
+                }));
             }
         }
     }
@@ -3468,10 +3845,12 @@ impl AgentGui {
             }
             Err(error) => {
                 let id = fetch.id.clone();
+                let request_id = fetch.request_id.clone();
                 self.model_fetch = None;
                 self.send_to_page(&json!({
                     "op": "models-fetched",
                     "id": id,
+                    "requestId": request_id,
                     "error": error.to_string(),
                 }));
                 return;
@@ -3487,6 +3866,7 @@ impl AgentGui {
             self.send_to_page(&json!({
                 "op": "models-fetched",
                 "id": fetch.id,
+                "requestId": fetch.request_id,
                 "error": format!(
                     "HTTP {}: {}",
                     fetch.status,
@@ -3506,14 +3886,18 @@ impl AgentGui {
                 self.send_to_page(&json!({
                     "op": "models-fetched",
                     "id": fetch.id,
+                    "requestId": fetch.request_id,
                     "models": merged,
                     "error": null,
                 }));
             }
             Err(error) => {
-                self.send_to_page(
-                    &json!({ "op": "models-fetched", "id": fetch.id, "error": error }),
-                );
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": fetch.id,
+                    "requestId": fetch.request_id,
+                    "error": error,
+                }));
             }
         }
     }
@@ -3657,7 +4041,7 @@ impl AgentGui {
         let build = |prompt: &str| {
             let (args, stdin_prompt) = agents::args(
                 agent,
-                Permission::Ask,
+                Permission::Chat,
                 None,
                 model.as_deref(),
                 None,
@@ -3916,7 +4300,7 @@ impl AgentGui {
         let build = |prompt: &str| {
             let (args, stdin_prompt) = agents::args(
                 agent,
-                Permission::Ask,
+                Permission::Chat,
                 None,
                 model,
                 effort,
@@ -4324,7 +4708,15 @@ impl AgentGui {
             self.queue_version_fetch(agent.id, true);
             return;
         }
-        let version = version.to_owned();
+        let version = version.trim().to_owned();
+        if !version.is_empty() && !install::is_safe_version(&version) {
+            self.send_to_page(&json!({
+                "op": "toast",
+                "level": "error",
+                "text": format!("invalid version {version:?}"),
+            }));
+            return;
+        }
         if matches!(kind, "update" | "downgrade") && !version.is_empty() {
             let current = self
                 .detected
@@ -4790,6 +5182,17 @@ impl AgentGui {
         if let Some(job) = self.job.as_mut()
             && let Some(step) = job.steps.get_mut(job.index)
         {
+            // A later upstream-registry retry must keep the merged allow-list
+            // instead of falling back to the single-package one.
+            if step.registry_retry.is_some() {
+                step.registry_retry = Some(install::allow_scripts_command(
+                    &kind,
+                    package,
+                    &version,
+                    &extra,
+                    Some("https://registry.npmjs.org"),
+                ));
+            }
             step.scripts_retry = Some(args.clone());
         }
         Some(args)
@@ -4893,6 +5296,20 @@ impl AgentGui {
         let Some(url) = msg.get("url").and_then(Value::as_str) else {
             return;
         };
+        let url = url.trim();
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("mailto:"))
+            || url.chars().any(|c| c.is_control())
+        {
+            self.send_to_page(&json!({
+                "op": "toast",
+                "level": "error",
+                "text": "Only http, https and mailto links can be opened.",
+            }));
+            return;
+        }
         if let Err(error) = host::open_url(url) {
             self.send_to_page(
                 &json!({ "op": "toast", "level": "error", "text": error.to_string() }),
@@ -4916,6 +5333,7 @@ impl AgentGui {
     }
 
     fn handle_message(&mut self, ctx: &Invocation, text: &str) {
+        sync_settings();
         let Ok(msg) = serde_json::from_str::<Value>(text) else {
             return;
         };
@@ -4967,7 +5385,27 @@ impl AgentGui {
                 }
                 Ok(())
             }
-            "send" => self.op_send(ctx, &msg),
+            "send" => match self.op_send(ctx, &msg) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    self.send_to_page(&json!({
+                        "op": "toast",
+                        "level": "error",
+                        "text": error.to_string(),
+                    }));
+                    self.send_to_page(&json!({
+                        "op": "send-rejected",
+                        "chatId": msg.get("chatId").and_then(Value::as_str).unwrap_or_default(),
+                    }));
+                    // Restore anything the page changed optimistically (an
+                    // edit that rewrote the transcript before the plugin
+                    // refused the turn).
+                    if self.project.is_some() {
+                        self.snapshot(json!({}));
+                    }
+                    Ok(())
+                }
+            },
             "permission-response" => {
                 let chat_id = msg
                     .get("chatId")
@@ -4988,7 +5426,7 @@ impl AgentGui {
             "cancel" => {
                 // Stops the named chat's turn, or the visible chat's when the
                 // page did not name one (a single-turn panel).
-                match msg.get("chatId").and_then(Value::as_str) {
+                match msg.get("chatId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
                     Some(id) => self.op_cancel_chat(id),
                     None => self.op_cancel(),
                 }
@@ -5100,6 +5538,50 @@ impl AgentGui {
                 self.snapshot(json!({}));
                 Ok(())
             }
+            // One-click configuration transfer (Settings › Import & Export):
+            // every API provider and its models, plus the commit-message
+            // settings. Export goes back to the page as JSON text, which the
+            // page copies/downloads; import replaces those two configurations.
+            "export-config" => self.ensure_project(ctx).map(|_| {
+                let text = serde_json::to_string_pretty(&store::export_config_json())
+                    .unwrap_or_else(|_| "{}".into());
+                self.send_to_page(&json!({ "op": "config-exported", "text": text }));
+            }),
+            "import-config" => self.ensure_project(ctx).map(|_| {
+                let data = msg.get("data").and_then(Value::as_str).unwrap_or_default();
+                match store::import_config_text(data) {
+                    Ok(result) => {
+                        // A provider the old configuration selected may not
+                        // exist anymore: drop that pick for the open project so
+                        // the agent falls back cleanly instead of holding a
+                        // dangling id. Other projects settle the same way when
+                        // they are next opened.
+                        let known: std::collections::HashSet<String> = store::load_providers()
+                            .into_iter()
+                            .map(|provider| provider.id)
+                            .collect();
+                        if let Some(project) = self.project.clone() {
+                            if let Some(state) = self.states.get_mut(&project) {
+                                state.providers.retain(|_, id| known.contains(id));
+                            }
+                            self.save_state(&project);
+                            self.snapshot(json!({}));
+                        }
+                        self.send_to_page(&json!({
+                            "op": "config-imported",
+                            "providers": result.providers,
+                            "models": result.models,
+                            "commit": result.commit,
+                        }));
+                    }
+                    Err(error) => {
+                        self.send_to_page(&json!({
+                            "op": "config-import-failed",
+                            "error": error,
+                        }));
+                    }
+                }
+            }),
             "prefs" => self.ensure_project(ctx).map(|_| self.op_set_preferences(&msg)),
             "refresh-agents" => {
                 self.op_refresh_agents(&msg);
@@ -5202,9 +5684,11 @@ impl AgentGui {
 
 impl Plugin for AgentGui {
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+        sync_settings();
         // Tells the panel when its project closes, so it can drop the old
         // project's conversation and history and wait for the new one.
         let _ = host::subscribe(openidea_plugin::EventKind::ProjectClosed);
+        let _ = host::subscribe(openidea_plugin::EventKind::SettingsChanged);
         Ok(())
     }
 
@@ -5336,6 +5820,9 @@ impl Plugin for AgentGui {
                 },
                 openidea_plugin::Event::ProjectClosed(root) => {
                     self.on_project_closed(root);
+                }
+                openidea_plugin::Event::Other { kind, .. } if kind == "settings-changed" => {
+                    sync_settings();
                 }
                 _ => {}
             }
@@ -5474,11 +5961,11 @@ fn provider_models(list: &[Value]) -> Vec<store::ProviderModel> {
                     context_window: map
                         .get("contextWindow")
                         .and_then(Value::as_u64)
-                        .map(|n| n as u32),
+                        .and_then(|n| u32::try_from(n).ok()),
                     max_output: map
                         .get("maxOutput")
                         .and_then(Value::as_u64)
-                        .map(|n| n as u32),
+                        .and_then(|n| u32::try_from(n).ok()),
                     thinking,
                     enabled: map.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 })
@@ -5800,6 +6287,30 @@ fn schedule_version_fetch() {
     }
 }
 
+/// The agent configured in the plugin's IDE settings (`defaultAgent`), when it
+/// names a supported agent. Empty leaves the first installed agent to win.
+fn configured_default_agent() -> Option<&'static str> {
+    let value = host::setting_string("defaultAgent")?;
+    let id = value.trim();
+    if id.is_empty() {
+        return None;
+    }
+    agents::spec(id).map(|agent| agent.id)
+}
+
+/// The live reply cap from the `maxOutputKb` setting, in bytes.
+fn output_limit_bytes() -> usize {
+    host::setting_number("maxOutputKb")
+        .filter(|kb| kb.is_finite() && *kb > 0.0)
+        .map(|kb| ((kb * 1024.0).round() as usize).clamp(1024, 16 * 1024 * 1024))
+        .unwrap_or(store::DEFAULT_MAX_MESSAGE_TEXT)
+}
+
+/// Applies the IDE settings this plugin consumes to the process-wide reply cap.
+fn sync_settings() {
+    store::set_max_message_text(output_limit_bytes());
+}
+
 /// The UI language: the IDE's own, mapped to the two the panel ships.
 fn detect_locale() -> &'static str {
     let tag = host::locale().to_ascii_lowercase();
@@ -5816,6 +6327,9 @@ struct EditHints {
     old_string: Option<String>,
     new_string: Option<String>,
     content: Option<String>,
+    /// The tool name suggests a whole-file create/write. This is only a hint:
+    /// whether the file was actually new is confirmed against the disk.
+    creates: bool,
 }
 
 /// The file a tool call changes, when it is one of the editing tools and its
@@ -5845,23 +6359,20 @@ fn change_of_call(name: &str, input: &str) -> Option<(crate::store::Change, Edit
     if path.is_empty() {
         return None;
     }
-    // A create/write of a new file versus an edit of an existing one; the
-    // tool name is the only signal available before the run finishes.
-    let status = if lower.contains("create") || lower.contains("write") {
-        "added"
-    } else {
-        "modified"
-    };
     let string = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
     let hints = EditHints {
         old_string: string("old_string").or_else(|| string("old_str")),
         new_string: string("new_string").or_else(|| string("new_str")),
         content: string("content"),
+        creates: lower.contains("create") || lower.contains("write"),
     };
     Some((
         crate::store::Change {
             path: path.to_owned(),
-            status: status.into(),
+            // Never inferred from the tool name alone: a write can overwrite
+            // an existing file. The caller promotes this to "added" only when
+            // the file was observed absent before the tool ran.
+            status: "modified".into(),
             added: 0,
             removed: 0,
             can_diff: false,
@@ -5871,15 +6382,15 @@ fn change_of_call(name: &str, input: &str) -> Option<(crate::store::Change, Edit
     ))
 }
 
-/// Decides whether "compare"/"revert" can be offered for this change: exactly
-/// what the pre-image and (for a modified file) the post-image hold. A new file
-/// has no pre-image but can still be compared (its whole text is the "after")
-/// and deleted on revert.
+/// Decides whether "compare"/"revert" can be offered for this change.
+/// Compare needs either side; revert needs a real pre-image. A newly created
+/// file has no pre-image and the plugin API has no delete call, so it can be
+/// opened and compared but not reverted.
 fn change_flags(content: Option<&ChangeContent>) -> (bool, bool) {
     match content {
         Some(entry) => {
             let can_diff = entry.before.is_some() || entry.after.is_some();
-            let can_revert = entry.before.is_some() || entry.after.is_some();
+            let can_revert = entry.before.is_some();
             (can_diff, can_revert)
         }
         None => (false, false),
@@ -5888,48 +6399,139 @@ fn change_flags(content: Option<&ChangeContent>) -> (bool, bool) {
 
 /// Reads a project file for the change ledger: the plugin's `project.read`
 /// handle is looked up from the file's own path (the pump only carries the root
-/// string), and a missing file reads as empty — a `write` that creates it has
-/// no pre-image either way.
+/// string). A missing file returns `None`.
 fn read_project_text(path: &str) -> Option<String> {
     let project = host::project_of(path)?;
     project.read_file(path).ok()
 }
 
+/// Reconstructs the pre-image from the settled "after" text and an edit pair.
+/// The new text must occur exactly once; an ambiguous or missing occurrence
+/// must not be guessed at, because replacing the wrong occurrence silently
+/// corrupts lines the agent never touched.
+fn reconstruct_before(after: &str, hints: &EditHints) -> Option<String> {
+    let old = hints.old_string.as_deref()?;
+    let new = hints.new_string.as_deref()?;
+    if new.is_empty() {
+        // A pure deletion/insertion has no unique anchor to put the old text
+        // back at.
+        return None;
+    }
+    let mut matches = after.match_indices(new);
+    let (at, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(format!("{}{}{}", &after[..at], old, &after[at + new.len()..]))
+}
+
+/// Applies an edit pair to a candidate pre-image, requiring the old text to be
+/// unique. Used to verify that a text observed before the tool ran really is
+/// the pre-image of the settled result.
+fn edit_produces(text: &str, hints: &EditHints) -> Option<String> {
+    let old = hints.old_string.as_deref()?;
+    let new = hints.new_string.as_deref()?;
+    if old.is_empty() || text.matches(old).count() != 1 {
+        return None;
+    }
+    Some(text.replacen(old, new, 1))
+}
+
 /// The before/after text of one change, as best the plugin can reconstruct it.
 ///
-/// The pump usually wakes up *after* the tool has already written, so the
-/// file's current text is the "after". For an edit tool (dsh/claude/opencode) the
-/// call carries `old_string`/`new_string`, so the "before" is the current text
-/// with the new string swapped back for the old — exact, even after the fact.
-/// For a whole-file `write`, the "before" could not be read, so it is left
-/// `None`; the whole new text is the "after". A file that existed before a
-/// `write` and is now unreadable is treated the same way.
-fn capture_change_content(path: &str, hints: &EditHints, status: &str) -> Option<ChangeContent> {
-    let current = read_project_text(path);
+/// The pump may wake up *after* the tool has already written, so the file's
+/// current text is the "after". For an edit tool (dsh/claude/opencode) the call
+/// carries `old_string`/`new_string`, so the "before" is the current text with
+/// the new string swapped back for the old — only when the new string occurs
+/// exactly once. For a whole-file `write`, the "before" could not be read, so
+/// it is left `None`; the whole new text is the "after".
+fn capture_change_content_from(
+    current: Option<String>,
+    hints: &EditHints,
+    status: &str,
+) -> Option<ChangeContent> {
     let after = current.clone().or_else(|| hints.content.clone());
-    let before = if let (Some(current), Some(old), Some(new)) =
-        (current.as_deref(), hints.old_string.as_deref(), hints.new_string.as_deref())
-    {
-        // Undo the edit against the text now on disk. A new string that does not
-        // occur (the tool failed, or a different edit landed) leaves the current
-        // text as the best guess at "after" and no "before".
-        if new.is_empty() {
-            // A pure insertion: put the old text back at the point it was
-            // removed from. Without the exact anchor, fall back to the current
-            // text and no before.
-            None
-        } else if let Some(at) = current.find(new) {
-            Some(format!("{}{}{}", &current[..at], old, &current[at + new.len()..]))
-        } else {
-            None
-        }
-    } else {
+    let before = if status == "added" {
         None
+    } else {
+        current
+            .as_deref()
+            .and_then(|current| reconstruct_before(current, hints))
     };
-    // A whole-file `write` of a new file: nothing to compare a pre-image to, but
-    // the text itself is worth comparing against the (now empty) file, and its
-    // presence is what makes "revert" delete the file.
-    let after = if status == "added" { after.or_else(|| hints.content.clone()) } else { after };
+    if before.is_none() && after.is_none() {
+        return None;
+    }
+    Some(ChangeContent { before, after })
+}
+
+#[cfg(test)]
+fn capture_change_content(path: &str, hints: &EditHints, status: &str) -> Option<ChangeContent> {
+    capture_change_content_from(read_project_text(path), hints, status)
+}
+
+/// Combines a new capture with an existing ledger entry. An earlier edit in
+/// the same turn keeps the turn's first pre-image; a later edit only refreshes
+/// the "after" side.
+fn merge_change_content(
+    existing: Option<&ChangeContent>,
+    had_prior_change: bool,
+    incoming: ChangeContent,
+) -> ChangeContent {
+    match existing {
+        Some(existing) if had_prior_change => ChangeContent {
+            before: existing.before.clone(),
+            after: incoming.after.or_else(|| existing.after.clone()),
+        },
+        Some(existing) => ChangeContent {
+            before: incoming.before.or_else(|| existing.before.clone()),
+            after: incoming.after.or_else(|| existing.after.clone()),
+        },
+        None => incoming,
+    }
+}
+
+/// Reconciles what was observed at the tool call with the settled text at the
+/// tool result. A text observed while the file existed and that differs from
+/// the settled result is the pre-image when the edit pair (or whole-file
+/// write) confirms it; otherwise the pre-image is reconstructed from the
+/// settled text only when the anchor is unique.
+fn settle_change_content(
+    obs: &ChangeObservation,
+    existing: Option<&ChangeContent>,
+    after_now: Option<String>,
+) -> Option<ChangeContent> {
+    let after = after_now
+        .or_else(|| obs.hints.content.clone())
+        .or_else(|| existing.and_then(|entry| entry.after.clone()));
+    let before = if obs.had_prior_change {
+        // Preserve the turn's first pre-image across repeated edits.
+        existing.and_then(|entry| entry.before.clone())
+    } else if obs.status == "added" {
+        None
+    } else {
+        let observed_pre = obs
+            .text
+            .as_deref()
+            .filter(|_| obs.existed == Some(true))
+            .filter(|pre| after.as_deref().is_some_and(|after| *pre != after));
+        match observed_pre {
+            Some(pre) => {
+                if obs.hints.old_string.is_some() && obs.hints.new_string.is_some() {
+                    edit_produces(pre, &obs.hints)
+                        .filter(|applied| after.as_deref() == Some(applied.as_str()))
+                        .map(|_| pre.to_owned())
+                        .or_else(|| after.as_deref().and_then(|text| reconstruct_before(text, &obs.hints)))
+                } else {
+                    // A whole-file write: the text observed before the tool
+                    // ran is the pre-image.
+                    Some(pre.to_owned())
+                }
+            }
+            None => after
+                .as_deref()
+                .and_then(|text| reconstruct_before(text, &obs.hints)),
+        }
+    };
     if before.is_none() && after.is_none() {
         return None;
     }
@@ -5969,29 +6571,6 @@ fn title_effort(agent: &agents::AgentSpec) -> Option<&'static str> {
 /// The last path segment, for the diff viewer's tab title.
 fn file_name_of(path: &str) -> String {
     path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path).to_owned()
-}
-
-/// Deletes a file a turn newly created, for "revert".
-///
-/// The plugin API has no delete call — `project.write` replaces text but cannot
-/// remove a file — so the approved `process:node` is asked to unlink it. The
-/// path travels as a JSON-encoded literal, so a quote or backslash in a name
-/// cannot break out of the script. A failure (the file is gone already, or a
-/// running editor holds it) is reported like any other revert error.
-fn delete_project_file(path: &str) -> Result<(), Error> {
-    let literal = serde_json::to_string(path).map_err(|e| Error::Invalid(e.to_string()))?;
-    let script = format!("require('fs').rmSync({literal}, {{ force: true }})");
-    let output = host::run_process("node", &["-e".into(), script], None)?;
-    if output.status == Some(0) {
-        Ok(())
-    } else {
-        let detail = output.stderr.trim();
-        Err(Error::Failed(if detail.is_empty() {
-            format!("could not delete {path}")
-        } else {
-            detail.to_owned()
-        }))
-    }
 }
 
 /// A readable message when the sandbox denies a model-list request by host:
@@ -6088,14 +6667,14 @@ fn merge_models(mut known: Vec<String>, help: &str) -> Vec<String> {
 /// The prompt for one turn. Resumable agents get the message alone; the rest
 /// get the recent conversation as context.
 fn resolve_prompt(chat: &Chat, assistant_id: &str, native_history: bool) -> String {
-    let Some(last_user) = chat
+    let Some(last_index) = chat
         .messages
         .iter()
-        .rev()
-        .find(|m| m.role == "user" && m.id != assistant_id)
+        .rposition(|m| m.role == "user" && m.id != assistant_id)
     else {
         return String::new();
     };
+    let last_user = &chat.messages[last_index];
     if native_history && chat.native_session.is_some() {
         return last_user.text.clone();
     }
@@ -6103,23 +6682,26 @@ fn resolve_prompt(chat: &Chat, assistant_id: &str, native_history: bool) -> Stri
     // (a different agent or provider): the new session starts empty, so the
     // transcript has to travel in the prompt exactly as for a plain CLI.
     // Returning the bare message lost the whole conversation in that case.
-    // Plain CLIs: prepend the tail of the conversation, bounded.
-    let mut context = String::new();
+    // Plain CLIs: prepend the tail of the earlier conversation, bounded, in
+    // chronological order, and then the current message exactly once.
+    let mut lines: Vec<String> = Vec::new();
     let mut size = 0usize;
-    let history: Vec<&Message> = chat
-        .messages
+    for message in chat.messages[..last_index]
         .iter()
         .rev()
-        .filter(|m| m.id != assistant_id)
+        .filter(|m| m.id != assistant_id && !m.text.trim().is_empty())
         .take(8)
-        .collect();
-    for message in history.into_iter().rev() {
+    {
         let line = format!("{}: {}\n\n", message.role, message.text);
-        size += line.len();
-        if size > 24 << 10 {
+        if size + line.len() > 24 << 10 {
             break;
         }
-        context.insert_str(0, &line);
+        size += line.len();
+        lines.push(line);
+    }
+    let mut context = String::new();
+    for line in lines.into_iter().rev() {
+        context.push_str(&line);
     }
     if context.trim().is_empty() {
         last_user.text.clone()
@@ -6252,7 +6834,6 @@ fn explain_login_error(agent: &agents::AgentSpec, text: &str) -> Option<String> 
 }
 
 /// The wire name for an agent's thinking delivery, so the page can tell the
-/// The wire name for an agent's thinking delivery, so the page can tell the
 /// cases apart: `none` (no effort setting), `flag`/`config` (a fixed list the
 /// CLI takes) and `patchFile` (the level rides in the per-run patch overlay).
 fn thinking_delivery_id(delivery: agents::ThinkingDelivery) -> &'static str {
@@ -6334,7 +6915,17 @@ fn permission_rule_matches(rule: &store::PermissionRule, tool: &str, input: &Val
         .or_else(|| input.get("path"))
         .and_then(Value::as_str)
     {
-        return path == content || path.ends_with(content);
+        let normalize = |text: &str| text.replace('\\', "/");
+        let path = normalize(path);
+        let content = normalize(content);
+        if path == content {
+            return true;
+        }
+        // A relative rule only covers files under it, not another path whose
+        // tail merely happens to spell the same characters.
+        return path
+            .strip_suffix(&content)
+            .is_some_and(|prefix| prefix.ends_with('/'));
     }
     false
 }
@@ -6700,6 +7291,50 @@ fn materialize_attachments(
     result
 }
 
+const TRUNCATED_MARKER: &str = "\n… (truncated)";
+
+/// Appends one streamed chunk to the reply (or thinking), enforcing the reply
+/// cap from the `maxOutputKb` setting. Returns the text actually appended
+/// (possibly with a truncation marker) so the page's delta matches.
+fn append_reply_chunk(message: &mut Message, kind: &str, text: &str, max: usize) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let used = if kind == "text" {
+        message.text.len()
+    } else {
+        message.thinking.len()
+    };
+    if used >= max {
+        return String::new();
+    }
+    let remaining = max - used;
+    let mut cut = text.len().min(remaining);
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut chunk = text[..cut].to_owned();
+    let hit_limit = cut < text.len() || used + cut >= max;
+    let has_marker = if kind == "text" {
+        message.text.ends_with(TRUNCATED_MARKER)
+    } else {
+        message.thinking.ends_with(TRUNCATED_MARKER)
+    };
+    if hit_limit && !has_marker {
+        chunk.push_str(TRUNCATED_MARKER);
+    }
+    if chunk.is_empty() {
+        return chunk;
+    }
+    if kind == "text" {
+        message.text.push_str(&chunk);
+    } else {
+        message.thinking.push_str(&chunk);
+    }
+    push_segment(&mut message.segments, kind, &chunk);
+    chunk
+}
+
 fn push_segment(segments: &mut Vec<store::Segment>, kind: &str, text: &str) {
     if text.is_empty() {
         return;
@@ -6864,11 +7499,11 @@ fn accumulate_usage(
             ttft_ms: 0,
         };
     } else {
-        totals.input += usage.input;
-        totals.output += usage.output;
-        totals.cache_read += usage.cache_read;
-        totals.cache_write += usage.cache_write;
-        totals.reasoning += usage.reasoning;
+        totals.input = totals.input.saturating_add(usage.input);
+        totals.output = totals.output.saturating_add(usage.output);
+        totals.cache_read = totals.cache_read.saturating_add(usage.cache_read);
+        totals.cache_write = totals.cache_write.saturating_add(usage.cache_write);
+        totals.reasoning = totals.reasoning.saturating_add(usage.reasoning);
         if usage.prompt > 0 {
             totals.prompt = usage.prompt;
         }
@@ -7437,8 +8072,13 @@ mod tests {
         chat.messages
             .push(Message::user("u2".into(), "second".into()));
         let prompt = resolve_prompt(&chat, "a1", false);
-        assert!(prompt.contains("user: first"));
-        assert!(prompt.contains("user: second"));
+        assert_eq!(prompt, "user: first\n\nuser: second");
+        // The current message appears exactly once, and in chronological order.
+        assert_eq!(prompt.matches("user: second").count(), 1);
+        // A single-message conversation is just that message, not a duplicate.
+        let mut single = Chat::new("c2".into(), "opencode", "ask");
+        single.messages.push(Message::user("u1".into(), "only".into()));
+        assert_eq!(resolve_prompt(&single, "a1", false), "only");
     }
 
     #[test]
@@ -8094,6 +8734,7 @@ mod provider_tests {
             old_string: Some("b".into()),
             new_string: Some("B".into()),
             content: None,
+            creates: false,
         };
         let content = capture_change_content("/project/src/a.txt", &hints, "modified").expect("read");
         assert_eq!(content.after.as_deref(), Some("a B c\n"));
@@ -8104,7 +8745,69 @@ mod provider_tests {
     }
 
     #[test]
-    fn a_new_file_has_no_before_but_can_still_be_compared_and_reverted() {
+    fn an_ambiguous_edit_pair_does_not_guess_a_pre_image() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        // After Edit(old="false", new="true") both lines are true. Replacing
+        // the first occurrence of "true" would corrupt FEATURE_A instead of
+        // undoing the agent's edit, so no pre-image is guessed.
+        mock.add_file(
+            "src/features.rs",
+            "const FEATURE_A: bool = true;\nconst FEATURE_B: bool = true;\n",
+        );
+        let hints = EditHints {
+            old_string: Some("false".into()),
+            new_string: Some("true".into()),
+            content: None,
+            creates: false,
+        };
+        let content =
+            capture_change_content("/project/src/features.rs", &hints, "modified").expect("read");
+        assert_eq!(
+            content.after.as_deref(),
+            Some("const FEATURE_A: bool = true;\nconst FEATURE_B: bool = true;\n")
+        );
+        assert_eq!(content.before, None, "ambiguous anchors must not be guessed");
+        let (can_diff, can_revert) = change_flags(Some(&content));
+        assert!(can_diff, "compare still works against the captured after");
+        assert!(!can_revert, "revert is disabled without a trustworthy pre-image");
+    }
+
+    #[test]
+    fn repeated_edits_keep_the_first_pre_image_and_latest_after() {
+        let first = ChangeContent {
+            before: Some("alpha beta\n".into()),
+            after: Some("ALPHA beta\n".into()),
+        };
+        let second = ChangeContent {
+            before: Some("ALPHA beta\n".into()),
+            after: Some("ALPHA BETA\n".into()),
+        };
+        let merged = merge_change_content(Some(&first), true, second);
+        assert_eq!(merged.before.as_deref(), Some("alpha beta\n"));
+        assert_eq!(merged.after.as_deref(), Some("ALPHA BETA\n"));
+        // A second edit never promotes an existing modified change to added.
+        let obs = ChangeObservation {
+            path: "/project/a.txt".into(),
+            hints: EditHints::default(),
+            existed: Some(false),
+            text: None,
+            had_prior_change: true,
+            status: "added".into(),
+        };
+        let settled = settle_change_content(
+            &obs,
+            Some(&first),
+            Some("ALPHA BETA\n".into()),
+        )
+        .expect("settled");
+        assert_eq!(settled.before.as_deref(), Some("alpha beta\n"));
+        assert_eq!(settled.after.as_deref(), Some("ALPHA BETA\n"));
+    }
+
+    #[test]
+    fn a_new_file_has_no_before_and_cannot_be_reverted() {
         use openidea_plugin::mock::MockHost;
         let mock = MockHost::install();
         mock.set_project_root(Some("/project"));
@@ -8114,14 +8817,37 @@ mod provider_tests {
             old_string: None,
             new_string: None,
             content: Some("fresh\n".into()),
+            creates: true,
         };
         let content = capture_change_content("/project/src/new.txt", &hints, "added").expect("read");
         assert_eq!(content.after.as_deref(), Some("fresh\n"));
         assert_eq!(content.before, None);
         let (can_diff, can_revert) = change_flags(Some(&content));
-        // Revert of an added file is a delete, which needs no pre-image, so the
-        // flag is on even though "before" is None.
-        assert!(can_diff && can_revert);
+        // The file can be compared/opened, but the plugin API has no delete
+        // call, so revert is not offered for a new file.
+        assert!(can_diff);
+        assert!(!can_revert);
+    }
+
+    #[test]
+    fn a_write_tool_is_not_added_unless_the_file_was_absent() {
+        let (change, hints) =
+            change_of_call("Write", r#"{"file_path":"a.rs","content":"new"}"#).expect("write");
+        assert_eq!(change.status, "modified", "the tool name alone must not mark a file added");
+        assert!(hints.creates);
+        // An observation that saw an existing file and a later different text
+        // recovers that text as the pre-image for a whole-file write.
+        let obs = ChangeObservation {
+            path: "/project/a.rs".into(),
+            hints: hints.clone(),
+            existed: Some(true),
+            text: Some("old".into()),
+            had_prior_change: false,
+            status: "modified".into(),
+        };
+        let settled = settle_change_content(&obs, None, Some("new".into())).expect("settled");
+        assert_eq!(settled.before.as_deref(), Some("old"));
+        assert_eq!(settled.after.as_deref(), Some("new"));
     }
 
     #[test]
@@ -8148,6 +8874,27 @@ mod provider_tests {
         assert_eq!(now, "before\n");
         // And the ledger entry is gone, so a second revert would not reuse it.
         assert!(!gui.change_content.contains_key(&change_key("msg-1", "/project/src/a.txt")));
+    }
+
+    #[test]
+    fn revert_refuses_to_overwrite_newer_edits() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_file("src/a.txt", "user edit\n");
+        let mut gui = AgentGui::default();
+        gui.change_content.insert(
+            change_key("msg-1", "/project/src/a.txt"),
+            ChangeContent { before: Some("before\n".into()), after: Some("after\n".into()) },
+        );
+        let result = gui.revert_one("", "msg-1", "/project/src/a.txt", "modified");
+        assert!(result.is_err(), "a conflict must refuse the overwrite");
+        let now = host::project_of("/project/src/a.txt")
+            .unwrap()
+            .read_file("/project/src/a.txt")
+            .unwrap();
+        assert_eq!(now, "user edit\n", "the user's newer text is kept");
+        assert!(gui.change_content.contains_key(&change_key("msg-1", "/project/src/a.txt")));
     }
 
     #[test]
@@ -8202,14 +8949,13 @@ mod provider_tests {
     }
 
     #[test]
-    fn reverting_a_whole_turn_restores_every_file_and_deletes_a_new_one() {
+    fn reverting_a_whole_turn_restores_a_modified_file_and_leaves_a_new_one() {
         use openidea_plugin::mock::MockHost;
-        // `process:node` is not among the mock's default grants, and deleting a
-        // reverted new file goes through it.
+        // No `process:node` grant is needed or declared: a new file is not
+        // deleted through an undeclared capability.
         let mock = MockHost::install().with_capabilities(&[
             "project.read",
             "project.write",
-            "process:node",
             "storage",
             "secrets",
             "editor.read",
@@ -8227,19 +8973,6 @@ mod provider_tests {
             change_key("msg-1", "/project/src/new.txt"),
             ChangeContent { before: None, after: Some("created\n".into()) },
         );
-        // The plugin API has no delete call: a reverted new file is removed by
-        // an approved `node -e` unlink. The mock answers that process, so the
-        // whole batch runs here instead of stopping on the delete.
-        let removed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let seen = removed.clone();
-        mock.on_process("node", move |args, _| {
-            seen.borrow_mut().push(args.to_vec());
-            Ok(openidea_plugin::ProcessOutput {
-                status: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        });
         gui.handle_message(
             &mock.invocation(),
             &json!({
@@ -8254,12 +8987,11 @@ mod provider_tests {
         );
         let project = host::project_of("/project/src/a.txt").unwrap();
         assert_eq!(project.read_file("/project/src/a.txt").unwrap(), "before\n");
-        // The created file was handed to node's unlink, and both ledger entries
-        // are gone.
-        let runs = removed.borrow();
-        assert_eq!(runs.len(), 1);
-        assert!(runs[0].join(" ").contains("src/new.txt"));
-        assert!(gui.change_content.is_empty());
+        // The created file is left untouched; only the modified file's entry is
+        // cleared, and the new file's entry stays so its compare still works.
+        assert_eq!(project.read_file("/project/src/new.txt").unwrap(), "created\n");
+        assert!(!gui.change_content.contains_key(&change_key("msg-1", "/project/src/a.txt")));
+        assert!(gui.change_content.contains_key(&change_key("msg-1", "/project/src/new.txt")));
     }
 
     #[test]
@@ -8281,6 +9013,10 @@ mod provider_tests {
         assert_eq!(hints.new_string.as_deref(), Some("new"));
         // A plain command names no path and is not a change.
         assert!(change_of_call("Bash", r#"{"command":"ls"}"#).is_none());
+        // A write tool is only a creation hint; status starts as modified.
+        let (write, _) = change_of_call("Write", r#"{"file_path":"new.rs","content":"x"}"#)
+            .expect("write is a change");
+        assert_eq!(write.status, "modified");
     }
 
     #[test]
@@ -8565,6 +9301,73 @@ mod provider_tests {
                 "{agent} passes the instruction through --append-system-prompt"
             );
         }
+    }
+
+    fn detection_cache(probes: &[(&str, bool)]) -> store::DetectionCache {
+        store::DetectionCache {
+            at: now(),
+            agents: probes
+                .iter()
+                .map(|(id, installed)| store::AgentProbe {
+                    id: (*id).to_owned(),
+                    installed: *installed,
+                    version: installed.then(|| "1.0.0".into()),
+                    models: Vec::new(),
+                    program: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_fresh_project_selects_the_first_installed_agent() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        mock.set_project_root(Some("/project"));
+        // dsh is absent; codex is the first installed CLI in registry order.
+        store::save_detection(&detection_cache(&[("dsh", false), ("codex", true)]));
+        let mut gui = AgentGui::default();
+        gui.handle_message(&mock.invocation(), r#"{"op":"ready"}"#);
+        let snapshot: Value =
+            serde_json::from_str(&mock.view_messages().last().expect("snapshot").1).unwrap();
+        assert_eq!(snapshot["agent"], json!("codex"));
+        assert_eq!(snapshot["chat"]["agent"], json!("codex"));
+    }
+
+    #[test]
+    fn a_fresh_project_with_no_installed_agent_selects_none() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        mock.set_project_root(Some("/project"));
+        store::save_detection(&detection_cache(&[("claude", false), ("dsh", false)]));
+        let mut gui = AgentGui::default();
+        gui.handle_message(&mock.invocation(), r#"{"op":"ready"}"#);
+        let snapshot: Value =
+            serde_json::from_str(&mock.view_messages().last().expect("snapshot").1).unwrap();
+        assert_eq!(snapshot["agent"], json!(""));
+        assert_eq!(snapshot["chat"]["agent"], json!(""));
+    }
+
+    #[test]
+    fn an_uninstalled_stored_agent_is_replaced_by_the_first_installed_one() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        mock.set_project_root(Some("/project"));
+        // A state written by an older version defaulted to dsh even when dsh
+        // was never installed; opening it now picks an installed CLI instead.
+        let mut state = store::ProjectState::default();
+        state.agent = "dsh".into();
+        store::save_state("/project", &state).unwrap();
+        store::save_detection(&detection_cache(&[
+            ("dsh", false),
+            ("claude", true),
+            ("codex", true),
+        ]));
+        let mut gui = AgentGui::default();
+        gui.handle_message(&mock.invocation(), r#"{"op":"ready"}"#);
+        let snapshot: Value =
+            serde_json::from_str(&mock.view_messages().last().expect("snapshot").1).unwrap();
+        assert_eq!(snapshot["agent"], json!("claude"));
     }
 
 }

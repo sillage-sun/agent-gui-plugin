@@ -26,6 +26,9 @@ function keyHandler(event) {
   if (!open) return;
   if (event.key === "Escape") {
     event.preventDefault();
+    // Stop the event before the app's bubble-phase Escape handler can also
+    // close the settings/history page behind this modal.
+    event.stopPropagation();
     open.close(open.cancelValue);
   }
 }
@@ -34,7 +37,22 @@ function keyHandler(event) {
  * Builds the modal shell shared by both helpers. `onConfirm(nextClose)` gets
  * the field's current value (undefined for a plain confirmation).
  */
-function show({ title, body, confirmLabel, cancelLabel, danger, field, warning, code, note, onCopy }) {
+function show({
+  title,
+  body,
+  confirmLabel,
+  cancelLabel,
+  danger,
+  field,
+  warning,
+  code,
+  note,
+  onCopy,
+  copyLabel,
+  wide,
+  fileLabel,
+  fileAccept,
+}) {
   if (open) open.close(open.cancelValue);
 
   return new Promise((resolve) => {
@@ -42,7 +60,7 @@ function show({ title, body, confirmLabel, cancelLabel, danger, field, warning, 
     overlay.className = "dialog-overlay";
 
     const box = document.createElement("div");
-    box.className = `dialog${danger ? " danger" : ""}`;
+    box.className = `dialog${danger ? " danger" : ""}${wide ? " wide" : ""}`;
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
 
@@ -79,7 +97,7 @@ function show({ title, body, confirmLabel, cancelLabel, danger, field, warning, 
         const copy = document.createElement("button");
         copy.type = "button";
         copy.className = "dialog-btn dialog-copy";
-        copy.textContent = t("agent.copyCommand");
+        copy.textContent = copyLabel || t("agent.copyCommand");
         copy.addEventListener("click", async () => {
           const ok = await onCopy(code);
           if (!ok) return;
@@ -87,7 +105,7 @@ function show({ title, body, confirmLabel, cancelLabel, danger, field, warning, 
           copy.disabled = true;
           setTimeout(() => {
             if (!copy.isConnected) return;
-            copy.textContent = t("agent.copyCommand");
+            copy.textContent = copyLabel || t("agent.copyCommand");
             copy.disabled = false;
           }, 1200);
         });
@@ -104,13 +122,64 @@ function show({ title, body, confirmLabel, cancelLabel, danger, field, warning, 
 
     let input = null;
     if (field) {
-      input = document.createElement("input");
-      input.className = "dialog-input";
-      input.type = "text";
+      if (field.multiline) {
+        input = document.createElement("textarea");
+        input.className = "dialog-input dialog-textarea";
+        input.rows = 10;
+        input.spellcheck = false;
+      } else {
+        input = document.createElement("input");
+        input.className = "dialog-input";
+        input.type = "text";
+      }
       input.value = field.value || "";
       if (field.placeholder) input.placeholder = field.placeholder;
       input.spellcheck = false;
       box.appendChild(input);
+
+      // An optional file picker beside the text field: choosing a file fills
+      // the field, so the user can still inspect or edit its contents before
+      // confirming. Dropping a file onto a textarea does the same (a
+      // sandboxed page has no download path, but drag-and-drop works).
+      if (fileLabel && fileAccept) {
+        const row = document.createElement("div");
+        row.className = "dialog-file-row";
+        const picker = document.createElement("input");
+        picker.type = "file";
+        picker.accept = fileAccept;
+        picker.hidden = true;
+        const choose = document.createElement("button");
+        choose.type = "button";
+        choose.className = "dialog-btn";
+        choose.textContent = fileLabel;
+        const loadFile = (file) => {
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            input.value = String(reader.result || "");
+            input.classList.remove("invalid");
+            input.focus();
+          };
+          reader.onerror = () => input.classList.add("invalid");
+          reader.readAsText(file);
+        };
+        choose.addEventListener("click", () => picker.click());
+        picker.addEventListener("change", () => loadFile(picker.files?.[0]));
+        if (field.multiline) {
+          input.addEventListener("dragover", (event) => {
+            event.preventDefault();
+            input.classList.add("dragging");
+          });
+          input.addEventListener("dragleave", () => input.classList.remove("dragging"));
+          input.addEventListener("drop", (event) => {
+            event.preventDefault();
+            input.classList.remove("dragging");
+            loadFile(event.dataTransfer?.files?.[0]);
+          });
+        }
+        row.append(choose, picker);
+        box.appendChild(row);
+      }
     }
 
     const actions = document.createElement("div");
@@ -163,19 +232,21 @@ function show({ title, body, confirmLabel, cancelLabel, danger, field, warning, 
       if (event.target === overlay) close(cancelValue);
     });
     if (input) {
-      input.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          accept.click();
-        }
-      });
+      if (!field.multiline) {
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            accept.click();
+          }
+        });
+      }
       input.addEventListener("input", () => input.classList.remove("invalid"));
     }
 
     overlay.appendChild(box);
     document.body.appendChild(overlay);
     (input || accept).focus();
-    if (input) input.select();
+    if (input && !field.multiline) input.select();
   });
 }
 
@@ -213,5 +284,29 @@ export function codeDialog(options) {
     code: options.code || "",
     note: options.note || "",
     onCopy: options.onCopy,
+    copyLabel: options.copyLabel,
+    wide: options.wide,
+  });
+}
+
+/** A multi-line text dialog: resolves the trimmed text, or `null` on cancel.
+ * With `fileLabel`/`fileAccept` it also offers a file picker (and drag-drop)
+ * that fills the textarea, which is how configuration import reads its JSON. */
+export function textDialog(options) {
+  return show({
+    title: options.title || "",
+    body: options.body || "",
+    confirmLabel: options.confirm,
+    cancelLabel: options.cancel,
+    warning: options.warning || "",
+    note: options.note || "",
+    wide: true,
+    field: {
+      value: options.value || "",
+      placeholder: options.placeholder,
+      multiline: true,
+    },
+    fileLabel: options.fileLabel,
+    fileAccept: options.fileAccept,
   });
 }

@@ -503,6 +503,7 @@ pub fn on_tool_result(
     let is_error = status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed");
     if !call_id.is_empty() {
         if let Some(task_id) = parse_created_task_id(output)
+            && !todos.iter().any(|todo| todo.id == task_id)
             && let Some(todo) = todos.iter_mut().find(|todo| todo.id == call_id)
             && todo.id != task_id
         {
@@ -566,7 +567,8 @@ pub fn on_subagent_update(
 ) -> bool {
     let status = match update.status.trim().to_ascii_lowercase().as_str() {
         "completed" | "complete" | "done" | "success" | "idle" => "completed",
-        "error" | "errored" | "failed" | "fail" | "interrupted" | "shutdown" | "stopped" | "declined" => "error",
+        "error" | "errored" | "failed" | "fail" | "interrupted" | "shutdown" | "stopped"
+        | "declined" | "cancelled" | "canceled" | "aborted" => "error",
         _ => "running",
     };
     let position = subagents.iter().position(|row| {
@@ -583,7 +585,14 @@ pub fn on_subagent_update(
             if !update.agent_id.is_empty() && row.agent_id.is_empty() {
                 row.agent_id = update.agent_id.clone();
             }
-            row.status = status.to_owned();
+            // A late progress/updated event must not flip a settled row back
+            // to running, and an error stays an error when a stale completion
+            // arrives after it.
+            let keep_terminal = (status == "running" && row.status != "running")
+                || (row.status == "error" && status == "completed");
+            if !keep_terminal {
+                row.status = status.to_owned();
+            }
             if let Some(summary) = update.summary.as_ref().filter(|text| !text.trim().is_empty()) {
                 row.result = compact_result(summary);
             }

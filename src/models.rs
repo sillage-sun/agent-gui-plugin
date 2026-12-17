@@ -89,17 +89,62 @@ pub fn preset(model: &str) -> Option<Preset> {
     None
 }
 
+/// Splits a configured base URL into the part paths are appended to and an
+/// optional query string. Fragments are dropped; a query is kept aside so a
+/// suffix is inserted before it instead of being glued onto the query text.
+pub(crate) fn split_base_url(base_url: &str) -> Result<(String, Option<String>), String> {
+    let base = base_url.trim();
+    if base.is_empty() {
+        return Err("the API base URL is empty".into());
+    }
+    let lower = base.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return Err("the API base URL must start with https:// or http://".into());
+    };
+    let rest = &base[scheme_len..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err("the API base URL must include a host".into());
+    }
+    let tail = &rest[authority_end..];
+    let without_fragment = tail.split('#').next().unwrap_or("");
+    let (path, query) = match without_fragment.find('?') {
+        Some(index) => (
+            &without_fragment[..index],
+            Some(without_fragment[index + 1..].trim()),
+        ),
+        None => (without_fragment, None),
+    };
+    let path = path.trim_end_matches('/');
+    let query = query.filter(|q| !q.is_empty()).map(str::to_owned);
+    Ok((format!("{}{}{}", &base[..scheme_len], authority, path), query))
+}
+
+fn with_query(url: String, query: Option<&str>, extra: Option<&str>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(query) = query.filter(|q| !q.is_empty()) {
+        parts.push(query);
+    }
+    if let Some(extra) = extra.filter(|q| !q.is_empty()) {
+        parts.push(extra);
+    }
+    if parts.is_empty() {
+        url
+    } else {
+        format!("{url}?{}", parts.join("&"))
+    }
+}
+
 /// The endpoint that lists a provider's models, based on its API dialect and
 /// the base URL the user entered. A base URL may already include the version
 /// prefix (`…/v1`), in which case only `/models` is appended.
 pub fn models_url(format: &str, base_url: &str) -> Result<String, String> {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("the API base URL is empty".into());
-    }
-    if !base.starts_with("https://") && !base.starts_with("http://") {
-        return Err("the API base URL must start with https:// or http://".into());
-    }
+    let (base, query) = split_base_url(base_url)?;
     let suffix = match format {
         "anthropic-messages" => {
             if base.ends_with("/v1") {
@@ -124,24 +169,33 @@ pub fn models_url(format: &str, base_url: &str) -> Result<String, String> {
             }
         }
     };
-    Ok(format!("{base}{suffix}"))
+    Ok(with_query(format!("{base}{suffix}"), query.as_deref(), None))
 }
 
 /// The request headers one dialect needs for its model list.
 pub fn auth_headers(format: &str, key: &str) -> Vec<(String, String)> {
     let mut headers = Vec::new();
-    if key.is_empty() {
-        return headers;
-    }
+    let key = key.trim();
+    // A header value cannot carry CR/LF; dropping an unusable key is safer than
+    // handing the host a malformed header.
+    let key = if key.contains(['\r', '\n']) { "" } else { key };
     match format {
         "anthropic-messages" => {
-            headers.push(("x-api-key".into(), key.to_owned()));
+            if !key.is_empty() {
+                headers.push(("x-api-key".into(), key.to_owned()));
+            }
             headers.push(("anthropic-version".into(), "2023-06-01".into()));
         }
         "google-generative-ai" | "google-interactions" => {
-            headers.push(("x-goog-api-key".into(), key.to_owned()));
+            if !key.is_empty() {
+                headers.push(("x-goog-api-key".into(), key.to_owned()));
+            }
         }
-        _ => headers.push(("Authorization".into(), format!("Bearer {key}"))),
+        _ => {
+            if !key.is_empty() {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            }
+        }
     }
     headers
 }
@@ -258,12 +312,28 @@ pub fn clean_commit_message(raw: &str) -> String {
     lines.join("\n").trim().to_owned()
 }
 
-fn api_url(base: &str, version: &str, suffix: &str) -> String {
-    if base.ends_with("/v1") || base.ends_with("/v1beta") {
+fn api_url(base: &str, query: Option<&str>, version: &str, suffix: &str) -> String {
+    let path = if base.ends_with("/v1") || base.ends_with("/v1beta") {
         format!("{base}{suffix}")
     } else {
         format!("{base}/{version}{suffix}")
+    };
+    with_query(path, query, None)
+}
+
+/// Percent-encodes one URL path segment. A model id comes from the provider's
+/// model list or a typed-in value, so `/`, `?`, `#` and `..` must not change
+/// the request path or query.
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
     }
+    out
 }
 
 /// Builds the auxiliary title request for one API dialect. Returns an error
@@ -277,19 +347,13 @@ pub fn title_request(
     system: &str,
     input: &str,
 ) -> Result<openidea_plugin::HttpRequest, String> {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("the API base URL is empty".into());
-    }
-    if !base.starts_with("https://") && !base.starts_with("http://") {
-        return Err("the API base URL must start with https:// or http://".into());
-    }
+    let (base, query) = split_base_url(base_url)?;
     if model.trim().is_empty() {
         return Err("the title request needs a model id".into());
     }
     let (url, body) = match format {
         "openai-chat-completions" => (
-            api_url(base, "v1", "/chat/completions"),
+            api_url(&base, query.as_deref(), "v1", "/chat/completions"),
             serde_json::json!({
                 "model": model,
                 "messages": [
@@ -301,7 +365,7 @@ pub fn title_request(
             }),
         ),
         "openai-responses" => (
-            api_url(base, "v1", "/responses"),
+            api_url(&base, query.as_deref(), "v1", "/responses"),
             serde_json::json!({
                 "model": model,
                 "instructions": system,
@@ -311,7 +375,7 @@ pub fn title_request(
             }),
         ),
         "anthropic-messages" => (
-            api_url(base, "v1", "/messages"),
+            api_url(&base, query.as_deref(), "v1", "/messages"),
             serde_json::json!({
                 "model": model,
                 "max_tokens": TITLE_MAX_OUTPUT_TOKENS,
@@ -321,10 +385,20 @@ pub fn title_request(
             }),
         ),
         "google-generative-ai" => {
-            let model = model.strip_prefix("models/").unwrap_or(model);
-            let url = format!(
-                "{}:streamGenerateContent?alt=sse",
-                api_url(base, "v1beta", &format!("/models/{model}"))
+            let model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+            if model.is_empty() {
+                return Err("the title request needs a model id".into());
+            }
+            let model = encode_path_segment(model);
+            let path = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{base}/models/{model}")
+            } else {
+                format!("{base}/v1beta/models/{model}")
+            };
+            let url = with_query(
+                format!("{path}:streamGenerateContent"),
+                query.as_deref(),
+                Some("alt=sse"),
             );
             (
                 url,
@@ -356,6 +430,14 @@ fn text_parts(value: Option<&Value>) -> String {
             parts
                 .iter()
                 .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter(|part| {
+                    let kind = part
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    !kind.contains("reasoning") && kind != "summary_text"
+                })
                 .filter_map(|part| {
                     part.get("text")
                         .and_then(Value::as_str)
@@ -384,7 +466,7 @@ fn openai_content(value: &Value) -> String {
 }
 
 fn response_text(format: &str, value: &Value) -> Result<String, String> {
-    if let Some(error) = value.get("error") {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -412,6 +494,13 @@ fn response_text(format: &str, value: &Value) -> Result<String, String> {
                     .map(|items| {
                         items
                             .iter()
+                            // Reasoning items can carry summary text beside the
+                            // answer; only the assistant message item is a title.
+                            .filter(|item| {
+                                item.get("type")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|kind| kind == "message")
+                            })
                             .map(|item| text_parts(item.get("content")))
                             .collect::<Vec<_>>()
                             .join("")
@@ -467,7 +556,7 @@ pub fn parse_title_stream(format: &str, body: &str) -> Result<String, String> {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             continue;
         };
-        if let Some(error) = value.get("error") {
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
@@ -503,10 +592,6 @@ pub fn parse_title_stream(format: &str, body: &str) -> Result<String, String> {
                 } else if kind == "response.completed" {
                     if let Some(response) = value.get("response") {
                         completed_text = response_text(format, response).ok();
-                    }
-                } else if kind.contains("text") {
-                    if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                        text.push_str(delta);
                     }
                 }
             }
@@ -559,11 +644,9 @@ pub fn parse_title_stream(format: &str, body: &str) -> Result<String, String> {
 pub fn parse_model_list(body: &str) -> Result<Vec<ProviderModel>, String> {
     let value: Value =
         serde_json::from_str(body).map_err(|_| "the response is not JSON".to_owned())?;
-    let items = value
-        .get("data")
-        .or_else(|| value.get("models"))
-        .or_else(|| value.get("result"))
-        .and_then(Value::as_array)
+    let items = ["data", "models", "result"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_array))
         .or_else(|| value.as_array())
         .ok_or_else(|| "the response has no model list".to_owned())?;
     let mut models: Vec<ProviderModel> = Vec::new();
@@ -949,5 +1032,54 @@ mod tests {
             .is_err()
         );
         assert_eq!(parse_title_stream("openai-chat-completions", "data: [DONE]\n").unwrap(), "");
+    }
+
+    #[test]
+    fn base_url_queries_are_kept_after_the_joined_path() {
+        assert_eq!(
+            models_url(
+                "openai-chat-completions",
+                "https://host.example/v1?api-version=1"
+            )
+            .unwrap(),
+            "https://host.example/v1/models?api-version=1"
+        );
+        assert!(models_url("openai-chat-completions", "https://").is_err());
+        let req = title_request(
+            "google-generative-ai",
+            "https://host.example/v1beta?key=1",
+            "k",
+            "models/gemini?x=1",
+            "s",
+            "i",
+        )
+        .unwrap();
+        assert!(req.url.contains("models/gemini%3Fx%3D1:streamGenerateContent"));
+        assert!(req.url.contains("?key=1&alt=sse"), "{}", req.url);
+    }
+
+    #[test]
+    fn null_fields_and_reasoning_events_do_not_break_titles() {
+        assert_eq!(
+            parse_title_response(
+                "openai-responses",
+                r#"{"error":null,"output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"secret thoughts"}]},{"type":"message","content":[{"type":"output_text","text":"Real title"}]}]}"#
+            )
+            .unwrap(),
+            "Real title"
+        );
+        assert_eq!(
+            parse_title_stream(
+                "openai-responses",
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"think\"}\n\n                 data: {\"type\":\"response.output_text.delta\",\"delta\":\"Title\"}\n\n"
+            )
+            .unwrap(),
+            "Title"
+        );
+        let models = parse_model_list(r#"{"data":null,"models":[{"name":"models/gemini-2.5-pro"}]}"#).unwrap();
+        assert_eq!(models[0].name, "gemini-2.5-pro");
+        let headers = auth_headers("anthropic-messages", "");
+        assert!(headers.iter().any(|(name, value)| name == "anthropic-version" && value == "2023-06-01"));
+        assert!(!auth_headers("openai-chat-completions", "sk\r\nbad").iter().any(|(name, _)| name == "Authorization"));
     }
 }

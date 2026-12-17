@@ -44,8 +44,8 @@
 import { escapeHtml, MarkdownView, renderMarkdownInto, setProjectRoot } from "./markdown.js";
 import { applyTranslations, getLocale, setLocale, t } from "./i18n.js";
 import { agentIcon } from "./icons.js";
-import { codeDialog, confirmDialog, promptDialog } from "./dialog.js";
-import { patchList } from "./core/list.js";
+import { codeDialog, confirmDialog, promptDialog, textDialog } from "./dialog.js";
+import { patchList, resetList } from "./core/list.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -98,13 +98,18 @@ const els = {
   navAgents: $("nav-agents"),
   navProviders: $("nav-providers"),
   navCommit: $("nav-commit"),
+  navConfig: $("nav-config"),
   navSystem: $("nav-system"),
   navAbout: $("nav-about"),
   paneAgents: $("pane-agents"),
   paneProviders: $("pane-providers"),
   paneCommit: $("pane-commit"),
+  paneConfig: $("pane-config"),
   paneSystem: $("pane-system"),
   paneAbout: $("pane-about"),
+  configExport: $("config-export"),
+  configImport: $("config-import"),
+  configSummary: $("config-summary"),
   systemAgentList: $("system-agent-list"),
   commitAgentPicker: $("commit-agent-picker"),
   commitProviderPicker: $("commit-provider-picker"),
@@ -173,7 +178,7 @@ const state = {
   /** The chat list selection: the chat the *shown* tab is showing. */
   activeChatId: null,
   /** Defaults applied to a new tab: last agent, permission and thinking. */
-  agent: "dsh",
+  agent: "",
   permission: "workspace-write",
   model: "",
   thinking: "medium",
@@ -226,6 +231,7 @@ const state = {
   commitConfig: { agent: "", provider: "", model: "", prompt: "" },
   /** The provider id whose models are being fetched, if any. */
   fetchingModels: null,
+  fetchModelsRequest: 0,
   /** Bumped whenever the provider edit form is opened or closed, so a late
    * fetch reply can tell the form it belongs to is still the current one. */
   providerFormToken: 0,
@@ -636,6 +642,7 @@ function messageSignature(message) {
     message.thinkingMs || 0,
     message.thinkingOpen === undefined ? "u" : message.thinkingOpen ? "1" : "0",
     message.workOpen === undefined ? "u" : message.workOpen ? "1" : "0",
+    state.locale || "",
   ].join("|");
 }
 
@@ -648,8 +655,16 @@ function renderEmptyState(pane) {
   pane.empty.hidden = !isEmpty;
   if (!isEmpty) return;
   const id = pane.agent || state.agent;
-  const info = agentInfo(id);
-  const label = info?.label || agentLabel(id);
+  const info = id ? agentInfo(id) : null;
+  // No agent selected (nothing installed yet): show neither an icon nor a name.
+  if (!id || !info) {
+    pane.emptyAgentSignature = "";
+    pane.emptyIcon.innerHTML = "";
+    pane.emptyName.textContent = "";
+    pane.empty.hidden = true;
+    return;
+  }
+  const label = info.label;
   const signature = `${id}|${label}`;
   if (pane.emptyAgentSignature === signature) return;
   pane.emptyAgentSignature = signature;
@@ -1094,6 +1109,7 @@ function updateMessageNode(message, node, force, pane, latest = true) {
   node.message = message;
   wrap.className = `msg ${message.role}${message.status === "error" ? " error" : ""}${node.editing ? " editing" : ""}`;
   wrap.dataset.id = message.id;
+  if (node.copy) node.copy.dataset.copyMessage = message.id;
   node.running = message.status === "streaming";
 
   // A user message just says "You"; a reply carries no author label at all —
@@ -2402,6 +2418,28 @@ function orderedAgents() {
   });
 }
 
+/** Picks the first installed agent when the project has no selection yet.
+ * Called after a snapshot or an agents update (a fresh install has no cached
+ * probe result at first, so the selection arrives with the probes). With no
+ * installed agent nothing is selected, and the page shows no agent icon/name. */
+function ensureDefaultAgent() {
+  if (state.agent) return false;
+  const first = orderedAgents().find((agent) => agent.installed && !agent.denied);
+  if (!first) return false;
+  state.agent = first.id;
+  for (const pane of panes) {
+    if (pane.agent) continue;
+    pane.agent = first.id;
+    pane.provider = state.providers[first.id] || "";
+    pane.apiFormat = state.apiFormats[first.id] || "";
+    pane.model = state.models[first.id] || "";
+    pane.emptyAgentSignature = "";
+    if (pane === shownPane) state.model = pane.model;
+  }
+  post({ op: "prefs", agent: first.id });
+  return true;
+}
+
 // ---------------------------------------------------------------- snapshot
 
 /** The chat's metadata without its transcript. A tab keeps `pane.messages` as
@@ -2423,6 +2461,10 @@ function resetForNewProject() {
   panes.length = 0;
   shownPane = null;
   tabSeq = 0;
+  // A new project starts without an agent until its snapshot/agent list says
+  // which one is installed; never carry the previous project's selection.
+  state.agent = "";
+  state.model = "";
   const pane = createPane("tab-0");
   panes.push(pane);
   shownPane = pane;
@@ -2492,7 +2534,7 @@ function applySnapshot(message) {
   state.project = message.project || "";
   setProjectRoot(state.project);
   state.chats = message.chats || [];
-  state.agent = message.agent || "dsh";
+  state.agent = message.agent || "";
   state.permission = message.permission || "workspace-write";
   // The stored thinking level, so the composer opens on the choice last made
   // rather than always on "medium".
@@ -2532,6 +2574,9 @@ function applySnapshot(message) {
   }
   state.providers = message.providers || {};
   state.apiFormats = message.apiFormats || {};
+  // First open (or a project whose selected agent is gone): take the first
+  // installed agent, or stay unselected when none is installed.
+  ensureDefaultAgent();
   // A tick on a chat that no longer exists (deleted here, or pruned by the
   // list's size limit) would keep the header's count and delete action alive
   // for nothing, so the set is narrowed to what the list still holds.
@@ -2602,7 +2647,7 @@ function applySnapshot(message) {
     resetLiveRate(target);
     target.liveStartedAt = target.runningMessageId ? Date.now() : 0;
     if (target === panes[0]) {
-      state.agent = message.agent || state.agent;
+      state.agent = message.agent || target.agent || state.agent;
       state.permission = message.permission || state.permission;
       state.model = message.chat?.model || state.models[state.agent] || "";
       state.thinking = message.chat?.thinking || state.thinking || "medium";
@@ -2708,14 +2753,15 @@ function syncControls(pane = shownPane) {
   // Agent picker: a button + menu, because a native <option> cannot draw an
   // icon. The button shows the icon alone — the name and version are what its
   // menu lists — and the tooltip names the agent in full for a quick read.
-  const current = agent || state.agents[0];
+  // With no agent selected (none installed) no agent icon or name is shown.
+  const current = agent;
   els.agentIcon.innerHTML = current ? agentIcon(current.id) : "";
   // The version lives in the tooltip, in full: the label is short, and a
   // prerelease suffix (dsh's `0.2.2-rc.5`) used to be cut off after the
   // first space.
   els.agentBtn.title = current
     ? `${current.label}${current.version ? ` — ${current.version}` : ""}`
-    : "";
+    : t("agent.noneSelected");
   if (state.agentMenuOpen) renderAgentMenu();
   renderEmptyState(pane);
 
@@ -3224,6 +3270,7 @@ function renderHistory(force = false) {
   }
   state.historyDirty = false;
   if (!state.chats.length) {
+    resetList(els.historyList);
     els.historyList.replaceChildren();
     const empty = document.createElement("div");
     empty.className = "history-empty";
@@ -3247,6 +3294,7 @@ function renderHistory(force = false) {
         chat.messages,
         chat.updated,
         chat.agent,
+        state.locale || "",
       ].join("|"),
     update: (item, chat) => paintHistoryRow(item, chat),
   });
@@ -3774,6 +3822,7 @@ function createDropdown({ triggerClass = "", id = "" } = {}) {
 
   function open() {
     if (disabled || !options.length) return;
+    if (openDropdown && openDropdown.trigger !== trigger) openDropdown.close();
     close();
     const element = document.createElement("div");
     element.className = "popover-menu row-menu-layer dropdown-menu";
@@ -4460,49 +4509,46 @@ function renderProviders() {
   }
   for (const provider of state.providerList) {
     const enabled = provider.enabled !== false;
-    // The same row shape as an agent: icon, name over one metadata line, and
-    // the actions at the right. A provider has no logo, so its icon is the
+    // Provider cards read top to bottom: icon + name, endpoint, supported
+    // protocols, then the actions. A provider has no logo, so its icon is the
     // endpoint glyph the configuration picker uses.
     const row = document.createElement("div");
     row.className = `setting-row provider-row${enabled ? "" : " current-off"}`;
+
+    const head = document.createElement("div");
+    head.className = "provider-row-head";
     const glyph = document.createElement("span");
     glyph.className = "setting-row-icon";
     glyph.innerHTML = ICONS.provider;
-    row.appendChild(glyph);
-
-    const main = document.createElement("div");
-    main.className = "setting-row-main";
-    const titleRow = document.createElement("div");
-    titleRow.className = "setting-row-title";
     const name = document.createElement("span");
     name.className = "setting-row-name";
     name.textContent = provider.name;
-    titleRow.appendChild(name);
-    const meta = document.createElement("div");
-    meta.className = "setting-row-meta provider-meta";
-    // Every dialect this endpoint serves, so a gateway marked for two shows
-    // both and the reason an agent can use it is visible. The endpoint and the
-    // saved-key state follow as separate facts, so a missing key is readable
-    // from the list without opening the form.
-    const addMeta = (text, className = "") => {
-      if (meta.childElementCount) meta.appendChild(span("meta-sep", "·"));
-      meta.appendChild(span(className, text));
-    };
-    addMeta(providerFormats(provider).map(formatLabel).join(" · "));
-    addMeta(provider.baseUrl || t("provider.noUrl"));
-    addMeta(
-      provider.hasKey ? t("provider.hasKey") : t("provider.noKey"),
-      `meta-key ${provider.hasKey ? "ok" : "missing"}`,
-    );
-    main.append(titleRow, meta);
-    row.appendChild(main);
-
+    const badges = document.createElement("span");
+    badges.className = "provider-row-badges";
+    const keyState = document.createElement("span");
+    keyState.className = `provider-key-state ${provider.hasKey ? "ok" : "missing"}`;
+    keyState.textContent = provider.hasKey ? t("provider.hasKey") : t("provider.noKey");
+    badges.appendChild(keyState);
     if (!enabled) {
       const badge = document.createElement("span");
       badge.className = "badge";
       badge.textContent = t("provider.disabled");
-      row.appendChild(badge);
+      badges.appendChild(badge);
     }
+    head.append(glyph, name, badges);
+    row.appendChild(head);
+
+    const url = document.createElement("div");
+    url.className = "provider-row-line provider-row-url";
+    url.textContent = provider.baseUrl || t("provider.noUrl");
+    url.title = url.textContent;
+    row.appendChild(url);
+
+    const formats = document.createElement("div");
+    formats.className = "provider-row-line provider-row-formats";
+    formats.textContent = providerFormats(provider).map(formatLabel).join(" · ");
+    formats.title = formats.textContent;
+    row.appendChild(formats);
 
     const actions = document.createElement("div");
     actions.className = "setting-row-actions";
@@ -4559,6 +4605,7 @@ function openProviderForm(provider) {
   // one (see `fetchProviderModels`).
   state.providerFormToken += 1;
   state.fetchModelsToken = 0;
+  state.fetchModelsRequest = 0;
   // The form is a secondary page in the content column: it replaces the section
   // on screen while the icon rail keeps its `providers` selection, so the way
   // back is visible (the rail's item stays lit, and the header has a back arrow).
@@ -4672,6 +4719,7 @@ function closeProviderForm({ restore = false } = {}) {
   // in whatever form is opened next.
   state.providerFormToken += 1;
   state.fetchModelsToken = 0;
+  state.fetchModelsRequest = 0;
   if (state.fetchModelsTimer) {
     clearTimeout(state.fetchModelsTimer);
     state.fetchModelsTimer = 0;
@@ -4828,7 +4876,6 @@ function buildModelRow(row) {
     item.classList.toggle("off", !row.enabled);
   });
   enabledLabel.appendChild(enabledBox);
-  item.appendChild(enabledLabel);
 
   const remove = document.createElement("button");
   remove.type = "button";
@@ -4841,7 +4888,11 @@ function buildModelRow(row) {
     if (index >= 0) state.editingModels.splice(index, 1);
     renderModelRows();
   });
-  item.appendChild(remove);
+
+  const actions = document.createElement("div");
+  actions.className = "model-actions";
+  actions.append(enabledLabel, remove);
+  item.appendChild(actions);
 
   // Reorder by dragging the handle onto another row (dropped before or after
   // it). The row owns the drop listeners; only the handle starts a drag.
@@ -4964,9 +5015,12 @@ function fetchProviderModels() {
   // still matches, so closing the form or opening another provider drops it.
   const token = state.providerFormToken;
   state.fetchModelsToken = token;
+  const requestId = `${token}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  state.fetchModelsRequest = requestId;
   state.fetchModelsTimer = setTimeout(() => {
     if (!state.fetchingModels || state.providerFormToken !== token) return;
     state.fetchingModels = null;
+    state.fetchModelsRequest = 0;
     els.providerFetch.disabled = false;
     els.providerFetch.textContent = t("provider.fetchModels");
     showProviderFetchError(t("provider.fetchTimeout"));
@@ -4974,6 +5028,7 @@ function fetchProviderModels() {
   post({
     op: "fetch-models",
     id: editingProvider?.id || "",
+    requestId,
     baseUrl: els.providerUrl.value.trim(),
     apiFormat: els.providerFormatPicker.value,
     apiKey: els.providerKey.value,
@@ -5053,6 +5108,7 @@ const SETTINGS_SECTIONS = [
   { id: "agents", nav: () => els.navAgents, pane: () => els.paneAgents, render: () => renderAgentList(true) },
   { id: "providers", nav: () => els.navProviders, pane: () => els.paneProviders, render: () => renderProviders() },
   { id: "commit", nav: () => els.navCommit, pane: () => els.paneCommit, render: () => renderCommitSettings() },
+  { id: "config", nav: () => els.navConfig, pane: () => els.paneConfig, render: () => renderConfigTransfer() },
   { id: "system", nav: () => els.navSystem, pane: () => els.paneSystem, render: () => renderSystemAgentSettings() },
   { id: "about", nav: () => els.navAbout, pane: () => els.paneAbout, render: () => renderAbout() },
 ];
@@ -5230,7 +5286,7 @@ function renderCommitSettings() {
   ];
   els.commitAgentPicker.setOptions(agentOptions, config.agent || "");
 
-  const effectiveAgent = els.commitAgentPicker.value || state.agent || "dsh";
+  const effectiveAgent = els.commitAgentPicker.value || state.agent || "";
   const providerOptions = [
     { value: "", text: t("commit.followAgentConfig") },
     ...providersFor(effectiveAgent).map((provider) => ({ value: provider.id, text: provider.name })),
@@ -5268,6 +5324,73 @@ function saveCommitSettings() {
     model: els.commitModelPicker.value || "",
     prompt: els.commitPrompt.value || "",
   });
+}
+
+/** Settings › Import & Export: moves the global configuration — every API
+ * provider with its models and saved keys, plus the commit-message settings —
+ * between installations. Export copies the JSON to the clipboard and shows it;
+ * import takes pasted JSON or a chosen file and lets the plugin validate and
+ * replace those configurations. */
+function renderConfigTransfer() {
+  if (!els.configSummary) return;
+  const providers = state.providerList || [];
+  const models = providers.reduce((total, provider) => total + (provider.models || []).length, 0);
+  els.configSummary.textContent = t("config.summary", { providers: providers.length, models });
+}
+
+function exportConfig() {
+  post({ op: "export-config" });
+}
+
+/** Shows the exported JSON (with a Copy button) and copies it right away, so
+ * the one click both saves it to the clipboard and gives it a visible place to
+ * select from when the clipboard is unavailable. */
+async function showExportedConfig(text) {
+  let providers = 0;
+  let models = 0;
+  try {
+    const doc = JSON.parse(text);
+    providers = Array.isArray(doc.providers) ? doc.providers.length : 0;
+    models = (doc.providers || []).reduce(
+      (total, provider) => total + (Array.isArray(provider.models) ? provider.models.length : 0),
+      0,
+    );
+  } catch {
+    // The plugin always sends valid JSON; an empty preview is enough if not.
+  }
+  const copied = await writeClipboard(text);
+  toast(
+    copied ? "info" : "warning",
+    copied
+      ? t("config.exportedCopied", { providers, models })
+      : t("config.exportedNotCopied"),
+  );
+  void codeDialog({
+    title: t("config.exportedTitle"),
+    body: t("config.exportedBody", { providers, models }),
+    warning: t("config.exportWarning"),
+    code: text,
+    confirm: t("dialog.close"),
+    copyLabel: t("msg.copy"),
+    wide: true,
+    onCopy: writeClipboard,
+  });
+}
+
+async function importConfig() {
+  const text = await textDialog({
+    title: t("config.importTitle"),
+    body: t("config.importBody"),
+    warning: t("config.importWarning"),
+    placeholder: t("config.importPlaceholder"),
+    confirm: t("config.importConfirm"),
+    cancel: t("dialog.cancel"),
+    fileLabel: t("config.chooseFile"),
+    fileAccept: ".json,application/json",
+    note: t("config.importNote"),
+  });
+  if (!text) return;
+  post({ op: "import-config", data: text });
 }
 
 function timeAgo(seconds) {
@@ -5452,6 +5575,7 @@ function handleDone(message) {
     pane.chat.title = message.title;
   }
   if (pane.runningMessageId === message.messageId) pane.runningMessageId = null;
+  clearRunningChat(message.chatId);
   pane.liveUsage = null;
   if (pane.permissionRequests?.length) {
     pane.permissionRequests = [];
@@ -6234,9 +6358,14 @@ function sendMessage() {
   const pathRefs = pathAttachmentRefs(pane);
   const attachments = pendingAttachments(pane);
   if (!text && !pathRefs && !attachments.length) return;
+  if (!pane.agent) {
+    toast("warning", t("agent.noneSelected"));
+    return;
+  }
   const body = pathRefs ? (text ? `${text}\n\n${pathRefs}` : pathRefs) : text;
   const displayBody = attachmentDisplayText(body, attachments);
   // The composer empties at once either way: the text is now the tab's turn.
+  closeMention();
   els.input.value = "";
   pane.draft = "";
   pane.attached = [];
@@ -6433,10 +6562,15 @@ function unloadPaneChat(pane) {
   pane.draft = "";
   pane.attached = [];
   pane.queued = null;
+  pane.queue = [];
+  pane.permissionRequests = [];
   if (pane === shownPane) {
     els.input.value = "";
     state.activeChatId = null;
+    closeMention();
     renderStatusPanel(pane);
+    renderQueue();
+    renderPermissionDialog();
   }
   renderMessages(true, pane);
 }
@@ -6502,6 +6636,7 @@ function showPane(pane) {
     shownPane.root.hidden = true;
   }
   shownPane = pane;
+  closeMention();
   // The history list marks the chat that is on screen.
   state.activeChatId = pane.activeChatId;
   pane.root.hidden = false;
@@ -6563,6 +6698,7 @@ function renderChatTabs() {
       pane === shownPane,
       pane.messages.length ? pane.chat?.title || "" : "",
       Boolean(pane.runningMessageId || runningChats.has(pane.activeChatId)),
+      state.locale || "",
     ]),
   );
   if (signature === els.chatTabSignature) return;
@@ -6624,9 +6760,13 @@ function applyTabChat(pane, chat) {
   pane.messages = (chat?.messages || []).map(normalizeMessage);
   pane.pending = null;
   pane.nodes.clear();
+  pane.queue = [];
+  pane.permissionRequests = [];
   // A restored conversation may still have its turn running; the plugin answers
   // `stream` for it, and the tab's clock follows it.
-  pane.runningMessageId = null;
+  const streaming = pane.messages.find((message) => message.status === "streaming");
+  pane.runningMessageId = streaming ? streaming.id : null;
+  if (streaming && pane.activeChatId) markRunningChat(pane.activeChatId, streaming.id);
   pane.liveUsage = null;
   resetLiveRate(pane);
   pane.liveStartedAt = 0;
@@ -6651,8 +6791,11 @@ function applyTabChat(pane, chat) {
     // that just replaced its chat in place (New chat) records the new one, since
     // the previous one is no longer the panel's open chat.
     post({ op: "tab-focus", id: pane.activeChatId || "" });
+    closeMention();
     syncControls(pane);
     updateComposerState();
+    renderQueue();
+    renderPermissionDialog();
     renderHistory();
   }
   renderChatTabs();
@@ -7129,7 +7272,10 @@ async function deleteQueued(pane, index) {
     danger: true,
   });
   if (!ok) return;
-  pane.queue.splice(index, 1);
+  // The queue may have drained while the dialog was open: remove the entry by
+  // its own id, not the index it had before awaiting.
+  const at = pane.queue.findIndex((entry) => entry.id === item.id);
+  if (at >= 0) pane.queue.splice(at, 1);
   if (pane === currentPane()) renderQueue();
 }
 
@@ -7141,6 +7287,10 @@ function enqueueMessage(pane) {
   const pathRefs = pathAttachmentRefs(pane);
   const attachments = pendingAttachments(pane);
   if (!text && !pathRefs && !attachments.length) return;
+  if (!pane.agent) {
+    toast("warning", t("agent.noneSelected"));
+    return;
+  }
   const body = pathRefs ? (text ? `${text}\n\n${pathRefs}` : pathRefs) : text;
   const display = attachmentDisplayText(body, attachments);
   pane.queue.push({ id: `${pane.id}-q${++pane.seq}`, text: body, display, attachments });
@@ -7233,6 +7383,10 @@ function chooseMention(index) {
   const value = els.input.value;
   const caret = els.input.selectionStart ?? value.length;
   const at = value.slice(0, caret).lastIndexOf("@");
+  if (at < 0) {
+    closeMention();
+    return;
+  }
   const absolute = state.project ? `${state.project.replace(/[\\/]$/, "")}/${rel}` : rel;
   const pane = currentPane();
   if (pane && !pane.attached.some((item) => item.kind === "path" && item.path === absolute)) {
@@ -7680,6 +7834,8 @@ initSettingsRail();
 els.providerAdd?.addEventListener("click", () => openProviderForm(null));
 els.providerSave.addEventListener("click", saveProvider);
 els.commitSave?.addEventListener("click", saveCommitSettings);
+els.configExport?.addEventListener("click", exportConfig);
+els.configImport?.addEventListener("click", importConfig);
 // The back button discards the draft and returns to the list it came from.
 els.providerEditBack.addEventListener("click", () => closeProviderForm({ restore: true }));
 els.providerFetch.addEventListener("click", fetchProviderModels);
@@ -7970,6 +8126,16 @@ function installTranscriptClicks(pane) {
         line: Math.max(0, Number(link.dataset.line || 0) - 1),
         column: 0,
       });
+      return;
+    }
+
+    // A markdown link cannot navigate the sandboxed frame itself; the host
+    // opens the URL in the system browser (http/https/mailto only).
+    const external = event.target.closest("a.md-link");
+    if (external) {
+      event.preventDefault();
+      const url = external.getAttribute("href") || "";
+      if (/^(https?:\/\/|mailto:)/i.test(url)) post({ op: "open-url", url });
     }
   });
 }
@@ -8034,6 +8200,7 @@ if (window.openidea) {
         pane.pending = null;
         pane.activeChatId = message.chatId;
         pane.runningMessageId = message.messageId;
+        markRunningChat(message.chatId, message.messageId);
         // The title settled from the first user line, so the tab names the
         // conversation as soon as it starts rather than staying "New chat".
         if (message.title && pane.chat) pane.chat.title = message.title;
@@ -8056,6 +8223,27 @@ if (window.openidea) {
         renderChatTabs();
         renderMessages(false, pane);
         scrollToBottom(false, pane);
+        break;
+      }
+      case "send-rejected": {
+        // The plugin refused the turn before accepting it (still running, all
+        // attachments failed, unknown agent): remove the optimistic placeholder
+        // so the tab does not spin forever waiting for an `accepted`.
+        const pane =
+          (message.chatId && paneForEvent(message.chatId)) ||
+          panes.find((tab) => tab.pending);
+        if (!pane) break;
+        const pending = pane.pending;
+        if (pending) {
+          pane.messages = pane.messages.filter(
+            (item) => item.id !== pending.tempUserId && item.id !== pending.tempAssistantId,
+          );
+          if (pane.runningMessageId === pending.tempAssistantId) pane.runningMessageId = null;
+          pane.pending = null;
+        }
+        renderMessages(false, pane);
+        if (pane === shownPane) updateComposerState();
+        renderChatTabs();
         break;
       }
       case "stream":
@@ -8104,6 +8292,7 @@ if (window.openidea) {
       case "agents":
         if (Array.isArray(message.agents)) {
           state.agents = message.agents;
+          ensureDefaultAgent();
           syncControls();
           renderAgentList();
         }
@@ -8166,12 +8355,14 @@ if (window.openidea) {
         // provider) is dropped: merging it would pollute the list now on screen
         // with names from an endpoint the user already left.
         if (state.fetchModelsToken !== state.providerFormToken) break;
+        if (message.requestId && message.requestId !== state.fetchModelsRequest) break;
         if (state.fetchModelsTimer) {
           clearTimeout(state.fetchModelsTimer);
           state.fetchModelsTimer = 0;
         }
         if (state.fetchingModels) {
           state.fetchingModels = null;
+          state.fetchModelsRequest = 0;
           els.providerFetch.disabled = false;
           els.providerFetch.textContent = t("provider.fetchModels");
         }
@@ -8216,6 +8407,23 @@ if (window.openidea) {
         if (pane && message.chat) applyTabChat(pane, message.chat);
         break;
       }
+      case "config-exported":
+        void showExportedConfig(message.text || "{}");
+        break;
+      case "config-imported":
+        // The snapshot sent just before this message has already refreshed the
+        // provider list and commit config; repaint whichever settings section
+        // is on screen, then report what the import changed.
+        if (state.settingsOpen && state.settingsSection === "commit") renderCommitSettings();
+        if (state.settingsOpen && state.settingsSection === "config") renderConfigTransfer();
+        toast("info", t("config.imported", {
+          providers: message.providers ?? 0,
+          models: message.models ?? 0,
+        }));
+        break;
+      case "config-import-failed":
+        toast("error", t("config.importFailed", { error: message.error || "" }));
+        break;
       case "toast":
         // A toast is already visible and dismissible; a banner on top would
         // show the same error twice and outlive it. The banner is reserved
@@ -8272,11 +8480,14 @@ if (window.openidea) {
           renderHistory();
           renderAgentList();
           if (state.settingsOpen && state.settingsSection === "commit") renderCommitSettings();
+          if (state.settingsOpen && state.settingsSection === "config") renderConfigTransfer();
           if (state.settingsOpen && state.settingsSection === "system") renderSystemAgentSettings();
+          if (state.settingsOpen && state.settingsSection === "providers") renderProviders();
           // The panel's tab labels (and bulk actions) are built from `t()` in
           // the signature-guarded renderer, so its cached signature is stale now.
           els.statusPanel.dataset.signature = "";
           updateComposerState();
+          renderQueue();
           // The strip's labels are the chats' own titles; re-drawing it keeps
           // the close/new-tab affordances in the current language.
           renderChatTabs();

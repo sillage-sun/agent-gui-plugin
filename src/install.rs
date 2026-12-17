@@ -408,7 +408,25 @@ fn sort_versions(mut versions: Vec<String>) -> Vec<String> {
 }
 
 fn is_prerelease(text: &str) -> bool {
-    text.contains('-')
+    // Build metadata follows '+' and never affects precedence, even when it
+    // contains a hyphen.
+    text.split('+')
+        .next()
+        .unwrap_or(text)
+        .contains('-')
+}
+
+/// Whether a version string is safe to put after `package@` on npm's argv.
+/// Accepts semver versions and dist-tags (alphanumeric, `.`, `-`, `+`, `_`)
+/// while rejecting npm aliases (`npm:`), git/file/url specs and whitespace.
+pub fn is_safe_version(version: &str) -> bool {
+    let version = version.trim();
+    !version.is_empty()
+        && version.len() <= 64
+        && version.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
 }
 
 /// The one line worth showing from a failed step's stderr. npm prints an
@@ -479,7 +497,19 @@ pub fn summarize_error(stderr: &str) -> String {
 
 /// Semver-ish: two or three dot-separated numeric parts, optional suffix.
 fn looks_like_version(text: &str) -> bool {
-    let core = text.split(['-', '+']).next().unwrap_or("");
+    if !is_safe_version(text) {
+        return false;
+    }
+    let mut pieces = text.splitn(2, ['-', '+']);
+    let core = pieces.next().unwrap_or("");
+    let suffix = pieces.next().unwrap_or("");
+    if !suffix.is_empty()
+        && !suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return false;
+    }
     let parts: Vec<&str> = core.split('.').collect();
     (2..=3).contains(&parts.len())
         && parts
@@ -504,7 +534,7 @@ pub fn version_core(text: &str) -> Option<String> {
     let token = text[start..end].trim_matches(|c: char| c == '.' || c == '-' || c == '+');
     let core = token.split(['-', '+']).next().unwrap_or("");
     let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() >= 2
+    if (2..=3).contains(&parts.len())
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
@@ -515,19 +545,49 @@ pub fn version_core(text: &str) -> Option<String> {
     }
 }
 
+/// Compares two prerelease suffixes the way semver does: dot-separated
+/// identifiers, numeric ones compared numerically and below non-numeric ones,
+/// with a shorter list below a longer one that shares its prefix.
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(l), Some(r)) => {
+                let order = match (l.parse::<u128>(), r.parse::<u128>()) {
+                    (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => l.cmp(r),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
+    }
+}
+
 /// Compares versions the way npm orders releases: numeric core first, then a
-/// prerelease suffix (`0.2.2-rc.4` < `0.2.2-rc.5` < `0.2.2`).
+/// prerelease suffix (`0.2.2-rc.4` < `0.2.2-rc.9` < `0.2.2-rc.10` < `0.2.2`);
+/// build metadata after '+' is ignored.
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let split = |text: &str| {
-        let mut parts = text.splitn(2, ['-', '+']);
-        let core: Vec<u64> = parts
-            .next()
-            .unwrap_or("")
+        let without_build = text.split('+').next().unwrap_or(text);
+        let (core_text, suffix) = match without_build.split_once('-') {
+            Some((core, suffix)) => (core, suffix.to_owned()),
+            None => (without_build, String::new()),
+        };
+        let core: Vec<u64> = core_text
             .split('.')
             .filter_map(|part| part.parse().ok())
             .collect();
-        (core, parts.next().unwrap_or("").to_owned())
+        (core, suffix)
     };
     let (left, left_suffix) = split(a);
     let (right, right_suffix) = split(b);
@@ -543,7 +603,7 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
-        (false, false) => left_suffix.cmp(&right_suffix),
+        (false, false) => compare_prerelease(&left_suffix, &right_suffix),
     }
 }
 
@@ -821,5 +881,26 @@ mod tests {
         assert!(!summary.contains("being ignored"), "{summary}");
         assert!(summary.contains("Not Found"), "{summary}");
         assert!(summary.contains("does not exist"), "{summary}");
+    }
+
+    #[test]
+    fn semver_prerelease_numbers_compare_numerically_and_ignore_build_metadata() {
+        assert!(compare_versions("0.2.2-rc.10", "0.2.2-rc.9").is_gt());
+        assert!(compare_versions("0.2.2-rc.9", "0.2.2-rc.10").is_lt());
+        assert!(compare_versions("1.0.0+build-1", "1.0.0+build-2").is_eq());
+        assert!(!is_prerelease("1.0.0+build-1"));
+        assert_eq!(version_core("127.0.0.1"), None);
+        assert_eq!(version_core("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn version_selection_rejects_npm_aliases_and_flags() {
+        assert!(is_safe_version("0.2.2-rc.5"));
+        assert!(is_safe_version("latest"));
+        assert!(!is_safe_version("npm:evil-pkg"));
+        assert!(!is_safe_version("file:../x"));
+        assert!(!is_safe_version("--registry=https://evil"));
+        assert!(!is_safe_version("1.0.0; rm -rf /"));
+        assert_eq!(parse_versions(r#"["1.0.0","npm:evil"]"#), ["1.0.0"]);
     }
 }

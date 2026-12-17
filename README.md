@@ -92,7 +92,7 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
   - `google-interactions`
 - 一个网关可标记同时支持多种 API 格式，从而被不同智能体共用。
 - **获取模型**：支持从接口拉取模型列表。每个模型可单独配置上下文窗口、最大输出（用 `K`/`M` 表示，如 `128K`、`1M`）、支持的思考强度、启用状态与排序；未知信息会尝试按热门模型家族预设补全（DeepSeek、Qwen、腾讯混元、MiniMax、智谱 GLM、Claude、GPT、Gemini、Kimi、Grok、Llama 等）。
-- **密钥安全**：API Key 保存在插件存储中，不会回传给页面；接口只返回“已保存/未保存”状态。
+- **密钥安全**：API Key 保存在插件存储中；列表与状态接口只返回“已保存/未保存”状态，仅在编辑提供方表单时按需回传给面板沙箱页面以支持显示/隐藏。该 Key 会用于访问你配置的 API 主机（拉取模型列表、生成对话标题）以及传给使用该共享提供方的智能体 CLI。
 - **启用 / 禁用**：禁用提供方只会将其从所有选择器中移除，保留 Key、地址与模型配置；重新启用后恢复可选。
 - **按智能体切换配置**：输入框工具栏的配置选择器可让智能体使用自身登录与配置（默认），或使用某个共享提供方。仅展示该 CLI 能解析的 API 格式；提供方支持多种格式时，可展开选择该智能体使用的具体格式，选择按智能体分别记住。
 - **模型选择**：切换配置会清空已选模型。Claude Code、CodeBuddy、Codex、OpenCode 从已知模型/自定义模型中选择；Pi 与 ZCode 支持手动输入 `provider/model`；DeepSeek Harness 通过补丁覆盖层应用模型。没有共享提供方能力的智能体（Pi、ZCode）会隐藏配置选择器。
@@ -101,7 +101,7 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
 
 - **任务列表**：归一化 Claude Code / CodeBuddy 的 `TodoWrite` 与结构化 `TaskCreate` / `TaskUpdate`、Codex 的 `update_plan` / `todo_list`、ZCode / OpenCode 的 todo 工具。输入框上方显示当前步骤与完成数，可折叠展开，随会话保存并实时更新。
 - **子智能体列表**：识别 `Agent` / `Task` / `spawn_agent` 启动的子智能体及相关后台通知/状态事件，展示类型、描述、运行/完成/失败状态、耗时、工具与 token 统计及结果摘要；回合结束时自动结算仍显示运行中的条目。
-- **变更文件卡片**：回复下方展示本回合修改过的文件，默认折叠。每行支持**对比**（在 IDE 的 diff 查看器中打开修改前后内容）、**接受**（保留改动并禁用还原）、**还原**（写回回合前内容；新建文件则删除）；卡片头部支持**全部接受 / 全部还原**。修改前内容只保存在运行中的插件实例内，在全新实例中打开历史会话时，对比与还原按钮会隐藏。
+- **变更文件卡片**：回复下方展示本回合修改过的文件，默认折叠。每行支持**对比**（在 IDE 的 diff 查看器中打开修改前后内容）、**接受**（保留改动并禁用还原）、**还原**（写回回合前内容；若磁盘内容已被后续编辑改动则拒绝覆盖并提示冲突；新建文件因插件 API 无删除能力仅支持打开/对比，不提供还原）；卡片头部支持**全部接受 / 全部还原**。修改前后文本（单侧不超过 64 KiB）会随对话保存在插件存储中，因此全新实例打开历史会话时仍可对比与还原；超过上限或旧版本记录则按钮隐藏。
 
 ### 输入与引用
 
@@ -120,7 +120,8 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
 
 ### 设置与界面
 
-- 设置页分为五个分区：**智能体**、**API 与模型**、**提交信息**、**系统 Agent**、**关于**。
+- 设置页分为六个分区：**智能体**、**API 与模型**、**提交信息**、**导入与导出**、**系统 Agent**、**关于**。
+- **导入与导出**：一键导出/导入全部 API 与模型配置（含 API Key、启用状态与模型列表）和提交信息配置；导出会把 JSON 复制到剪贴板并显示在弹窗中，导入支持粘贴或选择 JSON 文件，替换前由插件校验格式，校验失败不会改动任何配置。
 - **系统 Agent**：一键显示或隐藏 OpenIDEA 内置的 Agent 界面（右侧栏 Agents 按钮、提交信息按钮、“发送到 Agent”菜单与状态栏项），通过宿主 `agents.getAgentUiVisible` / `agents.setAgentUiVisible` 读写（依赖 `ide.commands` 能力）。
 - **关于**：命令与快捷键说明、授权原因说明以及“任务结束发送通知”开关。
 - **主题**：使用主题变量与 expui 图标集，适配浅色、深色与高对比度主题。
@@ -183,11 +184,12 @@ openidea-plugin link           # 将当前目录链接到 IDE（开发时免安�
 | --- | --- |
 | `storage` | 按项目保存对话与所选智能体 |
 | `project.read` | 列出项目文件用于 `@` 引用，读取智能体工作目录 |
-| `project.write` | 点击“还原”时将变更文件恢复为回合前内容 |
+| `project.write` | 点击“还原”时将修改过的文件恢复为回合前内容（若文件已被再次修改则拒绝覆盖） |
 | `editor.read` | 读取选中代码与右键文件（发送选中内容 / 发送文件路径） |
 | `vcs.read` | 读取待提交变更与 diff，用于生成提交信息 |
 | `vcs.write` | 将生成的提交信息写入提交窗口或对话框 |
 | `ide.commands` | 在 设置 › 系统 Agent 中显示/隐藏 OpenIDEA 内置 Agent 界面 |
+| `events` | 在项目关闭/切换时通知面板，丢弃旧项目的会话与历史并加载新项目的 |
 
 **可选能力**
 
@@ -196,9 +198,9 @@ openidea-plugin link           # 将当前目录链接到 IDE（开发时免安�
 | `process:npm` | 安装、更新、卸载智能体 npm 包 |
 | `process:claude`、`process:codebuddy`、`process:cbc`、`process:codex`、`process:dsh`、`process:opencode`、`process:pi`、`process:zcode` | 分别运行对应的智能体 CLI |
 | `clipboard` | 复制回复或粘贴图片到输入框 |
-| `net:ask` | 首次连接用户配置的 API 主机前询问 |
-| `net:127.0.0.1`、`net:localhost` | 从本机服务拉取模型列表 |
-| `net:api.openai.com`、`net:api.anthropic.com`、`net:generativelanguage.googleapis.com`、`net:api.deepseek.com`、`net:dashscope.aliyuncs.com`、`net:open.bigmodel.cn` | 从对应 API 主机拉取模型列表 |
+| `net:ask` | 首次连接用户配置的 API 主机前询问（用于拉取模型列表，以及使用共享 API 提供方时发送新对话首条问题生成标题） |
+| `net:127.0.0.1`、`net:localhost` | 从本机服务拉取模型列表，并在使用该共享提供方时发送新对话首条问题生成标题 |
+| `net:api.openai.com`、`net:api.anthropic.com`、`net:generativelanguage.googleapis.com`、`net:api.deepseek.com`、`net:dashscope.aliyuncs.com`、`net:open.bigmodel.cn` | 从对应 API 主机拉取模型列表，并在使用该共享提供方时发送新对话首条问题（最多 3,600 字节）生成标题 |
 
 默认未授予的可选能力保持关闭；智能体进程在项目根目录中启动，并随插件进程结束而终止。
 

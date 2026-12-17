@@ -92,7 +92,7 @@ Four permission modes, mapped to each CLI's own flags:
   - `google-interactions`
 - One gateway can be marked as serving several API formats, so different agents can share it.
 - **Fetch models**: a model list can be fetched from the endpoint. Per model you can set the context window, max output (in `K`/`M`, e.g. `128K`, `1M`), supported thinking levels, enabled state and order; unknown details are filled from presets for popular model families (DeepSeek, Qwen, Tencent Hunyuan, MiniMax, Zhipu GLM, Claude, GPT, Gemini, Kimi, Grok, Llama, …).
-- **Key safety**: API keys stay in plugin storage and are never sent back to the page; the page only sees a saved/not-saved status.
+- **Key safety**: API keys stay in plugin storage; list and status responses only report saved/not-saved, and a saved key is sent back to the panel's sandboxed page only when you edit that provider's form (for the show/hide control). The key is used to reach the API host you configured (fetching model lists and generating chat titles) and is passed to the agent CLI using that shared provider.
 - **Enable / disable**: disabling a provider only removes it from every picker while keeping its key, endpoint and models; re-enabling makes it selectable again.
 - **Per-agent configuration switch**: the configuration picker in the composer lets an agent use its own login and settings (default) or a shared provider. Only API formats that CLI can parse are offered; when a provider serves several formats, you can expand it and pick the format that agent uses, remembered per agent.
 - **Model selection**: switching configuration clears the selected model. Claude Code, CodeBuddy, Codex and OpenCode pick from known/custom models; Pi and ZCode accept a typed `provider/model`; DeepSeek Harness applies the model through the patch overlay. Agents with no shared-provider support (Pi, ZCode) hide the configuration picker.
@@ -101,7 +101,7 @@ Four permission modes, mapped to each CLI's own flags:
 
 - **Task list**: normalizes Claude Code / CodeBuddy's `TodoWrite` and structured `TaskCreate` / `TaskUpdate`, Codex's `update_plan` / `todo_list`, and ZCode / OpenCode todo tools. Above the composer it shows the current step and completed count; it expands and collapses, is saved with the conversation and updates live.
 - **Subagent list**: recognizes subagents launched via `Agent` / `Task` / `spawn_agent` plus background notification/state events, showing type, description, running/completed/failed state, duration, tool and token counts and a result summary; rows still marked running are settled when the turn ends.
-- **Changed-files card**: lists the files a turn changed below the reply, folded by default. Each row offers **Compare** (opens before/after in the IDE diff viewer), **Accept** (keeps the change and disables revert) and **Revert** (writes the pre-turn content back; a newly created file is removed); the card header offers **Accept all** / **Revert all**. Pre-images live only in the running plugin instance, so compare/revert hide themselves when the conversation is reopened in a fresh instance.
+- **Changed-files card**: lists the files a turn changed below the reply, folded by default. Each row offers **Compare** (opens before/after in the IDE diff viewer), **Accept** (keeps the change and disables revert) and **Revert** (writes the pre-turn content back; if the file was edited again on disk the overwrite is refused with a conflict error; a newly created file can only be opened/compared because the plugin API has no delete call); the card header offers **Accept all** / **Revert all**. Before/after text (up to 64 KiB per side) is saved beside the chat in plugin storage, so compare/revert still work when the conversation is reopened in a fresh instance; entries over that cap or from older versions hide the buttons.
 
 ### Input and references
 
@@ -120,7 +120,8 @@ Four permission modes, mapped to each CLI's own flags:
 
 ### Settings and UI
 
-- Settings is split into five sections: **Agents**, **API & models**, **Commit**, **System Agent** and **About**.
+- Settings is split into six sections: **Agents**, **API & models**, **Commit**, **Import & export**, **System Agent** and **About**.
+- **Import & export**: export or import all API & model configuration (including API keys, enabled state and model lists) plus the commit-message settings in one click; export copies the JSON to the clipboard and shows it in a dialog, and import accepts pasted JSON or a chosen file, with the plugin validating the document before replacing anything.
 - **System Agent**: shows or hides OpenIDEA's built-in agent UI (the right-sidebar Agents button, its commit-message button, the Send to Agent menus and the status bar item) through the host's `agents.getAgentUiVisible` / `agents.setAgentUiVisible` actions (requires the `ide.commands` capability).
 - **About**: command and shortcut notes, why agents need approval, and the **Notify when a task ends** toggle.
 - **Theme**: uses theme variables and the expui icon set, working in Light, Dark and High Contrast themes.
@@ -183,11 +184,12 @@ The plugin declares required and optional capabilities in `plugin.toml`. After i
 | --- | --- |
 | `storage` | Stores conversations and the selected agent per project |
 | `project.read` | Lists project files for `@` references and reads the agent's working directory |
-| `project.write` | Restores a changed file to its pre-turn content when you click Revert |
+| `project.write` | Restores a modified file to its pre-turn content when you click Revert (refuses to overwrite a file edited again since) |
 | `editor.read` | Reads the selection and the right-clicked file (Send Selection / Send File Path) |
 | `vcs.read` | Reads the pending changes and diff for Generate Commit Message |
 | `vcs.write` | Writes the generated commit message into the Commit window or dialog |
 | `ide.commands` | Shows or hides OpenIDEA's built-in agent UI from Settings › System Agent |
+| `events` | Tells the panel when a project closes or switches, so it drops the old project's chats and loads the new one's |
 
 **Optional capabilities**
 
@@ -196,9 +198,9 @@ The plugin declares required and optional capabilities in `plugin.toml`. After i
 | `process:npm` | Installs, updates and removes agent npm packages |
 | `process:claude`, `process:codebuddy`, `process:cbc`, `process:codex`, `process:dsh`, `process:opencode`, `process:pi`, `process:zcode` | Runs the corresponding agent CLI |
 | `clipboard` | Copies a reply or pastes an image into the composer |
-| `net:ask` | Asks before first connecting to a user-configured API host |
-| `net:127.0.0.1`, `net:localhost` | Fetches model lists from local services |
-| `net:api.openai.com`, `net:api.anthropic.com`, `net:generativelanguage.googleapis.com`, `net:api.deepseek.com`, `net:dashscope.aliyuncs.com`, `net:open.bigmodel.cn` | Fetches model lists from the corresponding API hosts |
+| `net:ask` | Asks before connecting to a user-configured API host (fetching model lists, or sending a new chat's first question to generate its title with a shared API provider) |
+| `net:127.0.0.1`, `net:localhost` | Fetches model lists from local services, and sends a new chat's first question to generate its title when using that shared provider |
+| `net:api.openai.com`, `net:api.anthropic.com`, `net:generativelanguage.googleapis.com`, `net:api.deepseek.com`, `net:dashscope.aliyuncs.com`, `net:open.bigmodel.cn` | Fetches model lists from the corresponding API hosts, and sends a new chat's first question (up to 3,600 bytes) to generate its title when using that shared provider |
 
 Optional capabilities are off until granted; agent processes are spawned in the project root and terminate with the plugin process.
 

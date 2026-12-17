@@ -2246,7 +2246,15 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   overflow: hidden;
   padding: 0;
 }
-.form-page .sub-pane-head { position: static; }
+.form-page .sub-pane-head {
+  position: static;
+  width: 100%;
+  margin: 0 0 8px;
+  /* Keep the back arrow and Save aligned with the centered form column rather
+     than pinned to the far edges of a wide settings pane. */
+  padding-left: max(14px, calc((100% - 720px) / 2 + 14px));
+  padding-right: max(14px, calc((100% - 720px) / 2 + 14px));
+}
 .form-page .provider-form {
   flex: 1;
   min-height: 0;
@@ -2617,11 +2625,58 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 
 /* ------------------------------------------------------------ provider UI */
 
-/* A provider row reuses the shared `.setting-row`; a switched-off configuration
-   reads as present but inert — only the name and endpoint fade, so "turned off"
-   is not mistaken for "missing" while its controls stay at full contrast. */
+/* A provider row reuses the shared `.setting-row`, but stacks its facts as a
+   card: icon + name on the first line, endpoint on the next, supported
+   protocols after that, and the actions on their own line underneath. */
+.setting-row.provider-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 12px;
+}
+.provider-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.provider-row-head .setting-row-name { flex: 1 1 auto; }
+.provider-row-badges {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.provider-key-state {
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.provider-key-state.ok { color: color-mix(in srgb, var(--success) 78%, var(--fg-muted)); }
+.provider-key-state.missing { color: var(--warning); }
+.provider-row-line {
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: var(--fs-tiny);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.provider-row-url { font-family: var(--font-mono); }
+.provider-row-formats { color: color-mix(in srgb, var(--fg-muted) 88%, var(--fg)); }
+/* Provider card actions sit on their own line at the card's right edge, the
+   same place the other settings cards keep their actions. */
+.setting-row.provider-row .setting-row-actions {
+  flex: none;
+  width: 100%;
+  margin-top: 3px;
+  justify-content: flex-end;
+}
+/* A switched-off configuration reads as present but inert — only its facts
+   fade, so "turned off" is not mistaken for "missing" while its controls stay
+   at full contrast. */
 .setting-row.current-off .setting-row-name,
-.setting-row.current-off .setting-row-meta { opacity: 0.55; }
+.setting-row.current-off .setting-row-meta,
+.setting-row.current-off .provider-row-line { opacity: 0.55; }
 
 /* The provider form fills a secondary page of its own. Its sections are separate
    cards — endpoint, key, models — inside a column capped at a readable width,
@@ -2654,6 +2709,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   line-height: 1.5;
 }
 .commit-actions { display: flex; justify-content: flex-end; }
+.config-transfer .commit-actions { margin-top: 10px; }
 /* One bordered section per group of fields: the page holds three of them, so
    the grouping is visible rather than implied by a hairline. */
 .form-card {
@@ -2823,6 +2879,15 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   user-select: none;
 }
 .model-fields { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+/* Model card actions stay pinned to the right edge, matching the provider
+   cards' actions; the fields take whatever width is left. */
+.model-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+}
 .model-fields-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .model-name { flex: 1 1 auto; min-width: 0; height: 24px; }
 .model-num { flex: 0 0 66px; width: 66px; height: 24px; padding: 0 7px; font-size: var(--fs-tiny); }
@@ -3042,6 +3107,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   .model-fields-line { flex-wrap: wrap; }
   .model-name { flex: 1 1 100%; }
   .model-num { flex: 1 1 0; width: auto; min-width: 0; }
+  .model-actions { align-items: flex-start; }
   .model-enabled { margin-top: 5px; }
   .model-remove { margin-top: 2px; }
 }
@@ -3071,9 +3137,6 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   .settings-nav-tip { left: calc(100% + 8px); max-width: 170px; }
   .setting-row-meta { display: none; }
   .pane-toolbar { padding: 8px 14px; }
-  /* Provider actions take their own line rather than crowding the name, so
-     every card reads icon + name on the first line and actions below. */
-  .setting-row.provider-row .setting-row-actions { flex: 1 1 100%; }
   /* Agent rows at phone width: a little tighter padding and matching picker
      widths so the two pickers stay side by side when the card is narrow. */
   .setting-row.agent-row { padding: 9px 10px; }
@@ -3110,6 +3173,9 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   font-weight: 600;
   color: var(--fg-strong);
 }
+/* A dialog holding a JSON document or a textarea needs more room than a
+   confirmation, while staying inside a narrow tool window. */
+.dialog.wide { width: min(560px, 100%); }
 .dialog-body {
   font-size: var(--fs-small);
   line-height: 1.5;
@@ -3137,6 +3203,8 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   align-self: stretch;
   margin: 0;
   padding: 9px 10px;
+  max-height: 45vh;
+  overflow: auto;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-control);
   background: var(--bg-input);
@@ -3162,6 +3230,21 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
 }
 .dialog-input:focus { outline: none; border-color: var(--focus-ring); }
 .dialog-input.invalid { border-color: var(--danger); }
+.dialog-textarea {
+  height: auto;
+  min-height: 150px;
+  max-height: 45vh;
+  padding: 8px 10px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+}
+.dialog-textarea.dragging {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-input, var(--bg)));
+}
+.dialog-file-row { display: flex; justify-content: flex-start; }
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

@@ -248,14 +248,22 @@ pub fn append_block(already: &str, covered: usize, block: &str) -> (String, usiz
     if block.is_empty() {
         return (String::new(), covered);
     }
-    let covered = covered.min(already.len());
+    let mut covered = covered.min(already.len());
+    while covered > 0 && !already.is_char_boundary(covered) {
+        covered -= 1;
+    }
     // The deltas already spelled this block out: drop it, walk past it.
     if already[covered..].starts_with(block) {
         return (String::new(), covered + block.len());
     }
     // An identical block right behind the cursor is the same message sent
-    // twice, not a new paragraph.
-    if covered >= block.len() && &already[covered - block.len()..covered] == block {
+    // twice, not a new paragraph. The start may sit inside a multibyte
+    // character when the lengths differ, so check the boundary before slicing;
+    // a panic here would abort the whole plugin.
+    if let Some(start) = covered.checked_sub(block.len())
+        && already.is_char_boundary(start)
+        && &already[start..covered] == block
+    {
         return (String::new(), covered);
     }
     // Otherwise nothing has delivered it: append it whole.
@@ -338,17 +346,18 @@ fn anthropic_usage(v: &Value, whole_turn: bool) -> Usage {
     )
     .max(num(v.get("completion_tokens_details").unwrap_or(v), "reasoning_tokens"))
     .max(num(v.get("output_tokens_details").unwrap_or(v), "thinking_tokens"));
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
     Usage {
         input,
         output,
         cache_read,
         cache_write,
         reasoning,
-        context: input + cache_read + cache_write,
+        context: prompt,
         context_window: None,
         // Anthropic's `input_tokens` is the uncached part only; the prompt is
         // the three parts together.
-        prompt: input + cache_read + cache_write,
+        prompt,
         whole_turn,
     }
 }
@@ -404,16 +413,17 @@ fn camel_usage(v: &Value, whole_turn: bool) -> Usage {
     // This AI-SDK-style family reports `inputTokens` as the *whole* prompt,
     // cache included. Reading the cache out of it keeps "Input (uncached)"
     // honest and stops the pill from counting the cache twice.
-    let input = input_tokens.saturating_sub(cache_read + cache_write);
+    let cache_total = cache_read.saturating_add(cache_write);
+    let input = input_tokens.saturating_sub(cache_total);
     let prompt = if input_tokens > 0 {
         input_tokens
     } else {
-        cache_read + cache_write
+        cache_total
     };
     // Occupancy is everything the request held: the prompt plus what the model
     // wrote back.
     let context = if prompt > 0 {
-        prompt + output
+        prompt.saturating_add(output)
     } else {
         total
     };
@@ -461,16 +471,21 @@ fn opencode_tokens_usage(v: &Value) -> Option<Usage> {
     let input_includes_cache = raw_total > 0
         && cache_read > 0
         && raw_input >= cache_read
-        && raw_input + cache_write + output + reasoning == raw_total;
+        && raw_input
+            .saturating_add(cache_write)
+            .saturating_add(output)
+            .saturating_add(reasoning)
+            == raw_total;
     let input = if input_includes_cache {
         raw_input.saturating_sub(cache_read)
     } else {
         raw_input
     };
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
     let total = if raw_total > 0 {
         raw_total
     } else {
-        input + cache_read + cache_write + output + reasoning
+        prompt.saturating_add(output).saturating_add(reasoning)
     };
     let usage = Usage {
         input,
@@ -480,7 +495,7 @@ fn opencode_tokens_usage(v: &Value) -> Option<Usage> {
         reasoning,
         context: total,
         context_window: None,
-        prompt: input + cache_read + cache_write,
+        prompt,
         whole_turn: false,
     };
     if usage.is_empty() { None } else { Some(usage) }
@@ -568,7 +583,7 @@ fn dsh_usage(v: &Value, whole_turn: bool) -> Option<Usage> {
     let cache_read = num(v, "cacheReadTokens");
     let cache_write = num(v, "cacheWriteTokens");
     let reasoning = num(v, "reasoningTokens");
-    let prompt = input + cache_read + cache_write;
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
     let usage = Usage {
         input,
         output,
@@ -772,8 +787,9 @@ fn parse_claude(v: &Value) -> Vec<Event> {
                         let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or_default();
                         let raw_status = s(v, "status").unwrap_or_else(|| "completed".into());
                         let status = if subtype == "task_notification" {
-                            match raw_status.as_str() {
-                                "failed" | "stopped" | "cancelled" | "error" => "error",
+                            match raw_status.to_ascii_lowercase().as_str() {
+                                "failed" | "stopped" | "cancelled" | "canceled" | "aborted"
+                                | "interrupted" | "error" | "declined" => "error",
                                 _ => "completed",
                             }
                         } else {
@@ -1028,7 +1044,7 @@ fn parse_codex(v: &Value) -> Vec<Event> {
                     if is_spawn && completed {
                         let failed = matches!(
                             s(item, "status").as_deref(),
-                            Some("failed" | "declined" | "interrupted")
+                            Some("failed" | "declined" | "interrupted" | "cancelled" | "canceled" | "aborted" | "error")
                         );
                         out.push(Event::ToolResult {
                             id: id.clone(),
@@ -1067,7 +1083,7 @@ fn parse_codex(v: &Value) -> Vec<Event> {
                         {
                             let failed = matches!(
                                 s(item, "status").as_deref(),
-                                Some("failed" | "declined" | "interrupted")
+                                Some("failed" | "declined" | "interrupted" | "cancelled" | "canceled" | "aborted" | "error")
                             );
                             out.push(Event::SubagentUpdate {
                                 id: id.clone(),
@@ -1095,8 +1111,9 @@ fn parse_codex(v: &Value) -> Vec<Event> {
                         .unwrap_or_default();
                     let kind = s(item, "kind").unwrap_or_default();
                     let status = match kind.as_str() {
-                        "completed" => "completed",
-                        "interrupted" | "failed" | "errored" => "error",
+                        "completed" | "complete" | "done" | "success" => "completed",
+                        "interrupted" | "failed" | "errored" | "error" | "cancelled"
+                        | "canceled" | "aborted" | "stopped" | "declined" => "error",
                         _ => "running",
                     };
                     if agent_id.is_empty() && id.is_empty() {
@@ -1153,11 +1170,26 @@ fn parse_codex(v: &Value) -> Vec<Event> {
                     if plan.is_empty() {
                         return Vec::new();
                     }
-                    vec![Event::ToolCall {
-                        id,
+                    let call_id = if id.is_empty() {
+                        "plan".to_owned()
+                    } else {
+                        id
+                    };
+                    let mut out = vec![Event::ToolCall {
+                        id: call_id.clone(),
                         name: "update_plan".into(),
                         input: serde_json::json!({ "plan": plan }).to_string(),
-                    }]
+                    }];
+                    // A plan snapshot is not a real tool call: close the card
+                    // in the same batch so it never spins as a running tool.
+                    if completed {
+                        out.push(Event::ToolResult {
+                            id: call_id,
+                            output: String::new(),
+                            status: "completed".into(),
+                        });
+                    }
+                    out
                 }
                 // Codex function/custom tool calls (plan or subagent tools in
                 // newer builds) are surfaced as ordinary tool cards.
@@ -1236,15 +1268,16 @@ fn pi_usage(v: &Value) -> Option<Usage> {
     let cache_write = num(v, "cacheWrite");
     // `reasoning` is already inside `output` when present.
     let reasoning = num(v, "reasoning");
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
     let usage = Usage {
         input,
         output,
         cache_read,
         cache_write,
         reasoning,
-        context: input + cache_read + cache_write,
+        context: prompt,
         context_window: None,
-        prompt: input + cache_read + cache_write,
+        prompt,
         whole_turn: false,
     };
     if usage.is_empty() { None } else { Some(usage) }
@@ -2361,5 +2394,34 @@ mod tests {
         assert_eq!(strip_ansi("plain"), "plain");
         // A truncated escape at the end of a chunk does not panic.
         assert_eq!(strip_ansi("ok\u{1b}["), "ok");
+    }
+
+    #[test]
+    fn append_block_does_not_slice_inside_a_multibyte_char() {
+        // A shorter block after a multibyte reply must not compute a byte index
+        // inside the last character.
+        let already = "好的";
+        let (added, covered) = append_block(already, already.len(), "OK");
+        assert_eq!(added, "OK");
+        assert_eq!(covered, already.len() + 2);
+        // The same block right behind the cursor still counts as a repeat.
+        let (added, covered) = append_block("hello world", 11, "world");
+        assert_eq!(added, "");
+        assert_eq!(covered, 11);
+    }
+
+    #[test]
+    fn usage_totals_saturate_instead_of_overflowing() {
+        let huge = u64::MAX;
+        let usage = anthropic_usage(
+            &serde_json::json!({
+                "input_tokens": huge,
+                "cache_read_input_tokens": 10,
+                "cache_creation_input_tokens": 10
+            }),
+            false,
+        );
+        assert_eq!(usage.prompt, u64::MAX);
+        assert_eq!(usage.context, u64::MAX);
     }
 }

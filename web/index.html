@@ -239,6 +239,14 @@
           <span class="settings-nav-tip-desc" data-i18n="settings.navCommitDesc"></span>
         </span>
       </button>
+      <button id="nav-config" class="settings-nav-item" role="tab" aria-selected="false" data-i18n-aria="settings.tabConfig">
+        <svg class="settings-nav-glyph" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.75V10.25" stroke="currentColor" stroke-linecap="round"/><path d="M5 7.25L8 10.25L11 7.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.75 11.5V13C2.75 13.55 3.2 14 3.75 14H12.25C12.8 14 13.25 13.55 13.25 13V11.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="settings-nav-label" data-i18n="settings.tabConfig"></span>
+        <span class="settings-nav-tip" aria-hidden="true">
+          <span class="settings-nav-tip-title" data-i18n="settings.tabConfig"></span>
+          <span class="settings-nav-tip-desc" data-i18n="settings.navConfigDesc"></span>
+        </span>
+      </button>
       <button id="nav-system" class="settings-nav-item" role="tab" aria-selected="false" data-i18n-aria="settings.tabSystem">
         <!-- OpenIDEA's Agents tool-window icon (openidea toolwindows/agents). -->
         <svg class="settings-nav-glyph" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.5 2L7.73 5.27L11 6.5L7.73 7.73L6.5 11L5.27 7.73L2 6.5L5.27 5.27L6.5 2Z" stroke="currentColor" stroke-linejoin="round"/><path d="M11.5 9.5L12.2 11.3L14 12L12.2 12.7L11.5 14.5L10.8 12.7L9 12L10.8 11.3L11.5 9.5Z" stroke="currentColor" stroke-linejoin="round"/></svg>
@@ -319,6 +327,31 @@
             </div>
             <div class="commit-actions">
               <button id="commit-save" class="mini-btn primary" data-i18n="commit.save"></button>
+            </div>
+          </section>
+        </div>
+      </div>
+      <div id="pane-config" class="settings-pane" role="tabpanel" aria-labelledby="nav-config" hidden>
+        <div class="pane-toolbar">
+          <div class="pane-toolbar-text">
+            <h2 class="pane-title" data-i18n="settings.tabConfig"></h2>
+            <p class="settings-sub" data-i18n="settings.configSubtitle"></p>
+          </div>
+        </div>
+        <div class="commit-config config-transfer">
+          <section class="form-card">
+            <div class="form-section-title" data-i18n="config.sectionExport"></div>
+            <div id="config-summary" class="form-hint"></div>
+            <div class="form-hint" data-i18n="config.exportHint"></div>
+            <div class="commit-actions">
+              <button id="config-export" class="mini-btn primary" data-i18n="config.export"></button>
+            </div>
+          </section>
+          <section class="form-card">
+            <div class="form-section-title" data-i18n="config.sectionImport"></div>
+            <div class="form-hint" data-i18n="config.importHint"></div>
+            <div class="commit-actions">
+              <button id="config-import" class="mini-btn" data-i18n="config.import"></button>
             </div>
           </section>
         </div>

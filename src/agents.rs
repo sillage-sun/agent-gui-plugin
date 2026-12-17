@@ -469,16 +469,25 @@ pub fn claude_model_env(model: Option<&str>) -> Vec<(String, String)> {
 /// Stripping the version prefix for a `Root` CLI is the difference between a
 /// working turn and that misleading error.
 pub fn base_url_for(agent: &AgentSpec, url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
+    let url = url.trim();
     if agent.base_url_style != BaseUrlStyle::Root {
-        return url.to_owned();
+        return url.trim_end_matches('/').to_owned();
     }
-    for suffix in ["/api/v1", "/v1beta", "/v1"] {
-        if let Some(rest) = url.strip_suffix(suffix) {
-            return rest.to_owned();
+    if let Ok((mut base, query)) = crate::models::split_base_url(url) {
+        // Strip only the version suffix: a gateway mounted under /api/v1 must
+        // keep its /api prefix, because Claude Code appends /v1/messages itself.
+        for suffix in ["/v1beta", "/v1"] {
+            if let Some(rest) = base.strip_suffix(suffix) {
+                base = rest.to_owned();
+                break;
+            }
         }
+        return match query {
+            Some(query) => format!("{base}?{query}"),
+            None => base,
+        };
     }
-    url.to_owned()
+    url.trim_end_matches('/').to_owned()
 }
 
 /// The permission presets the panel offers, in increasing order of trust.
@@ -851,7 +860,9 @@ pub fn args(
     if !stdin_prompt {
         match agent.id {
             "zcode" => args.extend(["--prompt".into(), prompt_text(prompt)]),
-            "pi" => {
+            "pi" | "opencode" => {
+                // A leading `--` stops option parsing, so a task beginning with
+                // `-` is a message rather than a flag.
                 args.push("--".into());
                 args.push(prompt_text(prompt));
             }
@@ -988,11 +999,13 @@ pub fn dsh_turn_patch(
     // A pin is needed whenever the model or the effort was chosen. The entry
     // replaces the whole config, so a level can only be sent with the model it
     // is validated against — `write_dsh_turn_patch` fills both from the dump.
-    let model = model.map(str::trim).filter(|m| !m.is_empty());
-    if model.is_some() || effort.map(str::trim).is_some_and(|l| !l.is_empty()) {
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        // The entry replaces the whole config and dsh validates the effort
+        // against the model, so never emit it with an empty model: if the
+        // dump did not supply one, only the stream tap is added.
         yaml.push_str(&dsh_model_patch(
             provider.unwrap_or("deepseek-official"),
-            model.unwrap_or_default(),
+            model,
             effort,
         ));
     }
@@ -1098,7 +1111,21 @@ pub fn dsh_stream_patch(module_path: &str) -> String {
 /// the parse or end the string early. Backslashes are escaped first so the
 /// quotes added afterwards stay literal.
 fn toml_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A YAML plain scalar for `value`, quoted if it carries characters a plain
@@ -1109,12 +1136,22 @@ fn yaml_scalar(value: &str, fallback: &str) -> String {
     } else {
         value.trim()
     };
+    let typed_scalar = {
+        let lower = safe.to_ascii_lowercase();
+        (safe.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && safe.chars().any(|c| c.is_ascii_digit()))
+            || matches!(lower.as_str(), "true" | "false" | "null" | "~" | "yes" | "no" | "on")
+    };
+    let plain = !safe.is_empty()
+        && !safe.starts_with('-')
+        && !safe.starts_with('.')
+        && !typed_scalar
+        && safe
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '+'));
     if safe.is_empty() {
         "''".to_owned()
-    } else if safe
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '+'))
-    {
+    } else if plain {
         safe.to_owned()
     } else {
         format!("'{}'", safe.replace('\'', "''"))
@@ -2167,5 +2204,46 @@ mod tests {
         // Nothing chosen: the CLI's own configuration stays in charge.
         assert!(claude_model_env(None).is_empty());
         assert!(claude_model_env(Some("  ")).is_empty());
+    }
+
+    #[test]
+    fn root_base_urls_keep_their_api_prefix_and_queries() {
+        let claude = spec("claude").unwrap();
+        assert_eq!(
+            base_url_for(claude, "https://gateway.example.com/api/v1"),
+            "https://gateway.example.com/api"
+        );
+        assert_eq!(
+            base_url_for(claude, "https://gateway.example.com/v1/?x=1"),
+            "https://gateway.example.com?x=1"
+        );
+    }
+
+    #[test]
+    fn generated_config_escapes_control_characters_and_typed_scalars() {
+        assert_eq!(toml_escape("a\nb\"c"), "a\\nb\\\"c");
+        let patch = dsh_model_patch("p", "foo:", None);
+        assert!(patch.contains("model: 'foo:'"), "{patch}");
+        let patch = dsh_model_patch("p", "true", None);
+        assert!(patch.contains("model: 'true'"), "{patch}");
+        // No model means no pin entry (never `model: ''`).
+        let yaml = dsh_turn_patch(Some("p"), None, Some("off"), "tap.mjs");
+        assert!(!yaml.contains("agent-default-model"), "{yaml}");
+    }
+
+    #[test]
+    fn opencode_prompt_is_separated_from_options() {
+        let (args, _) = args(
+            spec("opencode").unwrap(),
+            Permission::Ask,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Prompt::Arg("--help"),
+        );
+        assert_eq!(args[args.len() - 2], "--");
+        assert_eq!(args.last().unwrap(), "--help");
     }
 }
