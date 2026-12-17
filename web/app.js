@@ -2415,7 +2415,71 @@ function chatMeta(chat) {
   return meta;
 }
 
+/** Drops every tab and the per-project view caches when the window's project
+ * changes. The panel page survives a project switch, so without this the new
+ * project's snapshot was merged into the old project's tabs and history. */
+function resetForNewProject() {
+  for (const pane of panes) pane.root.remove();
+  panes.length = 0;
+  shownPane = null;
+  tabSeq = 0;
+  const pane = createPane("tab-0");
+  panes.push(pane);
+  shownPane = pane;
+  pane.root.hidden = false;
+  state.chats = [];
+  state.activeChatId = null;
+  state.files = null;
+  state.historySelecting = false;
+  state.historySelected = new Set();
+  state.historyDirty = true;
+  state.mention = { open: false, query: "", items: [], index: 0 };
+  if (els.mention) els.mention.hidden = true;
+  state.runningChatIds = [];
+  runningChats.clear();
+  state.liveUsage = null;
+  state.liveStartedAt = 0;
+  stopSpeedTimer();
+  els.chatTabsRow.hidden = true;
+  els.chatTabList.replaceChildren();
+  els.chatTabSignature = "";
+  els.input.value = "";
+  if (els.permissionDialog) els.permissionDialog.hidden = true;
+  renderPermissionDialog();
+  renderMessages(true, pane);
+  renderStatusPanel(pane);
+  renderFilebar();
+  renderQueue();
+  updateComposerState();
+  renderChatTabs();
+}
+
+/** Polls for a snapshot after the project closed: the plugin answers
+ * `project-none` until the next project is open in this window, then sends
+ * that project's snapshot. */
+let projectPollTimer = 0;
+function stopProjectPoll() {
+  if (projectPollTimer) clearInterval(projectPollTimer);
+  projectPollTimer = 0;
+}
+function startProjectPoll() {
+  stopProjectPoll();
+  projectPollTimer = setInterval(() => {
+    if (state.project) {
+      stopProjectPoll();
+      return;
+    }
+    post({ op: "ready" });
+  }, 700);
+}
+
 function applySnapshot(message) {
+  // A snapshot for another project means the window switched projects without
+  // a `project-closed` event reaching us first: start from a clean panel
+  // before applying the new project's state.
+  if (state.project && message.project && state.project !== message.project) {
+    resetForNewProject();
+  }
   const locale = message.locale || "en";
   if (locale !== state.locale) {
     state.locale = locale;
@@ -7927,8 +7991,21 @@ if (window.openidea) {
       case "snapshot":
         state.ready = true;
         stopReadyRetry();
+        stopProjectPoll();
         applySnapshot(message);
         showBanner("");
+        break;
+      case "project-closed":
+        // The window's project closed: drop the old project's conversation and
+        // history, then wait for the next project's snapshot.
+        stopProjectPoll();
+        resetForNewProject();
+        state.project = "";
+        setProjectRoot("");
+        startProjectPoll();
+        break;
+      case "project-none":
+        // No project is open in this window yet; the poll keeps asking.
         break;
       case "accepted": {
         // The turn started in one of the tabs: the one whose placeholder pair
@@ -8245,7 +8322,10 @@ bootstrapPane();
 applyTranslations();
 // Returning to the panel from Settings or another window is a good moment to
 // catch up on agent installs and executable approvals made meanwhile.
-window.addEventListener("focus", () => probeAgentsSilently());
+window.addEventListener("focus", () => {
+  probeAgentsSilently();
+  if (!state.project) post({ op: "ready" });
+});
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) probeAgentsSilently();
 });
