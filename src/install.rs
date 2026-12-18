@@ -249,8 +249,13 @@ pub fn blocked_script_packages(stderr: &str) -> Vec<String> {
 /// install scripts. Passing `--allow-scripts` on the command line overrides
 /// that setting wholesale, so the panel merges it back in: an install must not
 /// quietly stop running scripts the user had already approved.
-pub fn configured_allow_scripts() -> Vec<String> {
-    let out = match crate::host::run_process("npm", &["config".into(), "get".into(), "allow-scripts".into()], None) {
+pub fn configured_allow_scripts(platform: crate::shell::Platform) -> Vec<String> {
+    let out = match crate::shell::run_process(
+        platform,
+        "npm",
+        &["config".into(), "get".into(), "allow-scripts".into()],
+        None,
+    ) {
         Ok(output) if output.status == Some(0) => output.stdout,
         _ => return Vec::new(),
     };

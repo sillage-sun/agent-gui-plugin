@@ -670,11 +670,11 @@ a:focus-visible,
 
 /* The work fold: everything the turn did before its answer — reasoning rounds
    and the commands it ran — as ONE collapsible region above the reply. Its
-   summary reads "Thinking…"/"Working…" while the turn works, then "Worked for
-   Ns" once the answer has started; this is ZCode's history trigger. */
+   pinned summary names the live activity and target while the turn works, then
+   "Worked for Ns" once the answer has started. */
 .work { min-width: 0; }
 .work > summary {
-  cursor: default;
+  cursor: pointer;
   list-style: none;
   display: flex;
   align-items: center;
@@ -700,6 +700,20 @@ a:focus-visible,
 .fold-chev svg { width: 12px; height: 12px; }
 details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .fold-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The work header's live detail: the running command, path, query or newest
+   reasoning line sits beside the activity label, as the reference panel's
+   running process title does. It truncates rather than wrapping the row. */
+.work > summary .fold-label { flex: none; }
+.work-detail {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-faint);
+  font-size: var(--fs-small);
+}
+.work-detail[hidden] { display: none; }
 /* Work in progress: the label carries a slow sheen, the same "alive" cue the
    chat UIs use instead of a spinner that competes with the reply. */
 .work.live > summary .fold-label,
@@ -717,11 +731,11 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   color: transparent;
   animation: thinking-sheen 1.6s linear infinite;
 }
-/* While the turn is still working (no answer yet) the fold's header is hidden:
-   the reasoning and tool rows inside plus the turn-tail ChatLoading row carry
-   the "working" signal, as ZCode does. The body stays open and unlabelled. */
-.work.working > summary { display: none; }
-.work.working[open] > .work-body { margin-top: 0; border-left-color: transparent; padding-left: 0; }
+/* While the turn is still working the fold opens itself only for a live
+   reasoning round; during a command or tool it stays folded with its header
+   visible, naming the current activity and its concrete target (command, path,
+   query or reasoning line) while the body holds one compact summary row per
+   run of tool calls once opened. */
 @keyframes thinking-sheen {
   from { background-position: 130% 0; }
   to { background-position: -30% 0; }
@@ -768,7 +782,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 
 .t-thought { min-width: 0; }
 .t-thought > summary {
-  cursor: default;
+  cursor: pointer;
   list-style: none;
   display: flex;
   align-items: center;
@@ -784,9 +798,10 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .t-thought > summary:hover { background: var(--bg-hover); color: var(--fg); }
 .t-thought .t-thought-icon { flex: none; display: inline-flex; width: 13px; height: 13px; color: var(--fg-muted); }
 .t-thought .t-thought-icon svg { width: 13px; height: 13px; }
-/* The live one-line preview sits to the right of the label while streaming; it
-   takes the free width, clips, and scrolls left to keep the newest text in view
-   (ZCode masks both edges so a long line fades rather than hard-cuts). */
+/* The collapsed preview sits to the right of the label while the body is
+   closed: the streaming round's newest line scrolls left (masked at both edges
+   so a long line fades rather than hard-cuts), while a settled round keeps its
+   first line from the left. Hidden while the body is open. */
 .t-thought .t-thought-preview {
   display: none;
   min-width: 0;
@@ -797,7 +812,11 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   -webkit-mask-image: linear-gradient(to right, transparent 0, black 16px, black calc(100% - 4px));
   mask-image: linear-gradient(to right, transparent 0, black 16px, black calc(100% - 4px));
 }
-.t-thought.streaming .t-thought-preview { display: block; }
+.t-thought:not([open]) > summary .t-thought-preview { display: block; }
+.t-thought:not([open]):not(.streaming) > summary .t-thought-preview {
+  -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 4px), transparent 100%);
+  mask-image: linear-gradient(to right, black 0, black calc(100% - 4px), transparent 100%);
+}
 .t-thought.streaming > summary .fold-label {
   flex: none;
   white-space: nowrap;
@@ -829,11 +848,12 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 }
 
 /* A run of tool calls: one flat summary row ("Ran 3 commands"), expanding to
-   the calls. Quiet when settled; a spinner marks the live run. This mirrors
-   ZCode's grouped tool summary. */
+   the calls only when the reader opens it. Quiet when settled; a spinner
+   marks the live run and an error keeps its cross visible while folded. This
+   mirrors the reference panel's grouped process summary. */
 .tool-run { min-width: 0; }
 .tool-run > summary {
-  cursor: default;
+  cursor: pointer;
   list-style: none;
   display: flex;
   align-items: center;
@@ -854,6 +874,8 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .tool-run .t-run-status:empty { display: none; }
 .tool-run .t-run-status svg { width: 13px; height: 13px; }
 .tool-run[data-status="running"] .t-run-status { color: var(--info); }
+.tool-run[data-status="error"] .t-run-status { color: var(--danger); }
+.tool-run[data-status="error"] .t-run-label { color: var(--danger); }
 .tool-run .t-run-status .spin { animation: spin 1s linear infinite; transform-origin: 50% 50%; }
 .tool-run[open] > .tool-run-body {
   margin: 1px 0 5px 4px;
@@ -933,7 +955,9 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-control);
   background: var(--bg-elev);
-  overflow: hidden;
+  /* clip (not hidden) keeps the rounded corners while leaving the summary
+     sticky against the enclosing work-body scrollport. */
+  overflow: clip;
 }
 /* One line's worth of height, whatever the row holds: the cards stack inside a
    one-line scroller, so every call must stay exactly as tall as its summary. */
@@ -944,7 +968,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   gap: 7px;
   min-height: 28px;
   padding: 0 8px;
-  cursor: default;
+  cursor: pointer;
   list-style: none;
   user-select: none;
   font-size: var(--fs-small);
@@ -997,6 +1021,30 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 }
 .tool .t-body .t-label:first-child { margin-top: 0; }
 .tool .t-body pre { margin: 0; white-space: pre-wrap; }
+
+/* Pinned fold headers: an open thinking round, tool run, tool card or work
+   log keeps its summary row at the top of its scrollport, so collapsing never
+   requires scrolling back to the top (DeepSeek Harness pins its open Think
+   header the same way). Placed after the hover rules so the pinned background
+   does not override the hover highlight. */
+.work[open] > summary,
+.t-thought[open] > summary,
+.tool-run[open] > summary,
+.tool[open] > summary {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+.tool[open] > summary {
+  background: var(--bg-elev);
+  /* Sits below the open run's pinned summary so both stay clickable. */
+  top: calc(var(--h-control-small) + 2px);
+}
+.work[open] > summary:hover,
+.t-thought[open] > summary:hover,
+.tool-run[open] > summary:hover,
+.tool[open] > summary:hover { background: var(--bg-hover); }
 
 /* ------------------------------------------------------- status panel (composer) */
 
@@ -1451,11 +1499,15 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   flex: 1 1 auto;
   min-height: 0;
 }
+.composer.expanded .composer-field {
+  flex: 1 1 auto;
+  min-height: 0;
+}
 .composer.expanded .input {
   flex: 1 1 auto;
   min-height: 0;
   max-height: none;
-  height: auto !important;
+  height: 100% !important;
 }
 .composer-expand { margin-right: 2px; }
 .composer-expand svg[hidden] { display: none; }
@@ -1463,8 +1515,19 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
    footer fills it; keep them inside the full-screen composer instead. */
 .composer.expanded .usage-panel { bottom: auto; top: 8px; }
 .composer.expanded .mention { bottom: auto; top: 8px; max-height: min(240px, 40vh); }
+.composer-field {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 69px;
+}
 .input {
-  flex: 1;
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
   min-height: 69px;
   max-height: 390px;
   padding: 0 2px 4px;
@@ -1472,11 +1535,47 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   border: 0;
   outline: none;
   background: transparent;
-  color: var(--fg-strong);
+  /* The textarea stays the editable source of truth; the aligned mirror
+     behind it paints the same text plus the reference-chip styles. Keeping
+     the textarea's own text transparent leaves the caret and selection usable. */
+  color: transparent;
+  caret-color: var(--fg-strong);
   font-size: var(--fs);
   line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 .input::placeholder { color: var(--fg-faint); }
+.input::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+/* Same glyphs and metrics as the field so every line wraps identically; the
+   inline reference spans add colour and a background without changing width. */
+.input-mirror {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  padding: 0 2px 4px;
+  color: var(--fg-strong);
+  font-family: inherit;
+  font-size: var(--fs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  pointer-events: none;
+  user-select: none;
+}
+.input-ref {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--fg-strong);
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.input-ref-tick { color: transparent; }
+.input-ref-line { color: var(--fg-muted); }
 
 /* The control row wraps instead of clipping: in a narrow tool window the
    pickers drop to a second line rather than disappearing behind the edge. */
@@ -1962,6 +2061,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   font-size: var(--fs-small);
   font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
   transition: color var(--dur-fast) var(--ease);
 }
 .chat-tab:hover { color: var(--fg-strong); background: var(--bg-hover); }
@@ -1988,6 +2088,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   color: inherit;
   font: inherit;
   text-align: left;
+  cursor: inherit;
 }
 /* A turn running in a tab that is not on screen: the strip says so. */
 .chat-tab .history-working { flex: none; width: 11px; height: 11px; color: var(--accent); }
@@ -2573,48 +2674,71 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 
 /* ---------------------------------------------------------------- toasts */
 
+/* Every message popup shares one card: centered under the header so it never
+   covers the composer, a level-tinted icon and border, the message, and the
+   same dismiss button. */
 .toasts {
   position: fixed;
-  left: 12px;
-  right: 12px;
-  bottom: 92px;
+  top: calc(max(var(--h-header), var(--corner-h)) + 8px);
+  left: 50%;
   z-index: 60;
+  width: min(400px, calc(100% - 24px));
+  transform: translateX(-50%);
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 6px;
   pointer-events: none;
 }
 .toast {
+  --toast-accent: var(--info);
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 8px;
   max-height: 140px;
   overflow-y: auto;
-  padding: 8px 8px 8px 11px;
-  border: 1px solid var(--border-strong);
-  border-left: 3px solid var(--info);
+  padding: 8px 8px 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--toast-accent) 38%, var(--border));
   border-radius: var(--radius-control);
-  background: var(--bg-popup);
+  background: color-mix(in srgb, var(--toast-accent) 7%, var(--bg-popup));
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  color: var(--fg);
   font-size: var(--fs-small);
   line-height: 1.45;
   animation: toast-in var(--dur-fast) var(--ease);
+  transition: opacity 180ms var(--ease), transform 180ms var(--ease);
   pointer-events: auto;
 }
+.toast.warning { --toast-accent: var(--warning); }
+.toast.error { --toast-accent: var(--danger); }
+.toast.leaving { opacity: 0; transform: translateY(4px); }
+.toast-icon {
+  flex: none;
+  display: inline-flex;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  color: var(--toast-accent);
+}
+.toast-icon svg { width: 15px; height: 15px; }
 .toast-text { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .toast-close {
   flex: none;
-  padding: 0 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 19px;
+  height: 19px;
+  padding: 0;
   border: 0;
+  border-radius: var(--radius-small);
   background: transparent;
   color: var(--fg-muted);
-  font-size: 14px;
-  line-height: 1;
 }
-.toast-close:hover { color: var(--fg-strong); }
-.toast.warning { border-left-color: var(--warning); }
-.toast.error { border-left-color: var(--danger); }
-@keyframes toast-in { from { transform: translateY(4px); opacity: 0; } to { transform: none; opacity: 1; } }
+.toast-close:hover { background: var(--bg-hover); color: var(--fg-strong); }
+.toast-close:focus-visible { outline-offset: 0; }
+.toast-close svg { width: 11px; height: 11px; }
+@keyframes toast-in { from { transform: translateY(-4px); opacity: 0; } to { transform: none; opacity: 1; } }
 
 .muted { color: var(--fg-muted); }
 
@@ -3216,8 +3340,6 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   overflow-wrap: anywhere;
   user-select: all;
 }
-.dialog-copy { height: 24px; padding: 0 10px; font-size: var(--fs-small); }
-.dialog-copy:disabled { opacity: 0.7; cursor: default; }
 .dialog-note { color: var(--fg-muted); font-size: var(--fs-tiny); line-height: 1.5; }
 .dialog-input {
   width: 100%;
@@ -3247,6 +3369,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
 .dialog-file-row { display: flex; justify-content: flex-start; }
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
   margin-top: 4px;
@@ -3260,6 +3383,8 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   color: var(--fg);
 }
 .dialog-btn:hover { background: var(--bg-hover); }
+.dialog-btn:disabled { opacity: 0.7; cursor: default; }
+.dialog-btn:disabled:hover { background: transparent; }
 .dialog-btn.primary {
   border-color: transparent;
   background: var(--accent);

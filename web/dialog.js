@@ -49,6 +49,8 @@ function show({
   note,
   onCopy,
   copyLabel,
+  onSave,
+  saveLabel,
   wide,
   fileLabel,
   fileAccept,
@@ -83,9 +85,9 @@ function show({
       box.appendChild(callout);
     }
 
-    // A read-only block of monospaced text (a command to run by hand) with an
-    // optional Copy button. The text stays selectable; the button is the one-
-    // click path and reports success by swapping its own label briefly.
+    // A read-only block of monospaced text (a command to run by hand). The
+    // text stays selectable; the Copy (and optional Save) actions live in the
+    // footer row beside Close, styled as the same dialog button.
     if (code) {
       const block = document.createElement("div");
       block.className = "dialog-code-block";
@@ -93,24 +95,6 @@ function show({
       pre.className = "dialog-code";
       pre.textContent = code;
       block.appendChild(pre);
-      if (typeof onCopy === "function") {
-        const copy = document.createElement("button");
-        copy.type = "button";
-        copy.className = "dialog-btn dialog-copy";
-        copy.textContent = copyLabel || t("agent.copyCommand");
-        copy.addEventListener("click", async () => {
-          const ok = await onCopy(code);
-          if (!ok) return;
-          copy.textContent = t("msg.copied");
-          copy.disabled = true;
-          setTimeout(() => {
-            if (!copy.isConnected) return;
-            copy.textContent = copyLabel || t("agent.copyCommand");
-            copy.disabled = false;
-          }, 1200);
-        });
-        block.appendChild(copy);
-      }
       box.appendChild(block);
     }
     if (note) {
@@ -193,6 +177,44 @@ function show({
       cancel.className = "dialog-btn";
       cancel.textContent = cancelLabel || t("dialog.cancel");
       actions.appendChild(cancel);
+    }
+    if (code && typeof onSave === "function") {
+      const saveText = saveLabel || t("dialog.saveFile");
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "dialog-btn";
+      save.textContent = saveText;
+      save.addEventListener("click", async () => {
+        const ok = await onSave(code);
+        if (!ok) return;
+        save.textContent = t("msg.saved");
+        save.disabled = true;
+        setTimeout(() => {
+          if (!save.isConnected) return;
+          save.textContent = saveText;
+          save.disabled = false;
+        }, 1200);
+      });
+      actions.appendChild(save);
+    }
+    if (code && typeof onCopy === "function") {
+      const copyText = copyLabel || t("agent.copyCommand");
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "dialog-btn";
+      copy.textContent = copyText;
+      copy.addEventListener("click", async () => {
+        const ok = await onCopy(code);
+        if (!ok) return;
+        copy.textContent = t("msg.copied");
+        copy.disabled = true;
+        setTimeout(() => {
+          if (!copy.isConnected) return;
+          copy.textContent = copyText;
+          copy.disabled = false;
+        }, 1200);
+      });
+      actions.appendChild(copy);
     }
     const accept = document.createElement("button");
     accept.type = "button";
@@ -285,6 +307,8 @@ export function codeDialog(options) {
     note: options.note || "",
     onCopy: options.onCopy,
     copyLabel: options.copyLabel,
+    onSave: options.onSave,
+    saveLabel: options.saveLabel,
     wide: options.wide,
   });
 }

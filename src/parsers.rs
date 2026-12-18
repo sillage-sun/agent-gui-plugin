@@ -748,6 +748,21 @@ pub fn parse_tap_line(line: &str) -> Vec<Event> {
 // ---------------------------------------------------------------- claude
 
 fn parse_claude(v: &Value) -> Vec<Event> {
+    // Messages a subagent produces carry the launching Task/Agent call's id in
+    // `parent_tool_use_id`. They belong to the subagent's own transcript, not
+    // the main reply: when a background subagent finished after the main turn,
+    // its late text or tool events were appended to the main message, and a
+    // stretch after the final answer turned that answer into mid-turn narration
+    // inside the collapsed work fold. Permission prompts and background task
+    // notifications are main-level and stay.
+    let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
+    let parented = v
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    if parented && matches!(kind, "assistant" | "user" | "stream_event" | "result") {
+        return Vec::new();
+    }
     match v.get("type").and_then(Value::as_str) {
         // Stream-json control protocol: the CLI asks whether a tool may run
         // (`can_use_tool`) and the host answers with a `control_response`.
@@ -2327,6 +2342,36 @@ mod tests {
         assert_eq!(usage.context, 9540, "the reference total_tokens for this step");
         assert_eq!(usage.prompt, 7960);
         assert!(!usage.whole_turn);
+    }
+
+    #[test]
+    fn claude_subagent_messages_do_not_leak_into_the_main_reply() {
+        // A subagent's own stream repeats the main one with parent_tool_use_id
+        // naming the launch call. Those lines must not append to the main
+        // reply: a late background subagent's text or tool call after the main
+        // answer folded that answer into the work fold.
+        let leaked = [
+            r#"{"type":"stream_event","parent_tool_use_id":"task_1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"child"}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"task_1","message":{"content":[{"type":"text","text":"child done"},{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","parent_tool_use_id":"task_1","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"ok"}]}}"#,
+        ];
+        for line in leaked {
+            assert!(
+                parse_line(Dialect::Claude, line).is_empty(),
+                "subagent message leaked into the main turn: {line}"
+            );
+        }
+        // Main-level messages keep parsing (parent null or absent).
+        let main = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"main"}]}}"#;
+        assert!(matches!(
+            parse_line(Dialect::Claude, main).as_slice(),
+            [Event::TextBlock(text)] if text == "main"
+        ));
+        let note = r#"{"type":"system","subtype":"task_notification","tool_use_id":"tu_1","status":"completed"}"#;
+        assert!(matches!(
+            parse_line(Dialect::Claude, note).as_slice(),
+            [Event::SubagentUpdate { .. }]
+        ));
     }
 
     #[test]

@@ -1,16 +1,16 @@
-id = "alice.agent-gui"
+id = "sillage-sun.agent-gui"
 name = "Agent GUI"
-version = "0.2.0"
+version = "0.2.1"
 description = """A chat panel for terminal coding agents inside OpenIDEA.
 
 Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness `dsh`, OpenCode, Pi CLI, ZCode), type a task, and talk to it in a real conversation: streamed replies, tool calls with their results, thinking, permission modes, per-project sessions you can resume, and `@file` references taken from the project index. Run several conversations in tabs, manage agent installs and versions, configure API providers and models, and generate commit messages from the pending changes.
 
 Note: the ZCode entry runs `zcode-app-cli`, a community-packaged terminal client for the ZCode agent runtime — it is not the official ZCode build (the first-party agent CLI is built from source in github.com/zai-org/ZCode). The panel labels it as a community package.
 
-The panel is a sandboxed page with no network of its own; every agent is a program you approve on install, run in the project root. Conversations are stored in the plugin's own storage so they survive restarts."""
+The panel is a sandboxed page with no network of its own; agents and npm run through a shell you approve on install, in the project root. Conversations are stored in the plugin's own storage so they survive restarts."""
 authors = ["Agent GUI contributors"]
 license = "MIT"
-change-notes = """0.2.0 — Configuration import & export: one-click export and import of all API & model configuration (providers, API keys, enabled state, API formats and model lists) plus the commit-message settings under Settings › Import & export, with validation before replacing anything."""
+change-notes = """0.2.1 — Republished under the sillage-sun plugin id (previously alice.agent-gui), with the 0.2.0 configuration import & export: one-click export and import of all API & model configuration (providers, API keys, enabled state, API formats and model lists) plus the commit-message settings under Settings › Import & export, with validation before replacing anything."""
 categories = ["ai", "tools"]
 icon = "icons/plugin.svg"
 engines.openidea = "^1.21"
@@ -20,25 +20,13 @@ activation = ["on-view:agent-gui", "on-command:*"]
 [capabilities]
 required = ["storage", "project.read", "project.write", "editor.read", "vcs.read", "vcs.write", "ide.commands", "events"]
 optional = [
-  "process:npm",
-  "process:dsh",
-  "process:claude",
-  "process:codebuddy",
-  "process:cbc",
-  "process:codex",
-  "process:opencode",
-  "process:pi",
-  "process:zcode",
+  "process:zsh",
+  "process:bash",
+  "process:powershell",
+  "process:pwsh",
+  "process:cmd",
   "clipboard",
   "net:ask",
-  "net:127.0.0.1",
-  "net:localhost",
-  "net:api.openai.com",
-  "net:api.anthropic.com",
-  "net:generativelanguage.googleapis.com",
-  "net:api.deepseek.com",
-  "net:dashscope.aliyuncs.com",
-  "net:open.bigmodel.cn",
 ]
 
 [capabilities.reasons]
@@ -46,29 +34,17 @@ storage = "Keeps your conversations and the selected agent per project, so reope
 "project.read" = "Lists the project's files for @file references and reads the agent's working directory."
 "project.write" = "Restores a modified file to its content before the turn when you click Revert on the changed-files card."
 "editor.read" = "Reads the code you select and the file you right-click (Send Selection / Send File Path) to drop it into the chat input."
-"process:npm" = "Installs, updates and removes the agents' npm packages (`npm install -g …`)."
-"process:dsh" = "Runs DeepSeek Harness (`dsh --profile headless --json`) to answer your messages."
-"process:claude" = "Runs the Claude Code CLI to answer your messages."
-"process:codex" = "Runs the Codex CLI (`codex exec --json`) to answer your messages."
-"process:opencode" = "Runs the OpenCode CLI to answer your messages."
-"process:pi" = "Runs the Pi CLI (`pi --print --mode json`) to answer your messages."
-"process:zcode" = "Runs the community ZCode CLI (`zcode --output-format stream-json`) to answer your messages. This is the `zcode-app-cli` community package, not the official ZCode build."
-"process:codebuddy" = "Runs the CodeBuddy CLI (`codebuddy -p --output-format stream-json`) to answer your messages."
-"process:cbc" = "Runs the CodeBuddy CLI's `cbc` alias to answer your messages."
+"process:zsh" = "Runs agent CLIs, npm and version checks through zsh on macOS/Linux (fallback when bash is unavailable), so new agents need no extra process permission."
+"process:bash" = "Runs agent CLIs, npm and version checks through bash on macOS/Linux (preferred when available), so new agents need no extra process permission."
+"process:powershell" = "Runs agent CLIs, npm and version checks through Windows PowerShell on Windows (preferred when available), so new agents need no extra process permission."
+"process:pwsh" = "Runs agent CLIs, npm and version checks through PowerShell 7 on Windows when Windows PowerShell is unavailable, so new agents need no extra process permission."
+"process:cmd" = "Runs agent CLIs, npm and version checks through cmd.exe on Windows as the last-resort fallback, so new agents need no extra process permission."
 clipboard = "Lets the chat page copy a reply or paste an image into the composer."
 "vcs.read" = "Reads the pending commit's selected changes and diff for Generate Commit Message."
 "vcs.write" = "Writes the generated commit message into the Commit tool window or dialog."
 "ide.commands" = "Shows or hides OpenIDEA's built-in agent UI (the Agents tool window button, its commit-message button and the Send to Agent menus) from Settings › System Agent."
 events = "Tells the chat panel when its project closes, so it drops the old project's conversation and history and loads the newly opened project's."
-"net:ask" = "Asks before connecting to an API host you configured, either to fetch its model list or to send a new chat's first question for title generation."
-"net:127.0.0.1" = "Fetches the model list from a provider you run locally on this machine (http://127.0.0.1), and uses it to generate a chat title when you chat through that shared provider."
-"net:localhost" = "Fetches the model list from a provider you run locally on this machine (http://localhost), and uses it to generate a chat title when you chat through that shared provider."
-"net:api.openai.com" = "Fetches the model list an OpenAI API key can use, and sends the first question of a new chat to generate its title when you chat through a shared OpenAI provider."
-"net:api.anthropic.com" = "Fetches the model list an Anthropic API key can use, and sends the first question of a new chat to generate its title when you chat through a shared Anthropic provider."
-"net:generativelanguage.googleapis.com" = "Fetches the model list a Google AI API key can use, and sends the first question of a new chat to generate its title when you chat through a shared Google AI provider."
-"net:api.deepseek.com" = "Fetches the model list a DeepSeek API key can use, and sends the first question of a new chat to generate its title when you chat through a shared DeepSeek provider."
-"net:dashscope.aliyuncs.com" = "Fetches the model list an Alibaba Qwen API key can use, and sends the first question of a new chat to generate its title when you chat through a shared Alibaba Qwen provider."
-"net:open.bigmodel.cn" = "Fetches the model list a Zhipu GLM API key can use, and sends the first question of a new chat to generate its title when you chat through a shared Zhipu GLM provider."
+"net:ask" = "Asks before connecting to any API host you configure — HTTPS anywhere, or HTTP on this machine — to fetch its model list or send a new chat's first question for title generation. You can allow one request, always allow that host, or deny it."
 
 [[contributes.views]]
 id = "agent-gui"
@@ -108,7 +84,7 @@ id = "generate-commit-message"
 title = "Agent GUI: Generate Commit Message"
 category = "Agent GUI"
 icon = "icons/commit-message.svg"
-when = "!plugin.alice.agent-gui.commitBusy"
+when = "!plugin.sillage-sun.agent-gui.commitBusy"
 
 # The busy-state button shown in the same toolbar spot while the generation
 # runs. `icon = "loading"` is the host's in-progress marker; the host keeps the
@@ -119,7 +95,17 @@ id = "generate-commit-message-busy"
 title = "Agent GUI: Generate Commit Message"
 category = "Agent GUI"
 icon = "loading"
-when = "plugin.alice.agent-gui.commitBusy"
+when = "plugin.sillage-sun.agent-gui.commitBusy"
+
+# Runs after the user clicks "Allow and fetch" / "Allow and generate title" /
+# "Open permissions" on the notification a network request raises when its API
+# host needs approval. Commands count as user-invoked, so this is where the
+# host will show its `net:ask` dialog; the panel's sandboxed web page cannot
+# ask for it itself.
+[[contributes.commands]]
+id = "allow-api-host"
+title = "Agent GUI: Allow API Host"
+category = "Agent GUI"
 
 [[contributes.menus]]
 menu = "editor.context"
@@ -149,12 +135,12 @@ command = "send-file-path"
 [[contributes.menus]]
 menu = "commit.message"
 command = "generate-commit-message"
-when = "!plugin.alice.agent-gui.commitBusy"
+when = "!plugin.sillage-sun.agent-gui.commitBusy"
 
 [[contributes.menus]]
 menu = "commit.message"
 command = "generate-commit-message-busy"
-when = "plugin.alice.agent-gui.commitBusy"
+when = "plugin.sillage-sun.agent-gui.commitBusy"
 
 [[contributes.keymaps]]
 command = "send-selection"

@@ -21,6 +21,7 @@
  *   {op:"open", path, line, column}                  open a file reference
  *   {op:"prefs", agent?, permission?, model?, provider?, thinking?}  remember the panel's choices
  *   {op:"refresh-agents"}                           re-probe installed CLIs
+ *   {op:"reapprove", agent}                         probe now to raise the host's executable-approval prompt; opens Settings › Plugins if still refused
  *   {op:"permissions"}                              open Settings › Plugins › permissions
  *   {op:"setup", agent}                             show an install command
  *   {op:"open-url", url}                            open documentation
@@ -56,6 +57,7 @@ const els = {
   bannerText: $("banner-text"),
   bannerClose: $("banner-close"),
   input: $("input"),
+  inputMirror: $("input-mirror"),
   composer: document.querySelector("footer.composer"),
   expandBtn: $("expand-btn"),
   expandIcon: $("expand-icon"),
@@ -232,6 +234,9 @@ const state = {
   /** The provider id whose models are being fetched, if any. */
   fetchingModels: null,
   fetchModelsRequest: 0,
+  /** A request waiting for the user to approve its API host from the
+   * notification button; its result carries this request id. */
+  fetchModelsPending: 0,
   /** Bumped whenever the provider edit form is opened or closed, so a late
    * fetch reply can tell the form it belongs to is still the current one. */
   providerFormToken: 0,
@@ -309,6 +314,7 @@ function createPane(id) {
     nodes: new Map(),
     renderQueued: false,
     renderForce: false,
+    renderScheduled: false,
     /** The picks that shape this tab's next turn. */
     agent: state.agent,
     provider: "",
@@ -318,12 +324,19 @@ function createPane(id) {
     model: "",
     permission: state.permission,
     thinking: state.thinking,
-    /** Unsent text and attached files travel with their tab. Each entry is
-     * `{kind:"path", path}` for an @-reference / tree path, `{kind:"image",
-     * name, mime, dataUrl}` for a pasted image, or `{kind:"file", name, mime,
-     * data}` for any other pasted file. */
+    /** Unsent text and attached files travel with their tab. Text references
+     * (`path` and `path` (line N)) live inline in the draft at the caret they
+     * were inserted at; `attached` holds only pasted/dropped image and file
+     * bytes (`{kind:"image", …}` or `{kind:"file", …}`). */
     draft: "",
     attached: [],
+    /** The exact code of each inline selection token in the draft, keyed by
+     * the token text. The composer renders the compact file+line chip; the
+     * turn sent to the agent carries this selected text as a code block. */
+    selectionTexts: new Map(),
+    /** Inline path/selection chips displayed with a project-relative path,
+     * keyed by the token text, mapped to the absolute token the agent receives. */
+    pathRefs: new Map(),
     /** The chat's latest task list and subagent list (from the snapshot and
      * live stream updates), and the combined status panel's open state. */
     todos: [],
@@ -334,7 +347,8 @@ function createPane(id) {
     statusTab: "",
     statusOpen: false,
     /** Turns typed while this tab's own turn runs: sent one by one as it ends.
-     * Each is `{ id, text }`, text already carrying any attached references. */
+     * Each is `{ id, text, attachments }`, `text` already expanded with the
+     * selected code and attachments to materialise. */
     queue: [],
     /** A turn typed before this tab got its chat, waiting for that answer. */
     queued: null,
@@ -427,6 +441,8 @@ const ICONS = {
   // The trailing explanation glyph on a dropdown row: hovering it states what
   // the option allows.
   info: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.75" stroke="currentColor"/><path d="M8 7.25V11" stroke="currentColor" stroke-linecap="round"/><circle cx="8" cy="4.95" r="0.8" fill="currentColor"/></svg>',
+  warning: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.25L14 13H2L8 2.25Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6.5V9.5" stroke="currentColor" stroke-linecap="round"/><circle cx="8" cy="11.35" r="0.75" fill="currentColor"/></svg>',
+  error: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.75" stroke="currentColor"/><path d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25" stroke="currentColor" stroke-linecap="round"/></svg>',
   // The endpoint glyph the configuration picker already uses, so a provider row
   // in settings reads as the same thing as a provider entry in the composer.
   provider: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L13.5 4.25V11.75L8 14.5L2.5 11.75V4.25L8 1.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M2.5 4.25L8 7L13.5 4.25M8 7V14.5" stroke="currentColor" stroke-linejoin="round"/></svg>',
@@ -531,12 +547,19 @@ function installFollowScroll(el) {
  * frame so a hidden pane still catches up, and whichever fires first wins. */
 function scheduleRender(force = false, pane = shownPane) {
   if (force) pane.renderForce = true;
-  if (pane.renderQueued) return;
+  // A hidden tab's stream marks `renderQueued` alone (its DOM is caught up when
+  // shown). A forced request — a turn that ended in a tab behind the one on
+  // screen — must still schedule a paint: returning early on `renderQueued`
+  // left that tab's finished reply unrendered until the tab was shown, and
+  // then the stale DOM looked like it was still running.
+  if (pane.renderQueued && pane.renderScheduled) return;
   pane.renderQueued = true;
+  pane.renderScheduled = true;
   const flush = () => {
     if (!pane.renderQueued) return;
     const forced = pane.renderForce;
     pane.renderQueued = false;
+    pane.renderScheduled = false;
     pane.renderForce = false;
     if (pane.renderTimer) {
       clearTimeout(pane.renderTimer);
@@ -1062,7 +1085,9 @@ function createSegmentNode(kind) {
     chev.innerHTML = ICONS.chevron;
     const label = document.createElement("span");
     label.className = "fold-label";
-    summary.append(chev, label);
+    const detail = document.createElement("span");
+    detail.className = "work-detail";
+    summary.append(chev, label, detail);
     const body = document.createElement("div");
     body.className = "work-body";
     details.append(summary, body);
@@ -1078,6 +1103,7 @@ function createSegmentNode(kind) {
       el: details,
       details,
       label,
+      detail,
       body,
       thoughts: new Map(),
       notes: new Map(),
@@ -1345,35 +1371,34 @@ function updateSegments(message, node, force, pane, latest = true) {
 /** Draws the turn's one work fold: reasoning rounds and tool calls, in the
  * order they happened, inside a single collapsible region above the answer.
  *
- * The fold's summary reads "Thinking…"/"Working…" while the turn is still
- * working and has not answered yet, then "Worked for 12s" once the answer has
- * taken over — ZCode's history trigger. Its body holds a "Thought for Ns" fold
- * per reasoning round (the same fold ZCode draws for a reasoning row) and one
- * flat summary row per run of tool calls ("Ran 3 commands", "Explored 2
- * items"), so a turn that ran forty commands still reads as a handful of rows.
+ * While the turn works the fold opens only for a live reasoning round and its
+ * header names the live activity and target ("Running command · npm test",
+ * "Reading file · src/app.ts", "Thinking · …"); during a command or tool the
+ * fold stays folded so the log never pushes the reply around. Each run of tool
+ * calls stays a compact summary row that expands on a click. Once the answer
+ * takes over the header reads "Worked for Ns" and the whole body collapses
+ * above the always-open reply.
  */
 function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStarted) {
-  const { details, label, body } = entry;
+  const { details, label, detail, body } = entry;
   const steps = seg.steps || [];
   entry.lastMessage = message;
   const streaming = message.status === "streaming";
-  const reasoningNow = streaming && !answerStarted && steps.length > 0 && steps[steps.length - 1]?.kind === "thinking";
   const workingNow = streaming && !answerStarted;
-  // Open while the turn works with no answer yet (so the reader watches it
-  // think and run), closed once the answer starts or the turn ends. A reader's
-  // own toggle wins over the default.
+  const live = workingNow ? liveActivity(message, steps) : null;
+  // Only a reasoning round streaming live opens the work fold by itself, so
+  // the thought is readable as it arrives. While a command or tool executes
+  // the fold stays folded: its header already names the live activity and
+  // target, and expanding it would show the command log above the reply. Once
+  // the answer starts, or the turn ends, the fold closes. A reader's own toggle
+  // wins over this default.
+  const lastStep = steps[steps.length - 1];
+  const thinkingNow = workingNow && live?.activity === "thinking" && lastStep?.kind === "thinking";
   if (!details.dataset.userToggled) {
-    const open = message.workOpen === true || (message.workOpen === undefined && workingNow);
+    const open = message.workOpen === true || (message.workOpen === undefined && thinkingNow);
     if (details.open !== open) details.open = open;
   }
   details.classList.toggle("live", workingNow);
-  // While the turn works with no answer yet, the fold's own header is hidden:
-  // the reasoning rows and tool rows inside ARE the "working" view (ZCode hides
-  // its history header during a run), and the turn-tail ChatLoading row adds
-  // the orb + clock. Once the answer starts, the header returns as "Worked for
-  // Ns" over the collapsed body. That avoids a "Thinking…" label above a
-  // second "Thinking" row.
-  details.classList.toggle("working", workingNow);
   details.hidden = steps.length === 0;
   if (!steps.length) {
     // Nothing to draw: drop any children left from a previous segment list.
@@ -1385,13 +1410,16 @@ function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStart
     if (body.firstChild) body.replaceChildren();
     return;
   }
-  // The summary label: "Thinking…"/"Working…" while it works; once the answer
-  // has started (or the turn ended), the work it did, "Worked for Ns".
+  // The summary label: the live activity and its concrete detail (the command,
+  // path, query or newest reasoning line) while the turn works, so the reader
+  // can see what the agent is doing right now — the shape DeepSeek Harness
+  // uses for a running process group. Once the answer starts (or the turn
+  // ends), the same header reads "Worked for Ns".
   let labelText;
-  if (reasoningNow) {
-    labelText = t("msg.thinkingNow");
-  } else if (workingNow) {
-    labelText = t("msg.working");
+  let detailText = "";
+  if (workingNow) {
+    labelText = live.label;
+    detailText = live.detail;
   } else {
     const workMs = message.thinkingMs
       || (message.startedAt && (message.firstTextAt || message.finishedAt)
@@ -1408,6 +1436,10 @@ function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStart
       : t("msg.worked");
   }
   if (label.textContent !== labelText) label.textContent = labelText;
+  if (detail) {
+    if (detail.textContent !== detailText) detail.textContent = detailText;
+    detail.hidden = !detailText;
+  }
   // Index the turn's calls by group once per paint instead of filtering the
   // full call list for every tools step: a turn with forty calls in several
   // groups used to walk the array O(steps × calls) on every stream batch.
@@ -1535,10 +1567,13 @@ function processTools(message, step) {
   return (message.tools || []).filter((tool) => tool.group === step.group);
 }
 
-/** One reasoning round inside the work fold: a collapsed fold whose summary
- * reads "Thinking" (shimmering) while it streams and "Thought for Ns" once it
- * ends — the same shape ZCode draws for a reasoning row. Its body, opened by a
- * click, is the plain-text train of thought. */
+/** One reasoning round inside the work fold: a fold whose summary reads
+ * "Thinking…" (shimmering) while it streams and "Thought" once it ends, with a
+ * one-line preview while collapsed. Its body is the plain train of thought.
+ *
+ * A live round opens itself (see `updateThoughtFold`) because the reasoning is
+ * what the reader came to watch; once settled it keeps the reader's open state
+ * and folds away with the whole work region when the answer starts. */
 function createThoughtFold() {
   const details = document.createElement("details");
   details.className = "t-thought";
@@ -1551,9 +1586,9 @@ function createThoughtFold() {
   icon.innerHTML = ICONS.brain;
   const label = document.createElement("span");
   label.className = "fold-label";
-  // The live one-line preview: while the round streams, the newest line types
-  // itself here and scrolls left as it grows, exactly like ZCode's reasoning
-  // summary. It replaces the label while streaming and hides once settled.
+  // The collapsed preview: the streaming round's newest line (scrolling left
+  // as it grows) or a settled round's first line. It is hidden while the body
+  // is open so the summary stays a quiet title.
   const preview = document.createElement("span");
   preview.className = "t-thought-preview";
   const previewText = document.createElement("span");
@@ -1566,17 +1601,34 @@ function createThoughtFold() {
   text.className = "t-thought-text";
   body.appendChild(text);
   details.append(summary, body);
+  summary.addEventListener("click", (event) => {
+    event.preventDefault();
+    details.open = !details.open;
+    details.dataset.userToggled = "1";
+    if (details.open) updateScrollMask(body);
+  });
   installFollowScroll(body);
   return { el: details, details, label, preview, previewText, body, text };
 }
 
-/** Takes the last non-empty line of a reasoning text — the line the collapsed
- * summary shows while it streams (ZCode's `resolveReasoningStreamingSummary`). */
+/** Takes the last non-empty line of a reasoning text — the line a streaming
+ * collapsed summary shows (ZCode's `resolveReasoningStreamingSummary`). */
 function lastThinkingLine(text) {
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (line) return line;
+  }
+  return "";
+}
+
+/** Takes the first non-empty line of a settled reasoning round — the preview a
+ * collapsed thought row keeps once it is no longer streaming (dsh shows a
+ * settled reasoning row's first line). */
+function firstThinkingLine(text) {
+  for (const line of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
   }
   return "";
 }
@@ -1588,34 +1640,35 @@ function updateThoughtFold(fold, message, index, thinking, live, pane) {
   }
   fold.el.hidden = false;
   fold.el.classList.toggle("live", live);
+  fold.el.classList.toggle("streaming", live);
   if (fold.text.textContent !== thinking) fold.text.textContent = thinking;
-  // While it streams, the summary carries the newest line scrolling in view and
-  // the label ("Thinking"/"Thought") steps aside; once settled, the preview goes
-  // and the label returns. This is the "watch it think" cue.
-  const streaming = live;
-  fold.el.classList.toggle("streaming", streaming);
-  if (streaming) {
-    const line = lastThinkingLine(thinking);
-    if (fold.previewText.textContent !== line) fold.previewText.textContent = line;
-    // Keep the newest text at the right edge: the single-line viewport scrolls
-    // left as the line grows, so the newest token is always visible.
-    fold.preview.scrollLeft = fold.preview.scrollWidth;
-  } else {
-    fold.label.textContent = t("msg.thought");
-  }
-  if (streaming) fold.label.textContent = t("msg.thinkingNow");
+  // A streaming round shows its content directly — the reasoning is the reader-
+  // priority, unlike the folded tool runs below. A reader's own toggle wins and
+  // is remembered on the node; settled rounds keep their state.
+  if (live && !fold.el.dataset.userToggled) fold.el.open = true;
+  // Collapsed summary: streaming shows the newest line scrolling in view;
+  // settled keeps the first line as a stable one-line preview. Bold markers
+  // are dropped from the preview just as dsh's summary strips them.
+  const previewLine = (live ? lastThinkingLine(thinking) : firstThinkingLine(thinking))
+    .replaceAll("**", "")
+    .replace(/\s+/g, " ");
+  if (fold.previewText.textContent !== previewLine) fold.previewText.textContent = previewLine;
+  if (live) fold.preview.scrollLeft = fold.preview.scrollWidth;
+  else if (fold.preview.scrollLeft) fold.preview.scrollLeft = 0;
+  fold.label.textContent = live ? t("msg.thinkingNow") : t("msg.thought");
   // The open body follows its newest line while streaming; a reader who scrolled
   // up keeps their place (follow flag), and the mask shows there is more.
   if (fold.details.open) {
-    followScroll(fold.body);
+    if (live) followScroll(fold.body);
     updateScrollMask(fold.body);
   }
 }
 
-/** A run of tool calls as ONE flat summary row that expands to the calls — the
- * shape ZCode's grouped tool summary uses: "Ran 3 commands" / "Explored 2
- * items" / "Changed 1 file", with a representative icon and, while the run is
- * live, a spinner. Expanding it lists the calls (name, detail, status, output). */
+/** A run of tool calls as ONE compact summary row that expands to the calls —
+ * "Ran 3 commands" / "Explored 2 items" / "Changed 1 file", with a
+ * representative icon and, while any call runs, a spinner. Whether the turn is
+ * running or settled the group stays folded unless the reader opens it, so the
+ * log never buries the reasoning or reply under every command it ran. */
 function createToolSummaryRow() {
   const details = document.createElement("details");
   details.className = "tool-run";
@@ -1678,18 +1731,20 @@ function updateToolSummaryRow(message, group, tools, settled, runIndex) {
   if (entry.label.textContent !== labelText) entry.label.textContent = labelText;
   el.classList.toggle("live", running);
   el.dataset.status = running ? "running" : anyError ? "error" : "completed";
-  // Executing commands does not open the detailed list by itself: the summary
-  // row and its spinner report progress, and only a reader's click expands the
-  // calls and their output (their toggle then sticks).
+  // A group stays folded in both states (the summary row is the toggle and
+  // carries its live spinner): publishing every call by itself, as an earlier
+  // pass did, buried the reasoning and left no collapse control. Expanding
+  // waits for the reader's click, and that choice sticks.
   if (!el.dataset.userToggled && el.open) el.open = false;
   if (entry.iconCache !== iconName) {
     entry.iconCache = iconName;
     entry.icon.innerHTML = toolIcon(iconName || (tools[0] && tools[0].name));
   }
-  // The status marker only shows while live (a spinner); once finished the row
-  // is quiet, matching ZCode's collapsed group header. Write it only on change:
-  // re-assigning the same spinner markup restarts its CSS animation.
-  const statusHtml = running ? ICONS.spinner : "";
+  // A running group shows a spinner; an error shows a cross even while folded
+  // so the failed run is not hidden behind the summary. A finished clean run
+  // stays quiet, matching the reference panel's collapsed process rows. Write
+  // the marker only on change so re-assigning it does not restart the spinner.
+  const statusHtml = running ? ICONS.spinner : anyError ? ICONS.cross : "";
   if (entry.statusHtml !== statusHtml) {
     entry.statusHtml = statusHtml;
     entry.status.innerHTML = statusHtml;
@@ -1734,6 +1789,71 @@ function toolCategory(name) {
   if (/read|cat|open|view|get|list|glob|grep|search|find|webfetch|web_fetch|fetch/.test(n)) return "explore";
   if (/edit|write|patch|apply|create|replace|update|multiedit/.test(n)) return "change";
   return null;
+}
+
+/** Live activity labels for the running-process header, matching DeepSeek
+ * Harness's process titles: the reader sees what the agent is doing right now
+ * (the command, file, query or reasoning line) without opening any fold. */
+const LIVE_ACTIVITY_KEYS = {
+  thinking: "msg.liveThinking",
+  commands: "msg.liveCommands",
+  read: "msg.liveRead",
+  search: "msg.liveSearch",
+  edit: "msg.liveEdit",
+  write: "msg.liveWrite",
+  webSearch: "msg.liveWebSearch",
+  webFetch: "msg.liveWebFetch",
+  subagent: "msg.liveSubagent",
+  tool: "msg.liveTool",
+};
+
+/** The live activity family of one tool name, as fine-grained as the reference
+ * panel's categories (a shell command, a file read/search/edit/write, a web
+ * call, a subagent, or a generic call). */
+function liveToolActivity(name) {
+  const n = (name || "").toLowerCase();
+  if (/bash|shell|terminal|run|exec|command|cmd|write_stdin/.test(n)) return "commands";
+  if (/websearch|web_search/.test(n)) return "webSearch";
+  if (/webfetch|web_fetch|fetch/.test(n)) return "webFetch";
+  if (/subagent|spawn_agent|list_agents|send_message|wait_agent/.test(n)) return "subagent";
+  if (/write|create|save/.test(n)) return "write";
+  if (/edit|patch|apply|replace|update|multiedit/.test(n)) return "edit";
+  if (/grep|search|find|glob/.test(n)) return "search";
+  if (/read|cat|open|view|list|ls/.test(n)) return "read";
+  return "tool";
+}
+
+/** What a still-working turn is doing right now: the latest running tool and
+ * its concrete target, or the newest reasoning line before any call. The work
+ * fold's sticky header shows this so the reader can notice an unexpected
+ * operation and stop the turn without expanding a row first. */
+function liveActivity(message, steps) {
+  const tools = message.tools || [];
+  let running = null;
+  for (const tool of tools) {
+    if (tool.status !== "running") continue;
+    if (!running || (tool.startedAt || 0) >= (running.startedAt || 0)) running = tool;
+  }
+  if (running) {
+    const activity = liveToolActivity(running.name);
+    return {
+      activity,
+      label: t(LIVE_ACTIVITY_KEYS[activity] || "msg.liveTool"),
+      detail: summarizeInput(running.input) || running.name || "",
+    };
+  }
+  // No call in flight: show the newest reasoning line while the model is
+  // thinking it through. Right after a call settles the last step is tools,
+  // so keep the generic label rather than repeating an older thought.
+  const lastStep = steps[steps.length - 1];
+  if (lastStep && lastStep.kind === "thinking" && (lastStep.text || "").trim()) {
+    return {
+      activity: "thinking",
+      label: t("msg.liveThinking"),
+      detail: lastThinkingLine(lastStep.text).replace(/\s+/g, " ").slice(0, 160),
+    };
+  }
+  return { activity: "thinking", label: t("msg.liveThinking"), detail: "" };
 }
 
 /** Settles the work folds a message owns, once the message is in the
@@ -2332,7 +2452,9 @@ function updateToolNode(tool, entry, settled = false) {
   const lineSummary = summarizeInput(tool.input);
   if (entry.detail.textContent !== lineSummary) {
     entry.detail.textContent = lineSummary;
-    entry.detail.title = lineSummary;
+    // The row shows one ellipsized line, but the hover tip carries the whole
+    // command/path so an unexpected argument near the end stays inspectable.
+    entry.detail.title = summarizeInput(tool.input, 1000);
   }
   // A running call shows its own clock, so a long build is visibly alive.
   const started = state === "running" ? tool.startedAt || 0 : 0;
@@ -2372,16 +2494,17 @@ function updateToolNode(tool, entry, settled = false) {
   }
 }
 
-function summarizeInput(input) {
+function summarizeInput(input, limit = 120) {
   if (!input) return "";
   try {
     const value = JSON.parse(input);
     const first =
-      value.command ?? value.path ?? value.file_path ?? value.pattern ?? value.query ?? value.description ?? value.url;
-    if (typeof first === "string") return first.replace(/\s+/g, " ").slice(0, 120);
-    return JSON.stringify(value).slice(0, 120);
+      value.command ?? value.cmd ?? value.path ?? value.file_path ?? value.filePath
+      ?? value.pattern ?? value.query ?? value.description ?? value.title ?? value.url;
+    if (typeof first === "string") return first.replace(/\s+/g, " ").slice(0, limit);
+    return JSON.stringify(value).slice(0, limit);
   } catch {
-    return String(input).replace(/\s+/g, " ").slice(0, 120);
+    return String(input).replace(/\s+/g, " ").slice(0, limit);
   }
 }
 
@@ -2486,6 +2609,7 @@ function resetForNewProject() {
   els.chatTabList.replaceChildren();
   els.chatTabSignature = "";
   els.input.value = "";
+  syncInputMirror();
   if (els.permissionDialog) els.permissionDialog.hidden = true;
   renderPermissionDialog();
   renderMessages(true, pane);
@@ -4216,10 +4340,11 @@ function renderAgentList(force = false) {
         fix.className = "mini-btn primary";
         fix.textContent = t("agent.fixApproval");
         fix.addEventListener("click", () => {
-          // Probe the agent again: launching its launcher makes OpenIDEA ask
-          // the user to approve the executable, and the confirmed probe
-          // updates the card by itself.
-          post({ op: "refresh-agents", agent: agent.id });
+          // Probe immediately in this window: a host that supports it raises
+          // its executable-approval prompt here. When the executable is still
+          // refused the plugin opens Settings › Plugins at the permissions
+          // page, where the executable can be chosen again.
+          post({ op: "reapprove", agent: agent.id });
         });
         buttons.appendChild(fix);
         const note = document.createElement("div");
@@ -4606,6 +4731,7 @@ function openProviderForm(provider) {
   state.providerFormToken += 1;
   state.fetchModelsToken = 0;
   state.fetchModelsRequest = 0;
+  state.fetchModelsPending = 0;
   // The form is a secondary page in the content column: it replaces the section
   // on screen while the icon rail keeps its `providers` selection, so the way
   // back is visible (the rail's item stays lit, and the header has a back arrow).
@@ -4720,6 +4846,7 @@ function closeProviderForm({ restore = false } = {}) {
   state.providerFormToken += 1;
   state.fetchModelsToken = 0;
   state.fetchModelsRequest = 0;
+  state.fetchModelsPending = 0;
   if (state.fetchModelsTimer) {
     clearTimeout(state.fetchModelsTimer);
     state.fetchModelsTimer = 0;
@@ -5017,6 +5144,7 @@ function fetchProviderModels() {
   state.fetchModelsToken = token;
   const requestId = `${token}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   state.fetchModelsRequest = requestId;
+  state.fetchModelsPending = 0;
   state.fetchModelsTimer = setTimeout(() => {
     if (!state.fetchingModels || state.providerFormToken !== token) return;
     state.fetchingModels = null;
@@ -5342,9 +5470,30 @@ function exportConfig() {
   post({ op: "export-config" });
 }
 
-/** Shows the exported JSON (with a Copy button) and copies it right away, so
- * the one click both saves it to the clipboard and gives it a visible place to
- * select from when the clipboard is unavailable. */
+async function saveExportedConfig(text) {
+  const saveFile = window.openidea?.saveFile;
+  if (typeof saveFile !== "function") {
+    toast("error", t("config.exportSaveUnsupported"));
+    return false;
+  }
+  try {
+    const path = await saveFile({
+      name: "agent-gui-config.json",
+      data: text,
+      filters: [{ name: t("config.jsonFilter"), extensions: ["json"] }],
+    });
+    if (!path) return false;
+    toast("info", t("config.exportedSaved", { path }));
+    return true;
+  } catch (error) {
+    toast("error", t("config.exportFailed", { error: error?.message || String(error) }));
+    return false;
+  }
+}
+
+/** Shows the exported JSON (with Copy and Save-to-file actions) and copies it
+ * right away, so the one click both saves it to the clipboard and gives it a
+ * visible place to select from when the clipboard is unavailable. */
 async function showExportedConfig(text) {
   let providers = 0;
   let models = 0;
@@ -5372,8 +5521,10 @@ async function showExportedConfig(text) {
     code: text,
     confirm: t("dialog.close"),
     copyLabel: t("msg.copy"),
-    wide: true,
     onCopy: writeClipboard,
+    saveLabel: t("config.saveFile"),
+    onSave: saveExportedConfig,
+    wide: true,
   });
 }
 
@@ -6316,10 +6467,181 @@ function autoGrow() {
   // height would pin it back to the short resting size.
   if (els.composer?.classList.contains("expanded")) {
     els.input.style.height = "";
+    syncInputMirror();
     return;
   }
   els.input.style.height = "auto";
   els.input.style.height = `${Math.min(els.input.scrollHeight, 390)}px`;
+  syncInputMirror();
+}
+
+/** Matches one inline reference token: a backtick path or a backtick path
+ * followed by `(line N)` / `(lines A-B)`. */
+const INLINE_REF_PATTERN = "`([^`\\n]+)`(?: \\((?:line|lines) \\d+(?:-\\d+)?\\))?";
+
+/** Whether a backtick span in the composer is a reference chip rather than
+ * ordinary Markdown inline code (`npm test`). A selection suffix or a token
+ * this draft registered is always a reference; otherwise the content must
+ * look like a file path. */
+function isInlineRefToken(full, inner, suffix, pane) {
+  if (suffix) return true;
+  if (pane?.selectionTexts?.has(full) || pane?.pathRefs?.has(full)) return true;
+  return looksLikePath(inner);
+}
+
+function looksLikePath(text) {
+  if (!text) return false;
+  if (/^[A-Za-z]:[\\/]/.test(text)) return true;
+  if (/^(?:\\\\|\/\/|\\|\/)/.test(text)) return true;
+  if (text.includes("/") || text.includes("\\")) return true;
+  return /^[^\s`]+?\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(text);
+}
+
+/** Paints the composer mirror with the same text as the field, styling every
+ * backtick reference (`path` / `path` (line N)) as an inline chip. The spans
+ * keep the exact token text (only the backtick ticks are transparent), so
+ * wrapping and the caret keep matching the textarea byte for byte. */
+function syncInputMirror() {
+  const mirror = els.inputMirror;
+  if (!mirror) return;
+  const value = els.input.value;
+  const pane = currentPane();
+  const frag = document.createDocumentFragment();
+  const ref = new RegExp(INLINE_REF_PATTERN, "g");
+  let last = 0;
+  let match;
+  while ((match = ref.exec(value))) {
+    const full = match[0];
+    const inner = match[1];
+    const suffix = full.slice(inner.length + 2);
+    if (!isInlineRefToken(full, inner, suffix, pane)) continue;
+    if (match.index > last) frag.appendChild(document.createTextNode(value.slice(last, match.index)));
+    const chip = document.createElement("span");
+    chip.className = "input-ref";
+    const tickOpen = document.createElement("span");
+    tickOpen.className = "input-ref-tick";
+    tickOpen.textContent = "`";
+    const body = document.createElement("span");
+    body.textContent = inner;
+    const tickClose = document.createElement("span");
+    tickClose.className = "input-ref-tick";
+    tickClose.textContent = "`";
+    chip.append(tickOpen, body, tickClose);
+    if (suffix) {
+      const lines = document.createElement("span");
+      lines.className = "input-ref-line";
+      lines.textContent = suffix;
+      chip.appendChild(lines);
+    }
+    frag.appendChild(chip);
+    last = match.index + full.length;
+  }
+  if (last < value.length) frag.appendChild(document.createTextNode(value.slice(last)));
+  // A trailing newline produces no line box on its own; the zero-width space
+  // keeps the mirror's scroll height aligned with the field's.
+  if (value.endsWith("\n")) frag.appendChild(document.createTextNode("\u200b"));
+  mirror.replaceChildren(frag);
+  // Match the field's inner width (a visible scrollbar narrows it) and scroll.
+  mirror.style.width = `${els.input.clientWidth}px`;
+  mirror.style.height = `${els.input.clientHeight}px`;
+  mirror.scrollTop = els.input.scrollTop;
+}
+
+function pathRefToken(path) {
+  return `\`${path}\``;
+}
+
+function selectionRefToken(path, startLine, endLine) {
+  const lines = startLine === endLine ? `line ${startLine}` : `lines ${startLine}-${endLine}`;
+  return `\`${path}\` (${lines})`;
+}
+
+/** Registers a path chip whose displayed token uses the project-relative path
+ * while the outgoing turn carries the absolute path. */
+function registerPathRef(pane, absolute) {
+  const token = pathRefToken(relativePath(absolute));
+  pane.pathRefs.set(token, pathRefToken(absolute));
+  return token;
+}
+
+/** Registers a selection chip like `registerPathRef`, including its line
+ * suffix, and keeps the selected code under the displayed token. */
+function registerSelectionRef(pane, absolute, startLine, endLine) {
+  const token = selectionRefToken(relativePath(absolute), startLine, endLine);
+  pane.pathRefs.set(token, selectionRefToken(absolute, startLine, endLine));
+  return token;
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Expands each inline chip present in `text`: path chips become the absolute
+ * path reference the agent expects, and selection chips also carry the code
+ * the user actually selected (including part of a line) while the composer
+ * only showed the compact file + line chip. */
+function expandSelectionRefs(text, pane) {
+  const selections = pane?.selectionTexts;
+  const paths = pane?.pathRefs;
+  if (!text) return text;
+  const tokens = new Set();
+  for (const token of paths?.keys() || []) tokens.add(token);
+  for (const token of selections?.keys() || []) tokens.add(token);
+  const ordered = [...tokens]
+    .filter((token) => token && (paths?.get(token) || selections?.get(token)))
+    .sort((a, b) => b.length - a.length);
+  if (!ordered.length) return text;
+  const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "g");
+  return text.replace(pattern, (token, offset, whole) => {
+    const outgoing = paths?.get(token) || token;
+    const selected = selections?.get(token);
+    if (!selected) return outgoing;
+    const longest = (selected.match(/`+/g) || []).reduce((n, run) => Math.max(n, run.length), 0);
+    const fence = "`".repeat(Math.max(3, longest + 1));
+    // The closing fence must stand on its own line, or text following the chip
+    // would be swallowed into (or break) the code block.
+    const after = whole[offset + token.length] ?? "";
+    const tail = after === "" || after === "\n" ? "" : "\n";
+    return `${outgoing}\n\n${fence}\n${selected}\n${fence}${tail}`;
+  });
+}
+
+/** Whether `value` already holds `token` as a complete inline reference.
+ * A plain substring test would treat the path token as present inside a
+ * selection token for the same file (`path` (line N)). */
+function hasInlineRefToken(value, token) {
+  const re = new RegExp(INLINE_REF_PATTERN, "g");
+  let match;
+  while ((match = re.exec(value))) {
+    if (match[0] === token) return true;
+  }
+  return false;
+}
+
+/** Inserts one inline reference token at the composer caret (or replaces the
+ * selected text), so a file/selection reference renders where the cursor is
+ * instead of being appended to a bottom chip bar. Returns whether it was
+ * added; a token already present is not duplicated. */
+function insertInlineRef(pane, token, selectionText = "") {
+  const value = els.input.value;
+  if (selectionText && pane) pane.selectionTexts.set(token, selectionText);
+  if (hasInlineRefToken(value, token)) {
+    els.input.focus();
+    return false;
+  }
+  const start = els.input.selectionStart ?? value.length;
+  const end = els.input.selectionEnd ?? start;
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+  const lead = before && !/\s$/.test(before) ? " " : "";
+  const tail = after && !/^\s/.test(after) ? " " : "";
+  const inserted = lead + token + tail;
+  els.input.value = before + inserted + after;
+  els.input.selectionStart = els.input.selectionEnd = start + inserted.length;
+  autoGrow();
+  updateComposerState();
+  els.input.focus();
+  return true;
 }
 
 /** Expands the composer over the whole panel, or restores its resting size.
@@ -6354,21 +6676,24 @@ function sendMessage() {
     post({ op: "cancel", chatId: pane.activeChatId || "" });
     return;
   }
-  const text = els.input.value.trim();
-  const pathRefs = pathAttachmentRefs(pane);
+  const rawText = els.input.value.trim();
   const attachments = pendingAttachments(pane);
-  if (!text && !pathRefs && !attachments.length) return;
+  if (!rawText && !attachments.length) return;
   if (!pane.agent) {
     toast("warning", t("agent.noneSelected"));
     return;
   }
-  const body = pathRefs ? (text ? `${text}\n\n${pathRefs}` : pathRefs) : text;
+  // Inline selection chips carry their exact selected code; expand them into
+  // the turn the agent receives while the composer showed the compact chip.
+  const body = expandSelectionRefs(rawText, pane);
   const displayBody = attachmentDisplayText(body, attachments);
   // The composer empties at once either way: the text is now the tab's turn.
   closeMention();
   els.input.value = "";
   pane.draft = "";
   pane.attached = [];
+  pane.selectionTexts = new Map();
+  pane.pathRefs = new Map();
   renderFilebar();
   setComposerExpanded(false);
   autoGrow();
@@ -6561,11 +6886,14 @@ function unloadPaneChat(pane) {
   pane.nodes.clear();
   pane.draft = "";
   pane.attached = [];
+  pane.selectionTexts = new Map();
+  pane.pathRefs = new Map();
   pane.queued = null;
   pane.queue = [];
   pane.permissionRequests = [];
   if (pane === shownPane) {
     els.input.value = "";
+    syncInputMirror();
     state.activeChatId = null;
     closeMention();
     renderStatusPanel(pane);
@@ -6643,9 +6971,15 @@ function showPane(pane) {
   // A background tab defers transcript paints while it is hidden; catch up the
   // DOM the moment it comes on screen.
   if (pane.renderQueued) {
+    const forced = pane.renderForce;
     pane.renderQueued = false;
+    pane.renderScheduled = false;
     pane.renderForce = false;
-    renderMessages(false, pane);
+    if (pane.renderTimer) {
+      clearTimeout(pane.renderTimer);
+      pane.renderTimer = 0;
+    }
+    renderMessages(forced, pane);
   }
   els.input.value = pane.draft || "";
   autoGrow();
@@ -6712,12 +7046,14 @@ function renderChatTabs() {
     tab.className = `chat-tab${pane === shownPane ? " active" : ""}`;
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(pane === shownPane));
+    // The whole tab is the switch, not just the text inside it: the padding
+    // around the label is part of the target.
+    tab.addEventListener("click", () => showPane(pane));
     const button = document.createElement("button");
     button.type = "button";
     button.className = "chat-tab-label";
     button.textContent = label;
     button.title = label;
-    button.addEventListener("click", () => showPane(pane));
     tab.appendChild(button);
     // A turn still running in the conversation behind its tab says so here.
     if (pane.runningMessageId || runningChats.has(pane.activeChatId)) {
@@ -6819,6 +7155,21 @@ function insertText(text) {
   autoGrow();
 }
 
+/** Inserts composer text from an IDE action. A single path token is shown with
+ * the project-relative path (like the other inline chips) while the outgoing
+ * turn keeps the absolute path the plugin sent. */
+function insertComposeText(text) {
+  const pane = currentPane();
+  const raw = String(text || "");
+  const match = /^`([^`\n]+)`(\s*)$/.exec(raw);
+  if (pane && match) {
+    const token = registerPathRef(pane, match[1]);
+    insertText(token + match[2]);
+    return;
+  }
+  insertText(raw);
+}
+
 /** Records a composer-action `seq` and reports whether it is a replay the page
  * has already applied. The plugin re-sends the last action on `ready` until it
  * is acknowledged, so the same stamp can arrive more than once; a stamp at or
@@ -6835,9 +7186,9 @@ function ackCompose(seq) {
   if (typeof seq === "number") post({ op: "attach-ack", seq });
 }
 
-/** Adds file paths as attached chips on the tab on screen, skipping paths it
- * already holds and revealing the file bar. Mirrors the `@` completion's
- * attachment route, so a project-tree "send path" and an `@file` are the same. */
+/** Inserts the right-clicked file path(s) as inline reference chips at the
+ * composer caret; mirrors the `@` completion's route, so a tree "send path"
+ * and an `@file` both land as the same styled reference in the draft. */
 function attachPaths(paths) {
   const pane = currentPane();
   if (!pane) return;
@@ -6846,21 +7197,14 @@ function attachPaths(paths) {
     if (typeof raw !== "string") continue;
     const absolute = raw.trim();
     if (!absolute) continue;
-    if (!pane.attached.some((item) => item.kind === "path" && item.path === absolute)) {
-      pane.attached.push({ kind: "path", path: absolute });
-      added = true;
-    }
+    if (insertInlineRef(pane, registerPathRef(pane, absolute))) added = true;
   }
-  if (added) {
-    renderFilebar();
-    updateComposerState();
-    els.input.focus();
-  }
+  if (added) renderFilebar();
 }
 
-/** Adds a selected editor line range as a composer chip on the tab on screen.
- * The chip reads as "file + lines" (like ccgui's selection tag); the agent
- * receives the path and range when the turn is sent. */
+/** Inserts a selected editor range as an inline chip at the composer caret.
+ * The chip reads as "file + lines"; the exact selected code travels with it
+ * (kept in `pane.selectionTexts`) and is expanded into the outgoing turn. */
 function attachSelection(raw) {
   const pane = currentPane();
   if (!pane || !raw || typeof raw.path !== "string") return;
@@ -6869,35 +7213,14 @@ function attachSelection(raw) {
   const endRaw = Math.trunc(Number(raw.endLine));
   if (!path || !Number.isFinite(start) || start < 1) return;
   const end = Number.isFinite(endRaw) && endRaw >= start ? endRaw : start;
-  if (!pane.attached.some((item) =>
-    item.kind === "selection"
-    && item.path === path
-    && item.startLine === start
-    && item.endLine === end)) {
-    pane.attached.push({ kind: "selection", path, startLine: start, endLine: end });
-  }
+  const token = registerSelectionRef(pane, path, start, end);
+  const selectedText = typeof raw.text === "string" ? raw.text : "";
+  insertInlineRef(pane, token, selectedText);
   renderFilebar();
-  updateComposerState();
-  els.input.focus();
 }
 
 const MAX_PASTE_BYTES = 8 * 1024 * 1024;
 let attachmentSeq = 0;
-
-function pathAttachmentRefs(pane) {
-  return (pane?.attached || [])
-    .filter((item) => item.kind === "path" || item.kind === "selection")
-    .map((item) => {
-      if (item.kind === "selection") {
-        const lines = item.startLine === item.endLine
-          ? `line ${item.startLine}`
-          : `lines ${item.startLine}-${item.endLine}`;
-        return `\`${item.path}\` (${lines})`;
-      }
-      return `\`${item.path}\``;
-    })
-    .join(" ");
-}
 
 /** The pasted image/file entries that need to travel to the plugin as base64. */
 function pendingAttachments(pane) {
@@ -7001,9 +7324,7 @@ async function attachFiles(files) {
       const attachment = await readAttachmentFile(file);
       if (currentPane() !== pane) break;
       if (attachment.kind === "path") {
-        if (!pane.attached.some((item) => item.kind === "path" && item.path === attachment.path)) {
-          pane.attached.push(attachment);
-        }
+        insertInlineRef(pane, registerPathRef(pane, attachment.path));
         continue;
       }
       // A pasted image/file is not a project path: keep it only while its bytes
@@ -7152,8 +7473,9 @@ function closeImagePreview() {
   overlay.remove();
 }
 
-/** Paints the attached-file chips of the tab on screen: attachments belong to
- * the draft they were added to, so each tab carries its own. */
+/** Paints the pasted/dropped image and file attachments of the tab on screen.
+ * File and selection references are inline chips in the field itself, so they
+ * are not repeated here; only byte attachments need a bar above the toolbar. */
 function renderFilebar() {
   const pane = currentPane();
   const attached = pane?.attached || [];
@@ -7180,30 +7502,11 @@ function renderFilebar() {
       label.textContent = item.name || t("attachments.image");
       label.title = item.name || "";
       chip.appendChild(label);
-    } else if (item.kind === "selection") {
-      chip.classList.add("selection");
-      const range = item.startLine === item.endLine
-        ? t("attachments.line", { line: item.startLine })
-        : t("attachments.lineRange", { start: item.startLine, end: item.endLine });
-      const label = document.createElement("span");
-      label.className = "file-chip-path";
-      label.textContent = relativePath(item.path);
-      label.title = `${item.path} (${range})`;
-      const lines = document.createElement("span");
-      lines.className = "file-chip-lines";
-      lines.textContent = range;
-      lines.title = label.title;
-      chip.append(label, lines);
-    } else if (item.kind === "file") {
+    } else {
       chip.classList.add("file");
       const label = document.createElement("span");
       label.textContent = item.name || t("attachments.file");
       label.title = item.name || "";
-      chip.appendChild(label);
-    } else {
-      const label = document.createElement("span");
-      label.textContent = relativePath(item.path);
-      label.title = item.path;
       chip.appendChild(label);
     }
     const remove = document.createElement("button");
@@ -7233,7 +7536,16 @@ function editQueued(pane, index) {
   const item = pane.queue[index];
   if (!item) return;
   pane.queue.splice(index, 1);
-  insertText(item.text);
+  // Restore the compact draft (with inline chips) and the selected text the
+  // chips expand to, so editing a queued turn does not turn it into raw code.
+  // Merge rather than replace: the composer may already hold chips of its own.
+  if (item.selectionTexts instanceof Map) {
+    for (const [token, text] of item.selectionTexts) pane.selectionTexts.set(token, text);
+  }
+  if (item.pathRefs instanceof Map) {
+    for (const [token, outgoing] of item.pathRefs) pane.pathRefs.set(token, outgoing);
+  }
+  insertText(item.raw ?? item.text);
   // Put any pasted image/file back in the draft too, so editing a queued
   // message does not drop its attachments.
   for (const attachment of item.attachments || []) {
@@ -7283,20 +7595,29 @@ async function deleteQueued(pane, index) {
  * tab's own turn still runs. The composer empties; the queue shows the line with
  * its edit/delete actions. */
 function enqueueMessage(pane) {
-  const text = els.input.value.trim();
-  const pathRefs = pathAttachmentRefs(pane);
+  const rawText = els.input.value.trim();
   const attachments = pendingAttachments(pane);
-  if (!text && !pathRefs && !attachments.length) return;
+  if (!rawText && !attachments.length) return;
   if (!pane.agent) {
     toast("warning", t("agent.noneSelected"));
     return;
   }
-  const body = pathRefs ? (text ? `${text}\n\n${pathRefs}` : pathRefs) : text;
+  const body = expandSelectionRefs(rawText, pane);
   const display = attachmentDisplayText(body, attachments);
-  pane.queue.push({ id: `${pane.id}-q${++pane.seq}`, text: body, display, attachments });
+  pane.queue.push({
+    id: `${pane.id}-q${++pane.seq}`,
+    text: body,
+    raw: rawText,
+    selectionTexts: new Map(pane.selectionTexts),
+    pathRefs: new Map(pane.pathRefs),
+    display,
+    attachments,
+  });
   els.input.value = "";
   pane.draft = "";
   pane.attached = [];
+  pane.selectionTexts = new Map();
+  pane.pathRefs = new Map();
   renderFilebar();
   setComposerExpanded(false);
   autoGrow();
@@ -7389,13 +7710,13 @@ function chooseMention(index) {
   }
   const absolute = state.project ? `${state.project.replace(/[\\/]$/, "")}/${rel}` : rel;
   const pane = currentPane();
-  if (pane && !pane.attached.some((item) => item.kind === "path" && item.path === absolute)) {
-    pane.attached.push({ kind: "path", path: absolute });
-  }
-  els.input.value = value.slice(0, at) + value.slice(caret);
-  els.input.selectionStart = els.input.selectionEnd = at;
+  const token = pane ? registerPathRef(pane, absolute) : pathRefToken(absolute);
+  const after = value.slice(caret);
+  const inserted = token + (after && !/^\s/.test(after) ? " " : "");
+  els.input.value = value.slice(0, at) + inserted + after;
+  const pos = at + inserted.length;
+  els.input.selectionStart = els.input.selectionEnd = pos;
   closeMention();
-  renderFilebar();
   autoGrow();
   els.input.focus();
 }
@@ -7408,9 +7729,19 @@ function closeMention() {
 
 // ---------------------------------------------------------------- misc UI
 
+/** Every transient message — info, warning or error — uses the same card:
+ * a level-tinted icon and border, the text, and a dismiss button. The card
+ * pauses its own timer while hovered so long messages can be read. */
 function toast(level, text) {
+  const kind = level === "warning" || level === "error" ? level : "info";
   const el = document.createElement("div");
-  el.className = `toast ${level || ""}`;
+  el.className = `toast ${kind}`;
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
+  const icon = document.createElement("span");
+  icon.className = "toast-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = ICONS[kind];
+  el.appendChild(icon);
   const body = document.createElement("span");
   body.className = "toast-text";
   body.textContent = text;
@@ -7421,18 +7752,25 @@ function toast(level, text) {
   close.className = "toast-close";
   close.type = "button";
   close.setAttribute("aria-label", t("banner.close"));
-  close.textContent = "×";
-  close.addEventListener("click", () => el.remove());
+  close.title = t("banner.close");
+  close.innerHTML = ICONS.cross;
   el.appendChild(close);
+  let timer = 0;
+  const remove = () => {
+    if (!el.isConnected) return;
+    clearTimeout(timer);
+    el.classList.add("leaving");
+    setTimeout(() => el.remove(), 180);
+  };
+  const arm = (delay) => {
+    clearTimeout(timer);
+    timer = setTimeout(remove, delay);
+  };
+  close.addEventListener("click", remove);
+  el.addEventListener("mouseenter", () => clearTimeout(timer));
+  el.addEventListener("mouseleave", () => arm(kind === "error" ? 4000 : 2500));
   els.toasts.appendChild(el);
-  setTimeout(
-    () => {
-      el.style.opacity = "0";
-      el.style.transition = "opacity .2s";
-      setTimeout(() => el.remove(), 220);
-    },
-    level === "error" ? 9000 : 4200,
-  );
+  arm(kind === "error" ? 9000 : 4200);
 }
 
 function showBanner(text, isError) {
@@ -7666,6 +8004,7 @@ els.input.addEventListener("input", () => {
   autoGrow();
   updateMention();
 });
+els.input.addEventListener("scroll", syncInputMirror);
 els.input.addEventListener("paste", handleComposerPaste);
 els.input.addEventListener("dragover", (event) => {
   if (event.dataTransfer && Array.from(event.dataTransfer.types || []).includes("Files")) {
@@ -8350,12 +8689,15 @@ if (window.openidea) {
         state.versionRefreshing[message.agent] = true;
         renderAgentList();
         break;
-      case "models-fetched":
+      case "models-fetched": {
         // A reply for a form that has since been closed (or handed to another
         // provider) is dropped: merging it would pollute the list now on screen
         // with names from an endpoint the user already left.
         if (state.fetchModelsToken !== state.providerFormToken) break;
-        if (message.requestId && message.requestId !== state.fetchModelsRequest) break;
+        const requestId = message.requestId;
+        const pending = !!requestId && requestId === state.fetchModelsPending;
+        if (requestId && requestId !== state.fetchModelsRequest && !pending) break;
+        if (pending) state.fetchModelsPending = 0;
         if (state.fetchModelsTimer) {
           clearTimeout(state.fetchModelsTimer);
           state.fetchModelsTimer = 0;
@@ -8367,13 +8709,29 @@ if (window.openidea) {
           els.providerFetch.textContent = t("provider.fetchModels");
         }
         if (message.error) {
-          showProviderFetchError(t("provider.fetchFailed", { error: message.error }));
+          if (message.permission && requestId) {
+            // The host only asks about an API host from a command: the plugin
+            // shows a notification whose button runs it, and the answer comes
+            // back under this request id.
+            state.fetchModelsPending = requestId;
+            showProviderFetchError(
+              t(message.netAskGranted ? "provider.fetchAskHost" : "provider.fetchAllowNetAsk", {
+                url: message.url || "",
+              }),
+            );
+          } else if (message.permissionDenied) {
+            showProviderFetchError(t("provider.fetchHostDenied", { url: message.url || "" }));
+          } else {
+            showProviderFetchError(t("provider.fetchFailed", { error: message.error }));
+          }
         } else {
+          clearProviderFetchError();
           const models = message.models || [];
           mergeFetchedModels(models);
           if (!models.length) showProviderFetchError(t("provider.fetchEmpty"));
         }
         break;
+      }
       case "provider-key":
         if (editingProvider?.id === message.id && !state.keyDirty) {
           els.providerKey.value = message.key || "";
@@ -8442,7 +8800,7 @@ if (window.openidea) {
         // fired just as the panel mounted) would insert the text twice, so a
         // stamp at or below the last applied one is a duplicate and is dropped.
         if (applyComposeSeq(message.seq)) break;
-        insertText(message.text);
+        insertComposeText(message.text);
         ackCompose(message.seq);
         break;
       case "attach":

@@ -44,8 +44,8 @@ Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness
 
 - **Streamed replies and Markdown rendering**: replies are rendered as Markdown from the first character (paragraphs, lists, task lists, code blocks, tables, images, links). Streaming updates rebuild only the blocks that changed, so settled paragraphs, code blocks or tables are never re-rendered.
 - **Code blocks and tables**: code blocks carry a language label, a wrap toggle and a copy button (which copies the exact source), with lightweight highlighting for common languages and diffs; tables get their own horizontal scroll frame with edge shadows.
-- **Thinking**: CLIs that stream reasoning show it live; the thinking fold collapses to "Thought for Ns" once the answer starts and can be pinned open or closed. A "work log" fold above the answer summarizes the turn's thinking, command runs and file changes; the answer itself always stays open.
-- **Tool calls and process log**: each call keeps its own name, summary, clock and status marker; command output scrolls in live, and every leftover running state settles when the turn ends — no stuck spinner or fake "still working" state.
+- **Thinking**: CLIs that stream reasoning expand the active reasoning round live; while a command or tool runs the work fold stays folded by default, with its header naming the live activity and detail (such as "Running command · npm test" or "Analyzing the request · …"). Once the answer begins the whole work fold collapses to "Worked for Ns", keeping each reasoning round as a collapsible summary (with a first-line or latest-line preview while folded) and each command run as a compact summary; the answer itself always stays open.
+- **Tool calls and process log**: a run of tool calls always stays one expand/collapse summary row (for example "Ran 3 commands" or "Explored 2 items"), showing a spinner while live and a red cross on failure — it never expands every command by itself. Clicking the summary lists each call's name, command/path summary, clock and status; input and output appear only when that call is expanded, and every leftover running state settles when the turn ends.
 - **Usage and speed**: input, output, cache read/write, reasoning tokens, context occupancy, time to first token, generation time and output speed. Click the token pill for the full breakdown and a context meter.
 - **Message actions**: hover a user message to copy or edit it. Editing re-sends from that question, drops that question and every later turn, and resets the agent's native session branch.
 - **Queue while running**: press Enter while a turn runs to queue the text; queued messages can be edited back into the field or deleted. The queue is per tab.
@@ -56,7 +56,7 @@ Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness
 - **Multiple tabs**: the new-tab button in the header opens another conversation as a tab. Each tab keeps its own agent, configuration, model, thinking effort, permission mode, draft and attachments; background tabs keep streaming without disturbing the one on screen.
 - **History**: conversations are stored per project in plugin storage and survive restarts and idle reclaim (up to 40 chats per project, 300 messages per chat). The history page supports rename, delete, batch-select delete and starting a new chat.
 - **Native session resume**: CLIs with native sessions continue the same conversation (Claude Code `--resume`, Codex `resume`, DeepSeek Harness `--session-id`, Pi `--session-id`, ZCode `--resume`, CodeBuddy `--resume`); the rest receive recent turns as context.
-- **Automatic titles**: a fresh conversation gets a short title derived from its first question as soon as the turn starts (terminal controls and Markdown framing cleaned, at most 5 words / 40 bytes). When the turn runs over a shared API provider, a parallel request asks the model for a title (up to 5 words / 10 CJK characters, in the question's language); a failed request or a user rename is not overwritten.
+- **Automatic titles**: a fresh conversation gets a short title derived from its first question as soon as the turn starts (terminal controls and Markdown framing cleaned, at most 5 words / 40 bytes). When the turn runs over a shared API provider, a parallel request asks the model for a title (up to 5 words / 10 CJK characters, in the question's language) with thinking explicitly disabled; a failed request or a user rename is not overwritten.
 
 ### Permission modes
 
@@ -106,8 +106,8 @@ Four permission modes, mapped to each CLI's own flags:
 ### Input and references
 
 - **`@` file references**: typing `@` in the composer completes project files.
-- **Send selection**: `Ctrl+Alt+G` (macOS `Meta+Alt+G`) sends the editor selection to the composer as a compact file + line-range reference; with no selection it sends the file reference.
-- **Send file path**: right-click files in the Project tree, an editor tab or the editor and pick "Send File Path to Chat" to send their paths as `@` references.
+- **Send selection**: `Ctrl+Alt+G` (macOS `Meta+Alt+G`) inserts a compact file + line-range reference at the composer caret; the turn sent to the agent carries the exact selected code (including a partial-line selection). With no selection it sends the file reference.
+- **Send file path**: right-click files in the Project tree, an editor tab or the editor and pick "Send File Path to Chat" to insert their references at the composer caret. Both path and selection references render styled inline at their position in the draft rather than in a bottom chip bar.
 - **Attachments**: paste screenshots/files, drop files, or paste a `file://` URI list to create attachment chips (images show a thumbnail). On send, attachments are written to the plugin's private directory and their absolute paths plus a read hint are appended to the prompt; they can be removed or edited back out.
 - **File links**: file references in replies (such as `src/app.ts:42`) open in the editor on click.
 - **Composer toolbar**: agent, configuration, model, thinking effort and permission mode, in that order, using themed dropdown pickers rather than native `<select>` controls; the composer can expand to full screen.
@@ -121,7 +121,7 @@ Four permission modes, mapped to each CLI's own flags:
 ### Settings and UI
 
 - Settings is split into six sections: **Agents**, **API & models**, **Commit**, **Import & export**, **System Agent** and **About**.
-- **Import & export**: export or import all API & model configuration (including API keys, enabled state and model lists) plus the commit-message settings in one click; export copies the JSON to the clipboard and shows it in a dialog, and import accepts pasted JSON or a chosen file, with the plugin validating the document before replacing anything.
+- **Import & export**: export or import all API & model configuration (including API keys, enabled state and model lists) plus the commit-message settings in one click; export copies the JSON to the clipboard and shows it in a dialog, where it can also be saved as a JSON file, and import accepts pasted JSON or a chosen file, with the plugin validating the document before replacing anything.
 - **System Agent**: shows or hides OpenIDEA's built-in agent UI (the right-sidebar Agents button, its commit-message button, the Send to Agent menus and the status bar item) through the host's `agents.getAgentUiVisible` / `agents.setAgentUiVisible` actions (requires the `ide.commands` capability).
 - **About**: command and shortcut notes, why agents need approval, and the **Notify when a task ends** toggle.
 - **Theme**: uses theme variables and the expui icon set, working in Light, Dark and High Contrast themes.
@@ -176,7 +176,7 @@ openidea-plugin link           # links this folder into the IDE (no install need
 
 ## Permissions and capabilities
 
-The plugin declares required and optional capabilities in `plugin.toml`. After installing or linking, go to **Settings › Plugins › Agent GUI → View Permissions… → Allow** and grant the programs you actually use.
+The plugin declares required and optional capabilities in `plugin.toml`. After installing or linking, go to **Settings › Plugins › Agent GUI → View Permissions… → Allow** and grant the shells and capabilities you actually use.
 
 **Required capabilities**
 
@@ -195,12 +195,16 @@ The plugin declares required and optional capabilities in `plugin.toml`. After i
 
 | Capability | Purpose |
 | --- | --- |
-| `process:npm` | Installs, updates and removes agent npm packages |
-| `process:claude`, `process:codebuddy`, `process:cbc`, `process:codex`, `process:dsh`, `process:opencode`, `process:pi`, `process:zcode` | Runs the corresponding agent CLI |
+| `process:zsh`, `process:bash` | Runs agent CLIs, npm and version checks through the chosen shell on macOS/Linux (bash preferred, zsh fallback) |
+| `process:powershell`, `process:pwsh`, `process:cmd` | Runs the same commands through the chosen shell on Windows (powershell preferred, then pwsh, then cmd) |
 | `clipboard` | Copies a reply or pastes an image into the composer |
-| `net:ask` | Asks before connecting to a user-configured API host (fetching model lists, or sending a new chat's first question to generate its title with a shared API provider) |
-| `net:127.0.0.1`, `net:localhost` | Fetches model lists from local services, and sends a new chat's first question to generate its title when using that shared provider |
-| `net:api.openai.com`, `net:api.anthropic.com`, `net:generativelanguage.googleapis.com`, `net:api.deepseek.com`, `net:dashscope.aliyuncs.com`, `net:open.bigmodel.cn` | Fetches model lists from the corresponding API hosts, and sends a new chat's first question (up to 3,600 bytes) to generate its title when using that shared provider |
+| `net:ask` | Asks before connecting to any API host you configure (any HTTPS host, or HTTP on loopback), to fetch its model list or send a new chat's first question (up to 3,600 bytes) to generate its title when using a shared API provider; each host is approved separately and can be removed in the permissions page at any time |
+
+Because API addresses are configured freely by the user, the plugin declares no fixed hosts and does not request `127.0.0.1`, `localhost` or built-in vendor domains separately — it relies only on `net:ask` to ask per host at runtime. Plain HTTP to a host that is not loopback is not covered by `net:ask` and requires a static `net.http:<host>` declaration in the manifest, which the plugin cannot add at runtime.
+
+The panel is a sandboxed web page, and OpenIDEA treats web-page messages as unattended: they cannot raise the host's `net:ask` dialog. Clicking **Fetch models** for an API host that has not been approved yet therefore shows a notification with an **Allow and fetch** button (or **Open permissions** when `net:ask` itself is not allowed yet). That button runs the plugin's `Agent GUI: Allow API Host` command in a window, which is a user-invoked call, so OpenIDEA asks for the host and remembers it once allowed. In the Chinese UI the buttons read **允许并获取** / **允许并生成标题** and **打开权限设置**. A new conversation's title request that uses a shared API provider shows the same notification with **Allow and generate title** when the host is not approved yet; the short fallback title stays until then. In OpenIDEA's capability set `net:ask` is the only ask-style permission — there are no `process:ask`, `clipboard:ask` or `fs:ask` forms, so shell and clipboard grants are still changed in Settings › Plugins.
+
+Agent CLIs and npm likewise no longer declare one `process:<program>` each; they all start through a shell: `bash` then `zsh` on macOS/Linux, and `powershell`, then `pwsh`, then `cmd` on Windows. Granting at least one shell permission on the platform enables every agent and any CLI added later. Any shell grant is equivalent to running arbitrary code (high risk, like any `process:` grant), so grant it only when needed.
 
 Optional capabilities are off until granted; agent processes are spawned in the project root and terminate with the plugin process.
 
@@ -216,6 +220,7 @@ Optional capabilities are off until granted; agent processes are spawned in the 
 | `src/parsers.rs` | Event parsers per CLI dialect (Claude, Codex, Dsh, StreamJson, Pi, Zcode) |
 | `src/activity.rs` | Normalizes task lists and subagent state from tool calls |
 | `src/store.rs` | Persistence and size limits for chats, project state, API providers and panel settings |
+| `src/shell.rs` | Runs agent CLIs and npm through an approved shell (bash/zsh/powershell/pwsh/cmd) with arguments preserved verbatim |
 | `src/lib.rs` | Plugin and view implementation: spawns and polls agent processes, forwards events, saves chats, handles permissions/notifications, generates commit messages, talks to the page |
 | `web/index.html` | Panel page skeleton |
 | `web/app.js` | Panel interaction and page logic |
@@ -249,7 +254,7 @@ The page is a sandboxed web view that exchanges JSON messages with the plugin vi
 - `cargo test` — unit tests against the SDK's mock host, covering: argv and permission mapping per agent, every dialect's event parsing, version comparison, model-list parsing and presets, storage trimming, prompt building, base-URL normalization, install steps and script policy, approval-refusal cases, streaming delta reconciliation and retry rewind, etc.
 - `cargo test --test real_dsh` — runs a real end-to-end test against a locally installed `dsh`.
 - `node tools/check-web.mjs` — run after touching anything under `web/`: checks every module's syntax, that `i18n.js`'s `en`/`zh` keys match, and that no CSS blocks are duplicated.
-- Adding an agent: add an entry to `AGENTS` in `src/agents.rs`, declare the matching optional `process:<program>` capability in `plugin.toml` (and add its Chinese permission reason to `locales/zh.json` and any i18n strings as needed).
+- Adding an agent: add an entry to `AGENTS` in `src/agents.rs`; every agent shares the declared shell process permissions (`process:bash`, `process:zsh`, `process:powershell`, `process:pwsh`, `process:cmd`), so no per-CLI `process:<program>` declaration is needed (add a Chinese permission reason to `locales/zh.json` and any i18n strings as needed).
 - This is not a conventional front-end project: `web/` uses plain ES modules with no build step.
 
 ## License

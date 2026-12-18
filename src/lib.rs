@@ -17,14 +17,15 @@ mod activity;
 mod install;
 mod models;
 pub mod parsers;
+mod shell;
 mod store;
 
 use agents::{Permission, Prompt};
 use openidea_plugin::host::{self, Command};
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    CommitChange, Error, HttpRequest, Invocation, LogLevel, NotificationLevel, Plugin,
-    register_plugin,
+    CommitChange, Error, HttpRequest, Invocation, LogLevel, NotificationAction,
+    NotificationLevel, Plugin, register_plugin,
 };
 use parsers::Event as AgentEvent;
 use serde_json::{Value, json};
@@ -203,6 +204,11 @@ pub struct AgentGui {
     /// True while the queue is a silent daily sweep (keeps the cached value
     /// visible and stamps the cache time when it finishes).
     probe_sweep: bool,
+    /// A denied agent whose executable the user asked to re-approve: Settings ›
+    /// Plugins was opened for it, so the next silent probe must check it again
+    /// even though denied agents are otherwise skipped (a focus tick must not
+    /// re-raise the host's prompt after the user declined it).
+    recheck_denied: Option<&'static str>,
     /// The running install/update/uninstall job, and progress for the page.
     job: Option<install::InstallJob>,
     /// Published-version listings run in their own queue so an install or a
@@ -255,6 +261,67 @@ pub struct AgentGui {
     /// Tools the user allowed for this panel session ("本次会话允许"), by
     /// project. Kept in memory: a new plugin instance asks again.
     session_permissions: std::collections::BTreeMap<String, Vec<store::PermissionRule>>,
+    /// Whether the `net:ask` capability is granted, read at activation (the
+    /// host restarts the plugin when grants change). The panel is a sandboxed
+    /// web view, and the host treats its messages as unattended: a fetch that
+    /// needs a new host's approval can only get the host's dialog from a
+    /// command, so the page is sent a notification whose button runs one. When
+    /// `net:ask` itself is missing there is nothing to ask yet: the command
+    /// opens Settings › Plugins › Permissions instead.
+    net_ask_granted: bool,
+    /// Requests waiting for that approval, by the token the notification's
+    /// command argument carries.
+    pending_host_request: std::collections::BTreeMap<String, PendingHostRequest>,
+    /// Those tokens in insertion order, so the bound evicts the oldest parked
+    /// request instead of the lexicographically smallest token.
+    pending_host_order: std::collections::VecDeque<String>,
+}
+
+/// A network request that needs the host's `net:ask` approval. The panel's
+/// page cannot raise the host's dialog (web-view messages are unattended), so
+/// the request is parked here until the user clicks the notification action,
+/// which runs the plugin's `allow-api-host` command with the map key as its
+/// argument.
+enum PendingHostRequest {
+    /// A model-list fetch for the provider form; the result goes back to the
+    /// page under `request_id`.
+    Models {
+        id: String,
+        request_id: Option<String>,
+        url: String,
+        api_format: String,
+        api_key: String,
+    },
+    /// The auxiliary request naming a fresh conversation from its first
+    /// question; the result updates that chat's title if it still carries
+    /// `expected`.
+    Title {
+        project: String,
+        chat_id: String,
+        expected: String,
+        fallback: String,
+        dialect: String,
+        url: String,
+        request: HttpRequest,
+    },
+}
+
+impl PendingHostRequest {
+    fn token_base(&self) -> String {
+        match self {
+            Self::Models { id, request_id, .. } => request_id
+                .clone()
+                .unwrap_or_else(|| format!("fetch-{id}-{}", epoch_ms())),
+            Self::Title { chat_id, .. } => format!("title-{chat_id}-{}", epoch_ms()),
+        }
+    }
+}
+
+/// Which notice and button label a parked request uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostRequestKind {
+    Models,
+    Title,
 }
 
 /// One `can_use_tool` request from a CLI, held until the user chooses an
@@ -691,10 +758,11 @@ impl AgentGui {
         // absent (nothing pinned) or when the pinned file has since been
         // replaced. Both are fixed in Settings › Plugins, never by reinstalling.
         let mut denied: Option<String> = None;
+        let platform = shell::platform(self.project.as_deref());
         for program in &candidates {
-            // A spawn error (missing from PATH, or a withheld process grant) or
+            // A spawn error (missing from PATH, or a withheld shell grant) or
             // an empty answer both mean "not usable": try the next alias.
-            let out = match host::run_process(program, &args, None) {
+            let out = match shell::run_process(platform, program, &args, None) {
                 Ok(out) => out,
                 Err(error) => {
                     if grant_refusal(&error) {
@@ -708,7 +776,7 @@ impl AgentGui {
                         // whose file still exists changed content (a reinstall
                         // replaced it), so it always needs re-approval.
                         let gone = grant_missing_pin(&error) || pinned_file_missing(&error);
-                        let present = !gone || agent_installed_via_npm(&agent);
+                        let present = !gone || agent_installed_via_npm(&agent, platform);
                         if present {
                             denied.get_or_insert_with(|| {
                                 grant_refusal_probe(&agent, program, &error)
@@ -720,7 +788,12 @@ impl AgentGui {
             };
             // Most CLIs print the version on stdout; one that announces it on
             // stderr is still the installed launcher, so read either stream
-            // instead of probing a working CLI as missing on every sweep.
+            // instead of probing a working CLI as missing on every sweep. A
+            // shell reports a missing CLI with a non-zero status and its own
+            // "not found" line, which must not be mistaken for a version.
+            if out.status != Some(0) {
+                continue;
+            }
             let version = first_line(&out.stdout);
             let version = if version.is_empty() {
                 first_line(&out.stderr)
@@ -734,7 +807,8 @@ impl AgentGui {
             // failure there keeps the ones it already had.
             let mut models = Vec::new();
             if !agent.known_models.is_empty()
-                && let Ok(help) = host::run_process(program, &["--help".to_owned()], None)
+                && let Ok(help) = shell::run_process(platform, program, &["--help".to_owned()], None)
+                && help.status == Some(0)
             {
                 models = merge_models(Vec::new(), &help.stdout);
             }
@@ -800,6 +874,9 @@ impl AgentGui {
             }
             entry.refreshing = false;
             entry.denied = if installed { None } else { denied };
+        }
+        if installed && self.recheck_denied == Some(id) {
+            self.recheck_denied = None;
         }
         self.save_detection_cache(false);
         // A probe can be the first moment an installed agent becomes known
@@ -1574,13 +1651,14 @@ impl AgentGui {
             resolved.push_str("\n\n");
             resolved.push_str(&attachment_note);
         }
-        // On Windows an npm-installed CLI is a `.cmd` batch file, and Rust
-        // refuses to pass an argument that contains a newline to one. Agents
-        // that take the message on argv therefore get it on one line; the
-        // stdin-based ones keep their formatting. The root arrives in IPC form
-        // (`D:/code/app`), so a backslash check would never fire here.
+        // On Windows the shell command line (`cmd` / PowerShell) cannot carry
+        // a newline, and a `.cmd` shim refuses an argument containing one.
+        // Agents that take the message on argv therefore get it on one line;
+        // the stdin-based ones keep their formatting. The root arrives in IPC
+        // form (`D:/code/app`), so a backslash check would never fire here.
         let windows = agents::is_windows_path(&project);
-        let flatten = windows && agents::windows_batch_launcher(agent);
+        let platform = shell::platform(Some(&project));
+        let flatten = windows && agents::prompt_on_argv(agent);
         let resolved = if flatten {
             agents::one_line(&resolved)
         } else {
@@ -1658,7 +1736,7 @@ impl AgentGui {
         // The text actually handed to the CLI: the retry swaps in a flattened
         // copy, and a stdin prompt must carry that same copy.
         let mut sent = resolved.clone();
-        let child = match host::start(&cmd, ctx.project().as_ref()) {
+        let child = match shell::start(platform, &cmd, ctx.project().as_ref()) {
             Ok(child) => child,
             // The host only rejects a `.cmd` argument after `cmd.exe` refused
             // it, so the OS is known to be Windows here even if the path
@@ -1668,7 +1746,7 @@ impl AgentGui {
                 sent = agents::one_line(&resolved);
                 let (retry_cmd, retry_stdin) = build(&sent);
                 stdin_prompt = retry_stdin;
-                match host::start(&retry_cmd, ctx.project().as_ref()) {
+                match shell::start(platform, &retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(error) => {
                         return self.fail_turn(
@@ -3597,7 +3675,9 @@ impl AgentGui {
         // The entry is written whenever the model or the level was chosen; both
         // fields have to be present, so the absent one comes from the dump.
         let (provider, model) = if model.is_some() || effort.is_some() {
-            let dump = host::run_process(
+            let platform = shell::platform(self.project.as_deref());
+            let dump = shell::run_process(
+                platform,
                 program,
                 &[
                     "--profile".into(),
@@ -3606,6 +3686,8 @@ impl AgentGui {
                 ],
                 None,
             )
+            .ok()
+            .filter(|out| out.status == Some(0))
             .map(|out| out.stdout)
             .unwrap_or_default();
             let provider = agents::dsh_provider_from_dump(&dump);
@@ -3787,13 +3869,7 @@ impl AgentGui {
                 return;
             }
         };
-        let mut request = HttpRequest::get(&url);
-        // The plugin call itself has a 5 s budget, so the wait for the response
-        // headers must stay below it; the body is read on the timer afterwards.
-        request.timeout_ms = Some(4_000);
-        for (name, value) in models::auth_headers(&api_format, &key) {
-            request = request.header(&name, &value);
-        }
+        let request = models_request(&url, &api_format, &key);
         match host::fetch_stream(&request) {
             Ok(stream) => {
                 let status = stream.status();
@@ -3808,15 +3884,39 @@ impl AgentGui {
                 });
                 schedule_job();
             }
-            Err(Error::Denied(capability)) => {
-                // Not a "can't run a program" denial: this is the sandbox
-                // refusing the request URL's host. Name the host and the
-                // permission to grant so the message is actionable.
+            Err(Error::Denied(_)) if unaskable_http_host(&url).is_some() => {
+                // Plain HTTP to a non-loopback host is refused before the host
+                // ever asks; queuing an approval request would only loop.
                 self.send_to_page(&json!({
                     "op": "models-fetched",
                     "id": id,
                     "requestId": request_id,
-                    "error": net_denied_message(&url, &capability),
+                    "url": url.clone(),
+                    "error": net_denied_message(&url),
+                }));
+            }
+            Err(Error::Denied(_)) => {
+                // Two different reasons share this denial: the host refuses
+                // web-view messages the right to ask for a new API host (they
+                // are unattended), or `net:ask` is not granted at all. Either
+                // way a notification button runs our command, which is
+                // user-invoked and can raise the host's dialog.
+                let token = self.queue_host_request(PendingHostRequest::Models {
+                    id: id.clone(),
+                    request_id: request_id.clone(),
+                    url: url.clone(),
+                    api_format: api_format.clone(),
+                    api_key: key.clone(),
+                });
+                self.show_host_permission_notice(HostRequestKind::Models, &url, &token);
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": id,
+                    "requestId": request_id,
+                    "permission": true,
+                    "netAskGranted": self.net_ask_granted,
+                    "url": url.clone(),
+                    "error": net_denied_message(&url),
                 }));
             }
             Err(error) => {
@@ -3826,6 +3926,152 @@ impl AgentGui {
                     "requestId": request_id,
                     "error": error.to_string(),
                 }));
+            }
+        }
+    }
+
+    /// Parks a network request whose approval the host would not let a
+    /// web-view message ask for, returning the token its notification action
+    /// passes to the `allow-api-host` command.
+    fn queue_host_request(&mut self, request: PendingHostRequest) -> String {
+        let base = request.token_base();
+        let mut token = base.clone();
+        let mut n = 1;
+        while self.pending_host_request.contains_key(&token) {
+            n += 1;
+            token = format!("{base}-{n}");
+        }
+        // A bound on stale entries (repeated clicks or first messages leave
+        // one per unanswered notification); the oldest is dropped first.
+        if self.pending_host_request.len() >= 8 {
+            while let Some(oldest) = self.pending_host_order.pop_front() {
+                if self.pending_host_request.remove(&oldest).is_some() {
+                    break;
+                }
+            }
+        }
+        self.pending_host_order.push_back(token.clone());
+        self.pending_host_request.insert(token.clone(), request);
+        token
+    }
+
+    /// Tells the user why a network request needs approval and gives them a
+    /// button that runs our `allow-api-host` command (web-view messages cannot
+    /// raise the host's `net:ask` dialog; commands can).
+    fn show_host_permission_notice(&self, kind: HostRequestKind, url: &str, token: &str) {
+        let (title, body, action) =
+            host_permission_notice(kind, url, self.net_ask_granted);
+        let _ = host::notify_with_actions(
+            NotificationLevel::Warning,
+            title,
+            &body,
+            &[NotificationAction::new(action, "allow-api-host").argument(token)],
+        );
+    }
+
+    /// Runs the parked request from the notification's command. This call is
+    /// user-invoked, so `host::fetch_stream` may raise the host's `net:ask`
+    /// dialog for the API host. Without `net:ask` nothing can be asked yet:
+    /// open Settings › Plugins › Permissions for the user instead.
+    fn resume_host_request(&mut self, arg: Option<&str>) -> Result<(), Error> {
+        let Some(token) = arg.filter(|arg| !arg.is_empty()) else {
+            return Err(Error::Invalid(
+                "Open Settings › API & models in the Agent GUI panel, edit a provider and click Fetch models to allow its host."
+                    .into(),
+            ));
+        };
+        let Some(pending) = self.pending_host_request.remove(token) else {
+            return Err(Error::NotFound(
+                "that network permission request has expired; start the action again"
+                    .into(),
+            ));
+        };
+        self.pending_host_order.retain(|entry| entry != token);
+        if !self.net_ask_granted {
+            let _ = host::open_permissions();
+            if let PendingHostRequest::Models { id, request_id, url, .. } = pending {
+                self.send_to_page(&json!({
+                    "op": "models-fetched",
+                    "id": id,
+                    "requestId": request_id,
+                    "error": net_ask_missing_message(&url),
+                }));
+            }
+            return Ok(());
+        }
+        match pending {
+            PendingHostRequest::Models { id, request_id, url, api_format, api_key } => {
+                if self.model_fetch.is_some() {
+                    self.send_to_page(&json!({
+                        "op": "models-fetched",
+                        "id": id,
+                        "requestId": request_id,
+                        "error": "another model list is still loading",
+                    }));
+                    return Ok(());
+                }
+                let request = models_request(&url, &api_format, &api_key);
+                match host::fetch_stream(&request) {
+                    Ok(stream) => {
+                        let status = stream.status();
+                        self.model_fetch = Some(ModelFetch {
+                            id,
+                            request_id,
+                            status,
+                            stream,
+                            body: Vec::new(),
+                            ticks: 0,
+                        });
+                        schedule_job();
+                        Ok(())
+                    }
+                    Err(Error::Denied(_)) => {
+                        self.send_to_page(&json!({
+                            "op": "models-fetched",
+                            "id": id,
+                            "requestId": request_id,
+                            "permissionDenied": true,
+                            "url": url,
+                            "error": host_denied_message(&url),
+                        }));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.send_to_page(&json!({
+                            "op": "models-fetched",
+                            "id": id,
+                            "requestId": request_id,
+                            "error": error.to_string(),
+                        }));
+                        Ok(())
+                    }
+                }
+            }
+            PendingHostRequest::Title { project, chat_id, expected, fallback, dialect, request, .. } => {
+                if self.title_fetch.is_some() {
+                    return Ok(());
+                }
+                match host::fetch_stream(&request) {
+                    Ok(stream) => {
+                        let status = stream.status();
+                        self.title_fetch = Some(TitleFetch {
+                            project,
+                            chat_id,
+                            expected,
+                            fallback,
+                            dialect,
+                            status,
+                            stream,
+                            body: Vec::new(),
+                            ticks: 0,
+                        });
+                        schedule_job();
+                    }
+                    // The user refused the host (or the prompt could not be
+                    // shown): the deterministic fallback title already stays.
+                    Err(_) => {}
+                }
+                Ok(())
             }
         }
     }
@@ -4029,7 +4275,8 @@ impl AgentGui {
         let diff = commit_diff(&draft.changes);
         let mut prompt = models::commit_prompt(&diff, &settings.commit_prompt);
         let windows = agents::is_windows_path(&project);
-        let flatten = windows && agents::windows_batch_launcher(agent);
+        let platform = shell::platform(Some(&project));
+        let flatten = windows && agents::prompt_on_argv(agent);
         if flatten {
             prompt = agents::one_line(&prompt);
         }
@@ -4055,13 +4302,13 @@ impl AgentGui {
         };
         let (cmd, mut stdin_prompt) = build(&prompt);
         let mut sent = prompt.clone();
-        let child = match host::start(&cmd, ctx.project().as_ref()) {
+        let child = match shell::start(platform, &cmd, ctx.project().as_ref()) {
             Ok(child) => child,
             Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
                 sent = agents::one_line(&prompt);
                 let (retry_cmd, retry_stdin) = build(&sent);
                 stdin_prompt = retry_stdin;
-                match host::start(&retry_cmd, ctx.project().as_ref()) {
+                match shell::start(platform, &retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(error) => {
                         host::notify(
@@ -4129,9 +4376,9 @@ impl AgentGui {
         let Some(run) = self.commit_run.take() else {
             return;
         };
-        // The run is over whichever way it ended: the commit toolbar goes back
-        // to the plugin's own icon, and no completion popup is raised.
-        self.set_commit_busy(false);
+        // Keep the loading icon until the run's result has been handled:
+        // whichever way it ended, the toolbar returns to the plugin icon and
+        // no completion popup is raised.
         if let Some(error) = run.cli.error.clone() {
             let _ = run.cli.child.kill();
             host::notify(
@@ -4139,6 +4386,7 @@ impl AgentGui {
                 "Agent GUI — Commit message",
                 &format!("{} could not generate a commit message: {error}", run.agent_label),
             );
+            self.set_commit_busy(false);
             return;
         }
         let raw = run.cli.reply();
@@ -4151,6 +4399,7 @@ impl AgentGui {
                 format!("{} returned no commit message: {detail}", run.agent_label)
             };
             host::notify(NotificationLevel::Error, "Agent GUI — Commit message", &body);
+            self.set_commit_busy(false);
             return;
         }
         match host::set_commit_message(run.revision, &message) {
@@ -4170,6 +4419,7 @@ impl AgentGui {
                 &format!("Could not set the commit message: {error}"),
             ),
         }
+        self.set_commit_busy(false);
     }
 
     /// Starts the auxiliary model request that names a fresh conversation from
@@ -4199,8 +4449,31 @@ impl AgentGui {
             Ok(request) => request,
             Err(_) => return false,
         };
-        let Ok(stream) = host::fetch_stream(&request) else {
-            return false;
+        let url = request.url.clone();
+        let stream = match host::fetch_stream(&request) {
+            Ok(stream) => stream,
+            // Plain HTTP to a non-loopback host is not covered by `net:ask`;
+            // there is nothing the host would ask, so keep the fallback title
+            // instead of parking a request that can never succeed.
+            Err(Error::Denied(_)) if unaskable_http_host(&url).is_some() => return false,
+            Err(Error::Denied(_)) => {
+                // The page cannot ask the host: park the request for the
+                // notification's command, and let the CLI title fallback run
+                // meanwhile (the generated title only replaces the fallback
+                // while the chat still carries it).
+                let token = self.queue_host_request(PendingHostRequest::Title {
+                    project: project.to_owned(),
+                    chat_id: chat_id.to_owned(),
+                    expected: expected.to_owned(),
+                    fallback: fallback.to_owned(),
+                    dialect: route.dialect.clone(),
+                    url: url.clone(),
+                    request,
+                });
+                self.show_host_permission_notice(HostRequestKind::Title, &url, &token);
+                return false;
+            }
+            Err(_) => return false,
         };
         let status = stream.status();
         self.title_fetch = Some(TitleFetch {
@@ -4279,7 +4552,8 @@ impl AgentGui {
         if self.title_cli.is_some() {
             return false;
         }
-        let effort = title_effort(agent);
+        let effort = title_effort(agent).and_then(|level| agents::resolve_thinking(agent, Some(level)));
+        let effort = effort.as_deref();
         let patch_path = if agent.model_flag == agents::ModelFlag::Patch {
             let tag = format!("title-{}", epoch_ms());
             self.write_dsh_turn_patch(program, model, effort, &tag)
@@ -4288,7 +4562,8 @@ impl AgentGui {
         };
         let mut prompt = models::title_cli_prompt(question);
         let windows = agents::is_windows_path(project);
-        let flatten = windows && agents::windows_batch_launcher(agent);
+        let platform = shell::platform(Some(project));
+        let flatten = windows && agents::prompt_on_argv(agent);
         if flatten {
             prompt = agents::one_line(&prompt);
         }
@@ -4314,13 +4589,13 @@ impl AgentGui {
         };
         let (cmd, mut stdin_prompt) = build(&prompt);
         let mut sent = prompt.clone();
-        let child = match host::start(&cmd, ctx.project().as_ref()) {
+        let child = match shell::start(platform, &cmd, ctx.project().as_ref()) {
             Ok(child) => child,
             Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
                 sent = agents::one_line(&prompt);
                 let (retry_cmd, retry_stdin) = build(&sent);
                 stdin_prompt = retry_stdin;
-                match host::start(&retry_cmd, ctx.project().as_ref()) {
+                match shell::start(platform, &retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(_) => return false,
                 }
@@ -4549,8 +4824,9 @@ impl AgentGui {
         };
         let program = "npm";
         let args = install::command("versions", package, "");
+        let platform = shell::platform(self.project.as_deref());
         let cmd = Command::new(program).args(args);
-        match host::start(&cmd, None) {
+        match shell::start(platform, &cmd, None) {
             Ok(child) => {
                 self.version_run = Some(VersionRun {
                     id,
@@ -4562,11 +4838,13 @@ impl AgentGui {
                 schedule_version_fetch();
             }
             Err(error) => {
+                let capability = shell::named_capability(&error)
+                    .unwrap_or_else(|| format!("process:{program}"));
                 self.send_to_page(&json!({
                     "op": "versions",
                     "agent": id,
                     "error": if matches!(error, Error::Denied(_)) {
-                        format!("{}: process:{program}", t_job("denied"))
+                        format!("{}: {capability}", t_job("denied"))
                     } else {
                         error.to_string()
                     },
@@ -4813,8 +5091,9 @@ impl AgentGui {
             "status": "running",
             "line": label,
         }));
+        let platform = shell::platform(self.project.as_deref());
         let cmd = Command::new(program).args(args);
-        match host::start(&cmd, None) {
+        match shell::start(platform, &cmd, None) {
             Ok(child) => {
                 if let Some(job) = self.job.as_mut() {
                     job.child = Some(child);
@@ -4829,7 +5108,8 @@ impl AgentGui {
                 schedule_job();
             }
             Err(error) => {
-                let capability = format!("process:{program}");
+                let capability = shell::named_capability(&error)
+                    .unwrap_or_else(|| format!("process:{program}"));
                 let detail = match &error {
                     Error::Denied(_) => format!("{}: {capability}", t_job("denied")),
                     _ => format!("{}: {error}", t_job("start-failed")),
@@ -5151,7 +5431,8 @@ impl AgentGui {
             return None;
         }
         let spec = agents::spec(job.agent)?;
-        verify_launcher(spec).err().map(|failure| failure.detail)
+        let platform = shell::platform(self.project.as_deref());
+        verify_launcher(spec, platform).err().map(|failure| failure.detail)
     }
 
     /// The arguments of the current step's "allow the blocked scripts too" retry,
@@ -5177,7 +5458,8 @@ impl AgentGui {
         // own npm configuration already allowed, so this retry never takes an
         // install script away that used to run.
         let mut extra = blocked;
-        extra.extend(install::configured_allow_scripts());
+        let platform = shell::platform(self.project.as_deref());
+        extra.extend(install::configured_allow_scripts(platform));
         let args = install::allow_scripts_command(&kind, package, &version, &extra, registry);
         if let Some(job) = self.job.as_mut()
             && let Some(step) = job.steps.get_mut(job.index)
@@ -5210,7 +5492,8 @@ impl AgentGui {
         // program is fine — OpenIDEA just will not run it), so retrying the same
         // install would only replace the approved file and fail the same way.
         let spec = agents::spec(job.agent)?;
-        verify_launcher(spec).err().filter(|failure| failure.retryable)?;
+        let platform = shell::platform(self.project.as_deref());
+        verify_launcher(spec, platform).err().filter(|failure| failure.retryable)?;
         let step = job.steps.get(job.index)?;
         step.registry_retry.clone()
     }
@@ -5256,12 +5539,42 @@ impl AgentGui {
         self.push_agents(true);
     }
 
+    /// The "Re-approve executable…" button: probes the agent right away in the
+    /// current (window) invocation, so a host that supports it can raise its
+    /// executable-approval prompt — a timer-driven probe cannot, because the
+    /// prompt belongs to the window that asked. When the executable is still
+    /// refused (an older host that never prompts, or the user dismissed the
+    /// prompt), open Settings › Plugins at this plugin's permissions, where
+    /// the executable can be chosen by hand. That page is also where the
+    /// refusal itself sends the user.
+    fn op_reapprove_agent(&mut self, id: &str) {
+        let Some(agent) = agents::spec(id) else { return };
+        self.ensure_detection();
+        self.probe_queue.retain(|queued| *queued != agent.id);
+        // An explicit re-approval is not held back by a running turn or an
+        // install: waiting for every chat to finish made the click look dead.
+        self.probe_agent(agent.id);
+        let still_denied = self
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == agent.id))
+            .is_some_and(|d| d.denied.is_some());
+        if still_denied {
+            // The user may confirm the executable on the Settings page that
+            // opens; when they return, the next silent probe must re-check
+            // this agent (denied agents are otherwise skipped).
+            self.recheck_denied = Some(agent.id);
+            let _ = host::open_permissions();
+        }
+    }
+
     /// Silently re-probes agents that are not known to be installed (or need
     /// re-approval). Called when the panel regains focus or its Agents page
     /// opens, so an install or a re-authorization made meanwhile shows up
     /// without a manual refresh.
     fn queue_stale_probes(&mut self) {
         self.ensure_detection();
+        let recheck = self.recheck_denied;
         let stale: Vec<&'static str> = self
             .detected
             .as_ref()
@@ -5269,14 +5582,22 @@ impl AgentGui {
                 list.iter()
                     // A denied agent is skipped here: the user just declined the
                     // host's prompt, and a focus tick must not ask again until
-                    // they click Re-approve or the plugin is rebuilt.
-                    .filter(|d| d.installed != Some(true) && d.denied.is_none())
+                    // they click Re-approve or the plugin is rebuilt. The one
+                    // exception is an agent the user just sent to Settings to
+                    // re-approve: check it once more when they come back.
+                    .filter(|d| {
+                        d.installed != Some(true)
+                            && (d.denied.is_none() || recheck == Some(d.id))
+                    })
                     .map(|d| d.id)
                     .collect()
             })
             .unwrap_or_default();
         if stale.is_empty() {
             return;
+        }
+        if recheck.is_some_and(|id| stale.contains(&id)) {
+            self.recheck_denied = None;
         }
         for id in stale {
             if !self.probe_queue.contains(&id) {
@@ -5287,7 +5608,7 @@ impl AgentGui {
     }
 
     /// Opens Settings › Plugins at this plugin's permissions, where the user
-    /// can grant `process:<agent>` for another CLI.
+    /// can grant a shell or another capability.
     fn op_open_permissions(&mut self) {
         let _ = host::open_permissions();
     }
@@ -5587,6 +5908,12 @@ impl AgentGui {
                 self.op_refresh_agents(&msg);
                 Ok(())
             }
+            "reapprove" => {
+                self.op_reapprove_agent(
+                    msg.get("agent").and_then(Value::as_str).unwrap_or_default(),
+                );
+                Ok(())
+            }
             "provider-key" => self.ensure_project(ctx).map(|_| self.op_provider_key(&msg)),
             "save-provider" => self.ensure_project(ctx).map(|_| self.op_save_provider(&msg)),
             "fetch-models" => self.ensure_project(ctx).map(|_| self.op_fetch_models(&msg)),
@@ -5683,8 +6010,9 @@ impl AgentGui {
 }
 
 impl Plugin for AgentGui {
-    fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+    fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
         sync_settings();
+        self.net_ask_granted = ctx.has("net:ask");
         // Tells the panel when its project closes, so it can drop the old
         // project's conversation and history and wait for the new one.
         let _ = host::subscribe(openidea_plugin::EventKind::ProjectClosed);
@@ -5696,7 +6024,7 @@ impl Plugin for AgentGui {
         &mut self,
         id: &str,
         ctx: &Invocation,
-        _arg: Option<&str>,
+        arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
             "open" => {
@@ -5730,19 +6058,20 @@ impl Plugin for AgentGui {
                 // The first selection that actually holds code. A caret with no
                 // selection still inserts the file reference, so the shortcut is
                 // never a silent no-op. A real selection travels as a compact
-                // file+line-range chip (like ccgui's `@file#Lx-y`), not the raw
-                // code block: the composer stays readable and the agent reads
-                // the file itself.
-                let selected = editor
-                    .selections()?
-                    .into_iter()
-                    .find(|range| document.text_in(*range).is_some_and(|text| !text.trim().is_empty()));
+                // file+line-range chip (like ccgui's `@file#Lx-y`) together
+                // with the exact selected text: the composer stays readable,
+                // and the turn sends the code the user actually selected even
+                // when it is only part of a line.
+                let selected = editor.selections()?.into_iter().find_map(|range| {
+                    let text = document.text_in(range)?;
+                    (!text.trim().is_empty()).then(|| (range, text.to_owned()))
+                });
                 match selected {
                     None => {
                         let text = format!("`{path}` ");
                         self.deliver_compose(json!({ "op": "insert", "text": text }));
                     }
-                    Some(range) => {
+                    Some((range, selected_text)) => {
                         let start_line = range.start.line + 1;
                         let mut end_line = range.end.line + 1;
                         // A selection ending at column 0 of the line after the
@@ -5755,6 +6084,7 @@ impl Plugin for AgentGui {
                             "path": path,
                             "startLine": start_line,
                             "endLine": end_line,
+                            "text": selected_text,
                         }));
                     }
                 }
@@ -5798,6 +6128,12 @@ impl Plugin for AgentGui {
             // generation runs (swapped in by the `commitBusy` context). Clicks
             // on it do nothing; the real command returns when the run ends.
             "generate-commit-message-busy" => Ok(None),
+            // The notification action for a network request whose API host
+            // needs approval (the page's message cannot ask for it).
+            "allow-api-host" => {
+                self.resume_host_request(arg)?;
+                Ok(None)
+            }
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
@@ -6039,7 +6375,7 @@ impl LauncherFailure {
     }
 }
 
-fn verify_launcher(agent: &agents::AgentSpec) -> Result<(), LauncherFailure> {
+fn verify_launcher(agent: &agents::AgentSpec, platform: shell::Platform) -> Result<(), LauncherFailure> {
     let args: Vec<String> = agent.version_args.iter().map(|a| (*a).to_string()).collect();
     let mut names: Vec<&str> = vec![agent.program];
     if let Some(alt) = agent.alt_program {
@@ -6047,7 +6383,7 @@ fn verify_launcher(agent: &agents::AgentSpec) -> Result<(), LauncherFailure> {
     }
     let mut failure: Option<LauncherFailure> = None;
     for program in names {
-        match host::run_process(program, &args, None) {
+        match shell::run_process(platform, program, &args, None) {
             // The host refused to start it. Two different causes share this
             // shape, and neither means "not usable": the grant was never given,
             // or it was given while the program was still absent (a plugin
@@ -6093,12 +6429,14 @@ fn verify_launcher(agent: &agents::AgentSpec) -> Result<(), LauncherFailure> {
 /// The one-line reason a probe records when the host refused to run an agent's
 /// launcher. Kept short: the panel shows it as the card's hint and the fix is
 /// the same for both causes (re-confirm the executable in Settings).
-fn grant_refusal_probe(agent: &agents::AgentSpec, program: &str, error: &Error) -> String {
+fn grant_refusal_probe(_agent: &agents::AgentSpec, program: &str, error: &Error) -> String {
+    let capability = shell::named_capability(error).unwrap_or_else(|| format!("process:{program}"));
+    let tool = capability.strip_prefix("process:").unwrap_or(program);
     format!(
-        "`{program}` is installed, but OpenIDEA will not run it — the `process:{program}` permission \
-         was approved before `{program}` was on PATH (or its approved file was replaced). Choose the \
-         executable again in Settings › Plugins › {label}. ({error})",
-        label = agent.label,
+        "`{program}` was not run because OpenIDEA will not start `{tool}` — the `{capability}` \
+         permission is missing, or it was approved before `{tool}` was on PATH / its approved \
+         file was replaced. Allow `{capability}` or choose its executable in \
+         Settings › Plugins › Agent GUI › Permissions. ({error})",
     )
 }
 
@@ -6148,9 +6486,9 @@ fn npm_package_present(json: &str, package: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Asks npm (`process:npm`, which the panel already uses to install agents)
+/// Asks npm (through the granted shell, as installs already do)
 /// whether an agent's package is really installed.
-fn agent_installed_via_npm(agent: &agents::AgentSpec) -> bool {
+fn agent_installed_via_npm(agent: &agents::AgentSpec, platform: shell::Platform) -> bool {
     let Some(package) = install::package(agent) else {
         return false;
     };
@@ -6158,9 +6496,9 @@ fn agent_installed_via_npm(agent: &agents::AgentSpec) -> bool {
         .iter()
         .map(|arg| (*arg).to_string())
         .collect();
-    match host::run_process("npm", &args, None) {
-        Ok(out) => npm_package_present(&out.stdout, package),
-        Err(_) => false,
+    match shell::run_process(platform, "npm", &args, None) {
+        Ok(out) if out.status == Some(0) => npm_package_present(&out.stdout, package),
+        _ => false,
     }
 }
 
@@ -6203,14 +6541,15 @@ fn grant_refusal(error: &Error) -> bool {
 /// the program was approved when it was not on PATH (so nothing was pinned),
 /// or its approved file has since been replaced.
 fn grant_refusal_message(agent: &agents::AgentSpec, program: &str, error: &Error) -> String {
-    let capability = format!("process:{program}");
+    let capability = shell::named_capability(error).unwrap_or_else(|| format!("process:{program}"));
+    let tool = capability.strip_prefix("process:").unwrap_or(program);
     format!(
-        "{label} is installed, but OpenIDEA will not run it: the `{capability}` permission was \
-         approved while `{program}` was not yet on PATH, so there is no executable to run, and \
-         installing the CLI again does not approve it retroactively.\n\n\
-         Open Settings › Plugins › Agent GUI › Permissions, find the `{capability}` row and choose \
-         **Choose executable…** (or **Reset executable**) to confirm `{program}` where it is now \
-         installed, then try again.\n\n(`{error}`)",
+        "{label} is installed, but OpenIDEA will not run it — the `{capability}` permission is \
+         missing, or it was approved while `{tool}` was not yet on PATH (or its approved file \
+         was replaced).\n\n\
+         Open Settings › Plugins › Agent GUI › Permissions, find the `{capability}` row and \
+         allow it or choose **Choose executable…** (or **Reset executable**) to confirm \
+         `{tool}` where it is now installed, then try again.\n\n(`{error}`)",
         label = agent.label,
     )
 }
@@ -6552,20 +6891,20 @@ fn change_key(message_id: &str, path: &str) -> (String, String) {
 const CHANGE_TEXT_GONE: &str =
     "That file's before/after is no longer available: it was too large to keep, or the chat predates change capture.";
 
-/// Lowest non-off reasoning effort an agent names, so the auxiliary CLI title
-/// run stays quick. DeepSeek Harness and ZCode likewise pick the least
-/// supported reasoning effort for their title call. Only argv/config-delivered
-/// efforts are used here; a patch-file agent keeps its configured default.
+/// Effort for the auxiliary CLI title run: thinking off when the agent names
+/// an off level (`disabled`/`off`), else the lowest level it offers (Codex
+/// starts at `low`). The title is a short label, so it never spends a
+/// reasoning band. The level still goes through `agents::resolve_thinking`
+/// before reaching a flag or a patch: dsh spells off as `off` explicitly,
+/// while flag/config agents express off by omitting the setting.
 fn title_effort(agent: &agents::AgentSpec) -> Option<&'static str> {
-    if !matches!(
-        agent.thinking,
-        agents::ThinkingDelivery::Flag(_) | agents::ThinkingDelivery::Config(_)
-    ) {
+    if agent.thinking == agents::ThinkingDelivery::None {
         return None;
     }
-    ["minimal", "low"]
+    ["disabled", "off"]
         .into_iter()
         .find(|level| agent.thinking_levels.contains(level))
+        .or_else(|| agent.thinking_levels.first().copied())
 }
 
 /// The last path segment, for the diff viewer's tab title.
@@ -6573,13 +6912,174 @@ fn file_name_of(path: &str) -> String {
     path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path).to_owned()
 }
 
-/// A readable message when the sandbox denies a model-list request by host:
-/// name the host and the permission to grant, since "can't run this program"
-/// would be misleading for a network denial.
-fn net_denied_message(url: &str, capability: &str) -> String {
+/// A model-list request: the endpoint plus its auth headers. Built here and
+/// rebuilt from a parked request so the first (unattended) attempt and the
+/// command the notification button runs send exactly the same request.
+fn models_request(url: &str, api_format: &str, api_key: &str) -> HttpRequest {
+    let mut request = HttpRequest::get(url);
+    // The plugin call itself has a 5 s budget, so the wait for the response
+    // headers must stay below it; the body is read on the timer afterwards.
+    request.timeout_ms = Some(4_000);
+    for (name, value) in models::auth_headers(api_format, api_key) {
+        request = request.header(&name, &value);
+    }
+    request
+}
+
+/// The host name of a plain-HTTP URL that is not loopback, when `url` is one.
+/// `net:ask` only covers HTTPS and loopback HTTP, so such a host can never be
+/// approved at runtime: it needs a static `net.http:<host>` manifest entry.
+fn unaskable_http_host(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("").to_owned()
+    } else {
+        hostport.split(':').next().unwrap_or("").to_owned()
+    };
+    if host.is_empty() || is_loopback_host(&host) {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
+        return true;
+    }
+    let mut octets = host.split('.');
+    if octets.next() != Some("127") {
+        return false;
+    }
+    let rest: Vec<&str> = octets.collect();
+    rest.len() == 3
+        && rest
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A readable message when the sandbox denies a model-list request by host.
+/// The plugin only declares `net:ask`, so the answer is to grant that
+/// permission and approve the host when OpenIDEA asks; "can't run this
+/// program" would be misleading for a network denial. A non-loopback `http://`
+/// URL is refused before asking, so it needs a manifest declaration instead.
+fn net_denied_message(url: &str) -> String {
+    if let Some(host) = unaskable_http_host(url) {
+        return format!(
+            "The plugin cannot ask for access to plain HTTP on a non-loopback host ({host}). `net:ask` only covers HTTPS or HTTP on this machine; use HTTPS or a loopback address, or add a static `net.http:{host}` declaration to the plugin manifest (request: {url})."
+        );
+    }
     format!(
-        "The plugin is not allowed to reach this API host. Allow `{capability}` in Settings › Plugins › Agent GUI › Permissions and try again (request: {url})."
+        "The plugin is not allowed to reach this API host. Allow `net:ask` in Settings › Plugins › Agent GUI › Permissions, then approve the host when asked and try again (request: {url})."
     )
+}
+
+/// The title, body and action label of the notification that offers the
+/// command button for a network request the host would not answer from the
+/// web page. Localized from the IDE's language, like the panel's own text.
+fn host_permission_notice(
+    kind: HostRequestKind,
+    url: &str,
+    net_ask_granted: bool,
+) -> (&'static str, String, &'static str) {
+    if detect_locale() == "zh" {
+        match (kind, net_ask_granted) {
+            (HostRequestKind::Models, true) => (
+                "Agent GUI — API 主机权限",
+                format!(
+                    "Agent GUI 需要访问 {url} 的权限。点击“允许并获取”向 OpenIDEA 申请授权；可以选择仅允许本次或始终允许该主机。"
+                ),
+                "允许并获取",
+            ),
+            (HostRequestKind::Title, true) => (
+                "Agent GUI — API 主机权限",
+                format!(
+                    "Agent GUI 需要访问 {url} 来生成对话标题。点击“允许并生成标题”向 OpenIDEA 申请授权；可以选择仅允许本次或始终允许该主机。"
+                ),
+                "允许并生成标题",
+            ),
+            (HostRequestKind::Models, false) => (
+                "Agent GUI — API 主机权限",
+                format!(
+                    "要获取 {url} 的模型列表，请先在 设置 › 插件 › Agent GUI › 权限 中允许 `net:ask`，然后再次点击“获取模型”。"
+                ),
+                "打开权限设置",
+            ),
+            (HostRequestKind::Title, false) => (
+                "Agent GUI — API 主机权限",
+                format!(
+                    "要通过 {url} 生成对话标题，请先在 设置 › 插件 › Agent GUI › 权限 中允许 `net:ask`。标题目前使用备用短标题。"
+                ),
+                "打开权限设置",
+            ),
+        }
+    } else {
+        match (kind, net_ask_granted) {
+            (HostRequestKind::Models, true) => (
+                "Agent GUI — API host permission",
+                format!(
+                    "Agent GUI needs permission to reach {url}. Click “Allow and fetch” to ask OpenIDEA for access; you can allow this request once or always allow the host."
+                ),
+                "Allow and fetch",
+            ),
+            (HostRequestKind::Title, true) => (
+                "Agent GUI — API host permission",
+                format!(
+                    "Agent GUI needs permission to reach {url} to write a conversation title. Click “Allow and generate title” to ask OpenIDEA for access; you can allow this request once or always allow the host."
+                ),
+                "Allow and generate title",
+            ),
+            (HostRequestKind::Models, false) => (
+                "Agent GUI — API host permission",
+                format!(
+                    "To fetch the model list from {url}, allow `net:ask` in Settings › Plugins › Agent GUI › Permissions, then click Fetch models again."
+                ),
+                "Open permissions",
+            ),
+            (HostRequestKind::Title, false) => (
+                "Agent GUI — API host permission",
+                format!(
+                    "To write a conversation title through {url}, allow `net:ask` in Settings › Plugins › Agent GUI › Permissions. The short fallback title is used until then."
+                ),
+                "Open permissions",
+            ),
+        }
+    }
+}
+
+/// Why the command behind the notification could not fetch anything yet.
+fn net_ask_missing_message(url: &str) -> String {
+    if detect_locale() == "zh" {
+        format!(
+            "尚未允许 `net:ask` 权限。请在已打开的 设置 › 插件 › Agent GUI › 权限 中允许它，然后再次点击“获取模型”（请求：{url}）。"
+        )
+    } else {
+        format!(
+            "The `net:ask` permission is not allowed yet. Allow it in Settings › Plugins › Agent GUI › Permissions (opened for you), then click Fetch models again (request: {url})."
+        )
+    }
+}
+
+/// Why the user-invoked retry was not allowed either: the host's approval
+/// dialog was denied or dismissed (or could not be shown), or its 30 s
+/// cooldown after a refusal is still running.
+fn host_denied_message(url: &str) -> String {
+    if detect_locale() == "zh" {
+        format!(
+            "未允许访问该 API 主机。再次点击“获取模型”可重新申请（请求：{url}）。"
+        )
+    } else {
+        format!(
+            "Access to this API host was not allowed. Click Fetch models again to ask again (request: {url})."
+        )
+    }
 }
 
 /// The first non-empty line of a CLI's `--version` output.
@@ -7826,6 +8326,7 @@ mod tests {
         assert_eq!(action["path"], "/project/src/app.rs");
         assert_eq!(action["startLine"], 2);
         assert_eq!(action["endLine"], 2);
+        assert_eq!(action["text"], "let x = 1;", "the exact selected text travels too");
         assert!(action["seq"].as_u64().is_some(), "the action carries a seq");
     }
 
@@ -8099,7 +8600,7 @@ mod tests {
         use openidea_plugin::mock::MockHost;
         use openidea_plugin::views::{ViewEvent, Views};
         let mock = MockHost::install()
-            .with_capabilities(&["project.read", "storage", "process:opencode"]);
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
         mock.set_project_root(Some("/project"));
         let mut gui = AgentGui::default();
         let drive = |gui: &mut AgentGui, text: &str| {
@@ -8168,7 +8669,7 @@ mod tests {
         use openidea_plugin::mock::MockHost;
         use openidea_plugin::views::{ViewEvent, Views};
         let mock = MockHost::install()
-            .with_capabilities(&["project.read", "storage", "process:opencode"]);
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
         mock.set_project_root(Some("/project"));
         let mut gui = AgentGui::default();
         let drive = |gui: &mut AgentGui, text: &str| {
@@ -8223,7 +8724,7 @@ mod tests {
         use openidea_plugin::mock::MockHost;
         use openidea_plugin::views::{ViewEvent, Views};
         let mock = MockHost::install()
-            .with_capabilities(&["project.read", "storage", "process:opencode", "process:claude"]);
+            .with_capabilities(&["project.read", "storage", "process:bash", "process:claude"]);
         mock.set_project_root(Some("/project"));
         let mut gui = AgentGui::default();
         let drive = |gui: &mut AgentGui, text: &str| {
@@ -8278,7 +8779,7 @@ mod tests {
         use openidea_plugin::mock::MockHost;
         use openidea_plugin::views::{ViewEvent, Views};
         let mock = MockHost::install()
-            .with_capabilities(&["project.read", "storage", "process:opencode", "process:claude"]);
+            .with_capabilities(&["project.read", "storage", "process:bash", "process:claude"]);
         mock.set_project_root(Some("/project"));
         let mut gui = AgentGui::default();
         let drive = |gui: &mut AgentGui, text: &str| {
@@ -8587,6 +9088,73 @@ mod tests {
     }
 
     #[test]
+    fn reapprove_probes_immediately_and_opens_permissions_when_still_denied() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        // No `process:codex` grant: the probe records the host's refusal as a
+        // denied agent instead of "not installed".
+        drive(&mut gui, r#"{"op":"reapprove","agent":"codex"}"#);
+        let codex = gui
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == "codex"))
+            .expect("codex is tracked");
+        assert_eq!(codex.installed, Some(false));
+        assert!(codex.denied.is_some(), "the refusal is remembered: {:?}", codex.denied);
+        assert_eq!(
+            mock.opened_permissions(),
+            1,
+            "a refusal that no prompt resolved opens Settings › Plugins"
+        );
+        assert_eq!(gui.recheck_denied, Some("codex"));
+        // The user may approve the executable on that page: coming back to the
+        // panel re-checks the denied agent once, then stops skipping it again.
+        drive(&mut gui, r#"{"op":"refresh-agents","silent":true}"#);
+        assert!(gui.probe_queue.contains(&"codex"), "the re-approval is re-checked");
+        assert_eq!(gui.recheck_denied, None, "only the one check is forced");
+    }
+
+    #[test]
+    fn reapprove_updates_the_card_when_the_executable_is_approved() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        mock.on_process("bash", |args, _| {
+            assert_eq!(args.first().map(String::as_str), Some("-c"));
+            assert!(args.iter().any(|a| a == "codex"), "the shell wrapper runs the probed CLI");
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "codex 1.2.3\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"reapprove","agent":"codex"}"#);
+        let codex = gui
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == "codex"))
+            .expect("codex is tracked");
+        assert_eq!(codex.installed, Some(true));
+        assert_eq!(codex.version.as_deref(), Some("codex 1.2.3"));
+        assert!(codex.denied.is_none());
+        assert_eq!(mock.opened_permissions(), 0, "no Settings detour when the probe succeeds");
+    }
+
+    #[test]
     fn an_idle_chat_settles_running_subagents_with_its_interrupted_reply() {
         let mut chat = Chat::new("chat-1".into(), "claude", "ask");
         let mut message = Message::assistant("msg-1".into());
@@ -8628,16 +9196,257 @@ mod tests {
     }
 
     #[test]
-    fn a_network_denial_names_the_host_permission() {
-        let text = net_denied_message("http://127.0.0.1:11434/v1/models", "net:127.0.0.1");
+    fn a_network_denial_points_to_net_ask() {
+        let text = net_denied_message("http://127.0.0.1:11434/v1/models");
         assert!(
-            text.contains("net:127.0.0.1"),
+            text.contains("`net:ask`"),
             "the capability to grant is named"
         );
         assert!(text.contains("127.0.0.1:11434"), "the request URL is shown");
         assert!(
             !text.contains("run this program"),
             "a network denial is not a program denial"
+        );
+        assert!(net_denied_message("http://localhost:11434/v1/models").contains("`net:ask`"));
+        assert!(net_denied_message("https://api.example.com/v1/models").contains("`net:ask`"));
+        assert!(
+            net_denied_message("http://127.0.0.1.evil.example/v1/models")
+                .contains("`net.http:127.0.0.1.evil.example`"),
+            "a host that merely starts with 127. is not loopback"
+        );
+
+        let lan = net_denied_message("http://192.168.1.10:11434/v1/models");
+        assert!(lan.contains("`net.http:192.168.1.10`"), "{lan}");
+        assert!(lan.contains("192.168.1.10:11434"), "{lan}");
+        assert!(!lan.contains("Allow `net:ask`"), "net:ask cannot cover plain HTTP on a LAN host");
+    }
+
+    #[test]
+    fn fetch_models_approval_runs_through_a_notification_command() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:ask",
+            "net:api.example.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let allowed = Arc::new(AtomicBool::new(false));
+        let gate = allowed.clone();
+        mock.on_fetch(move |req| {
+            assert_eq!(req.url, "https://api.example.com/v1/models");
+            if !gate.load(Ordering::SeqCst) {
+                return Err(Error::Denied("net:api.example.com".into()));
+            }
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"data":[{"id":"m1"}]}"#.to_vec(),
+            })
+        });
+        let mut gui = AgentGui::default();
+        gui.net_ask_granted = true;
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(
+                json!({
+                    "op": "fetch-models",
+                    "id": "p1",
+                    "requestId": "r1",
+                    "baseUrl": "https://api.example.com/v1",
+                    "apiFormat": "openai-chat-completions",
+                    "apiKey": "k",
+                })
+                .to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+
+        let permission = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|v| v["op"] == "models-fetched")
+            .expect("the page is told why nothing was fetched");
+        assert_eq!(permission["permission"], true);
+        assert_eq!(permission["netAskGranted"], true);
+        assert_eq!(permission["requestId"], "r1");
+        assert_eq!(permission["url"], "https://api.example.com/v1/models");
+
+        let notice = mock
+            .notifications_with_actions()
+            .pop()
+            .expect("a notification offers the command button");
+        assert_eq!(notice.notification.title, "Agent GUI — API host permission");
+        assert_eq!(notice.actions.len(), 1);
+        assert_eq!(notice.actions[0].command, "allow-api-host");
+        assert_eq!(notice.actions[0].label, "Allow and fetch");
+        let action = &notice.actions[0];
+        let token = action.argument.clone().expect("the request token");
+
+        // Clicking the notification runs the command, which the host counts
+        // as user-invoked, so the retry can raise the net:ask dialog.
+        allowed.store(true, Ordering::SeqCst);
+        Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), Some(&token))
+            .expect("the command runs");
+        assert!(gui.model_fetch.is_some(), "the stream is open");
+        while gui.model_fetch.is_some() {
+            gui.pump_model_fetch();
+        }
+        let fetched = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|v| v["op"] == "models-fetched")
+            .next_back()
+            .expect("the result reaches the page");
+        assert_eq!(fetched["requestId"], "r1");
+        assert_eq!(fetched["models"][0]["name"], "m1");
+        assert!(fetched["error"].is_null());
+        assert_eq!(
+            mock.requests().len(),
+            2,
+            "the page attempt and the approved retry"
+        );
+    }
+
+    #[test]
+    fn fetch_models_without_net_ask_opens_permissions_instead_of_asking_the_host() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        mock.on_fetch(|_| panic!("no request may be attempted before net:ask is allowed"));
+        let mut gui = AgentGui::default();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(
+                json!({
+                    "op": "fetch-models",
+                    "id": "p1",
+                    "requestId": "r1",
+                    "baseUrl": "https://api.example.com/v1",
+                    "apiFormat": "openai-chat-completions",
+                    "apiKey": "k",
+                })
+                .to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+
+        let permission = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|v| v["op"] == "models-fetched")
+            .expect("the page is told why nothing was fetched");
+        assert_eq!(permission["permission"], true);
+        assert_eq!(permission["netAskGranted"], false);
+
+        let notice = mock
+            .notifications_with_actions()
+            .pop()
+            .expect("a notification offers the permission page");
+        assert_eq!(notice.actions[0].command, "allow-api-host");
+        assert_eq!(notice.actions[0].label, "Open permissions");
+        let action = &notice.actions[0];
+        let token = action.argument.clone().expect("the request token");
+
+        Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), Some(&token))
+            .expect("the command opens permissions");
+        assert_eq!(mock.opened_permissions(), 1);
+        assert!(
+            mock.requests().is_empty(),
+            "without net:ask there is no host request to attempt"
+        );
+        let told = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|v| v["op"] == "models-fetched")
+            .next_back()
+            .expect("the page is told what is missing");
+        assert_eq!(told["requestId"], "r1");
+        assert!(
+            told["error"].as_str().unwrap_or_default().contains("net:ask"),
+            "names the capability to allow: {told}"
+        );
+    }
+
+    #[test]
+    fn title_generation_approval_runs_through_the_same_command() {
+        use openidea_plugin::mock::MockHost;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mock = MockHost::install()
+            .with_capabilities(&["net:ask", "net:api.example.com"]);
+        let allowed = Arc::new(AtomicBool::new(false));
+        let gate = allowed.clone();
+        mock.on_fetch(move |_req| {
+            if !gate.load(Ordering::SeqCst) {
+                return Err(Error::Denied("net:api.example.com".into()));
+            }
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n\n"
+                    .to_vec(),
+            })
+        });
+        let mut gui = AgentGui::default();
+        gui.net_ask_granted = true;
+        let route = RouteProvider {
+            provider: store::Provider {
+                id: "p1".into(),
+                name: "p1".into(),
+                base_url: "https://api.example.com".into(),
+                api_key: "k".into(),
+                api_format: "openai-chat-completions".into(),
+                extra_formats: Vec::new(),
+                models: Vec::new(),
+                enabled: true,
+            },
+            dialect: "openai-chat-completions".into(),
+        };
+        let started = gui.start_title_fetch(
+            "/project",
+            "chat-1",
+            "New chat",
+            "",
+            "hello there",
+            &route,
+            "m1",
+        );
+        assert!(
+            !started,
+            "the blocked title request keeps the fallback until approved"
+        );
+        let notice = mock
+            .notifications_with_actions()
+            .pop()
+            .expect("the title request offers an approval button");
+        assert_eq!(notice.actions[0].command, "allow-api-host");
+        assert_eq!(notice.actions[0].label, "Allow and generate title");
+        let action = &notice.actions[0];
+        let token = action.argument.clone().expect("token");
+
+        allowed.store(true, Ordering::SeqCst);
+        Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), Some(&token))
+            .expect("the notification command runs");
+        assert!(gui.title_fetch.is_some(), "the approved title request is in flight");
+        assert_eq!(
+            mock.requests().last().expect("request").url,
+            "https://api.example.com/v1/chat/completions"
         );
     }
 
@@ -9085,7 +9894,7 @@ mod provider_tests {
         let mock = MockHost::install().with_capabilities(&[
             "project.read",
             "storage",
-            "process:opencode",
+            "process:bash",
             "net:api.deepseek.com",
         ]);
         mock.set_project_root(Some("/project"));
@@ -9129,10 +9938,31 @@ mod provider_tests {
     }
 
     #[test]
+    fn cli_title_generation_asks_for_no_thinking() {
+        let claude = agents::spec("claude").expect("claude");
+        assert_eq!(title_effort(claude), Some("disabled"));
+        assert_eq!(
+            agents::resolve_thinking(claude, title_effort(claude)),
+            None,
+            "a flag agent omits the effort flag for disabled"
+        );
+        // dsh spells off explicitly in its overlay; it must not receive
+        // `disabled`, which it rejects.
+        let dsh = agents::spec("dsh").expect("dsh");
+        assert_eq!(agents::resolve_thinking(dsh, title_effort(dsh)), Some("off"));
+        // Codex names no off level: its lowest offered level is used.
+        let codex = agents::spec("codex").expect("codex");
+        assert_eq!(title_effort(codex), Some("low"));
+        // An agent with no effort setting gets none.
+        let opencode = agents::spec("opencode").expect("opencode");
+        assert_eq!(title_effort(opencode), None);
+    }
+
+    #[test]
     fn editing_a_question_rewrites_from_that_turn_and_resets_the_native_session() {
         use openidea_plugin::mock::MockHost;
         use openidea_plugin::views::{ViewEvent, Views};
-        let mock = MockHost::install().with_capabilities(&["project.read", "storage", "process:opencode"]);
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage", "process:bash"]);
         mock.set_project_root(Some("/project"));
         let mut gui = AgentGui::default();
         let drive = |gui: &mut AgentGui, text: &str| {

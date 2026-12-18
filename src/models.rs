@@ -336,6 +336,51 @@ fn encode_path_segment(value: &str) -> String {
     out
 }
 
+/// The vendor-specific "thinking off" fields a chat-completions model
+/// understands. OpenAI itself rejects unknown fields such as `thinking` or
+/// `enable_thinking`, so only the vendors that define them get them; a plain
+/// OpenAI model (or an unknown gateway) gets the plain request.
+fn chat_thinking_off_fields(model: &str) -> serde_json::Map<String, Value> {
+    let id = model.trim().to_ascii_lowercase();
+    let mut fields = serde_json::Map::new();
+    if id.contains("qwen") || id.contains("qwq") {
+        fields.insert("enable_thinking".into(), Value::Bool(false));
+    }
+    if id.contains("glm") || id.contains("chatglm") || id.contains("deepseek") {
+        fields.insert("thinking".into(), serde_json::json!({ "type": "disabled" }));
+    }
+    fields
+}
+
+/// The lowest reasoning effort an OpenAI Responses model accepts, when the
+/// model is a reasoning model at all. Non-reasoning models (gpt-4o, …) reject
+/// the `reasoning` field, so it is omitted for them.
+fn responses_reasoning_effort(model: &str) -> Option<&'static str> {
+    let id = model.trim().to_ascii_lowercase();
+    if id.starts_with("gpt-5") {
+        if id.contains("chat") {
+            None
+        } else {
+            Some("minimal")
+        }
+    } else if id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") {
+        if id.starts_with("o1") && (id.contains("mini") || id.contains("preview")) {
+            None
+        } else {
+            Some("low")
+        }
+    } else {
+        None
+    }
+}
+
+/// Whether a Gemini model supports disabling thinking (`thinkingBudget: 0`).
+/// Gemini 2.5 Pro rejects zero, and models before 2.5 do not take the field,
+/// so only the Flash family is sent it.
+fn google_can_disable_thinking(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("2.5-flash")
+}
+
 /// Builds the auxiliary title request for one API dialect. Returns an error
 /// for dialects whose chat endpoint this plugin does not speak (the
 /// deterministic fallback then stays in place).
@@ -352,9 +397,8 @@ pub fn title_request(
         return Err("the title request needs a model id".into());
     }
     let (url, body) = match format {
-        "openai-chat-completions" => (
-            api_url(&base, query.as_deref(), "v1", "/chat/completions"),
-            serde_json::json!({
+        "openai-chat-completions" => {
+            let mut body = serde_json::json!({
                 "model": model,
                 "messages": [
                     { "role": "system", "content": system },
@@ -362,18 +406,31 @@ pub fn title_request(
                 ],
                 "max_tokens": TITLE_MAX_OUTPUT_TOKENS,
                 "stream": true,
-            }),
-        ),
-        "openai-responses" => (
-            api_url(&base, query.as_deref(), "v1", "/responses"),
-            serde_json::json!({
+            });
+            if let Some(object) = body.as_object_mut() {
+                object.extend(chat_thinking_off_fields(model));
+            }
+            (
+                api_url(&base, query.as_deref(), "v1", "/chat/completions"),
+                body,
+            )
+        }
+        "openai-responses" => {
+            let mut body = serde_json::json!({
                 "model": model,
                 "instructions": system,
                 "input": input,
                 "max_output_tokens": TITLE_MAX_OUTPUT_TOKENS,
                 "stream": true,
-            }),
-        ),
+            });
+            if let Some(effort) = responses_reasoning_effort(model) {
+                body["reasoning"] = serde_json::json!({ "effort": effort });
+            }
+            (
+                api_url(&base, query.as_deref(), "v1", "/responses"),
+                body,
+            )
+        }
         "anthropic-messages" => (
             api_url(&base, query.as_deref(), "v1", "/messages"),
             serde_json::json!({
@@ -381,6 +438,7 @@ pub fn title_request(
                 "max_tokens": TITLE_MAX_OUTPUT_TOKENS,
                 "system": system,
                 "messages": [{ "role": "user", "content": input }],
+                "thinking": { "type": "disabled" },
                 "stream": true,
             }),
         ),
@@ -389,6 +447,7 @@ pub fn title_request(
             if model.is_empty() {
                 return Err("the title request needs a model id".into());
             }
+            let disable_thinking = google_can_disable_thinking(model);
             let model = encode_path_segment(model);
             let path = if base.ends_with("/v1beta") || base.ends_with("/v1") {
                 format!("{base}/models/{model}")
@@ -400,12 +459,18 @@ pub fn title_request(
                 query.as_deref(),
                 Some("alt=sse"),
             );
+            let mut generation = serde_json::json!({
+                "maxOutputTokens": TITLE_MAX_OUTPUT_TOKENS,
+            });
+            if disable_thinking {
+                generation["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
+            }
             (
                 url,
                 serde_json::json!({
                     "systemInstruction": { "parts": [{ "text": system }] },
                     "contents": [{ "role": "user", "parts": [{ "text": input }] }],
-                    "generationConfig": { "maxOutputTokens": TITLE_MAX_OUTPUT_TOKENS },
+                    "generationConfig": generation,
                 }),
             )
         }
@@ -887,7 +952,38 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["content"], "hello");
         assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["thinking"], serde_json::json!({ "type": "disabled" }));
+        assert!(body.get("enable_thinking").is_none(), "only Qwen takes that spelling");
+        assert!(body.get("reasoning_effort").is_none(), "DeepSeek does not take OpenAI's field");
         assert!(chat.headers.iter().any(|(n, v)| n.as_str() == "Authorization" && v.as_str() == "Bearer sk-1"));
+
+        let qwen = title_request(
+            "openai-chat-completions",
+            "https://dashscope.example.com",
+            "sk-1",
+            "qwen-plus",
+            "system",
+            "hello",
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(qwen.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["enable_thinking"], false);
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+
+        let openai = title_request(
+            "openai-chat-completions",
+            "https://api.openai.com",
+            "sk-1",
+            "gpt-4o",
+            "system",
+            "hello",
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(openai.body.as_ref().unwrap()).unwrap();
+        assert!(body.get("thinking").is_none(), "OpenAI rejects unknown fields");
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
 
         let responses = title_request(
             "openai-responses",
@@ -903,6 +999,19 @@ mod tests {
         assert_eq!(body["instructions"], "system");
         assert_eq!(body["input"], "hello");
         assert_eq!(body["max_output_tokens"], 4096);
+        assert_eq!(body["reasoning"], serde_json::json!({ "effort": "minimal" }));
+
+        let plain = title_request(
+            "openai-responses",
+            "https://api.openai.com",
+            "sk-1",
+            "gpt-4o",
+            "system",
+            "hello",
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(plain.body.as_ref().unwrap()).unwrap();
+        assert!(body.get("reasoning").is_none(), "non-reasoning models reject reasoning");
 
         let anthropic = title_request(
             "anthropic-messages",
@@ -917,6 +1026,7 @@ mod tests {
         assert!(anthropic.headers.iter().any(|(n, _)| n.as_str() == "x-api-key"));
         let body: Value = serde_json::from_slice(anthropic.body.as_ref().unwrap()).unwrap();
         assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["thinking"], serde_json::json!({ "type": "disabled" }));
 
         let google = title_request(
             "google-generative-ai",
@@ -933,6 +1043,23 @@ mod tests {
         );
         let body: Value = serde_json::from_slice(google.body.as_ref().unwrap()).unwrap();
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 4096);
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+
+        let pro = title_request(
+            "google-generative-ai",
+            "https://generativelanguage.googleapis.com",
+            "sk-1",
+            "models/gemini-2.5-pro",
+            "system",
+            "hello",
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(pro.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 4096);
+        assert!(
+            body["generationConfig"].get("thinkingConfig").is_none(),
+            "Gemini 2.5 Pro cannot disable thinking"
+        );
         assert!(title_request("google-interactions", "https://x.io", "k", "m", "s", "i").is_err());
         assert!(title_request("openai-chat-completions", "https://x.io", "k", "", "s", "i").is_err());
     }

@@ -942,10 +942,15 @@ pub fn batch_argument_rejection(error: &crate::Error) -> bool {
 ///
 /// The host hands project roots to plugins in IPC form — `D:/code/app`, never
 /// `D:\code\app` — so a check for a backslash never fires on Windows. A drive
-/// letter (`D:`) is the shape that survives: no POSIX path carries a colon in
-/// its second byte.
+/// letter (`D:`), a UNC share (`//server/share`) or a backslash-rooted path is
+/// the shape that survives: no POSIX path carries a colon in its second byte
+/// or starts with a backslash, and `//server/share` is a UNC root on Windows.
 pub fn is_windows_path(path: &str) -> bool {
-    path.as_bytes().get(1) == Some(&b':')
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    path.starts_with("//") || path.starts_with("\\\\") || path.starts_with('\\')
 }
 
 /// The YAML overlay that makes dsh's `agent-default-model` use `model` and,
@@ -1575,6 +1580,9 @@ mod tests {
         // invalid".
         assert!(is_windows_path("D:/code/app"));
         assert!(is_windows_path("C:/"));
+        assert!(is_windows_path("//server/share/app"));
+        assert!(is_windows_path("\\\\server\\share\\app"));
+        assert!(is_windows_path("\\rooted\\path"));
         assert!(!is_windows_path("/home/me/app"));
         assert!(!is_windows_path("app"));
         // Every npm launcher that takes the prompt on argv is one.

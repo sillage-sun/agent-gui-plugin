@@ -110,9 +110,17 @@
       <div id="status-content" class="status-content" hidden></div>
     </div>
     <div class="composer-box">
-      <textarea id="input" class="input" rows="2" data-i18n-placeholder="composer.placeholder" autofocus></textarea>
-      <!-- Attachments and selected-code chips follow the typed text, in the
-           order they were added, instead of sitting above the field. -->
+      <!-- The field is a plain textarea over an aligned mirror: references
+           such as `path` (line 12) stay ordinary editable text (so typing,
+           selection, drafts and the mention popup need no rich-text layer),
+           while the mirror paints their tokens as inline chips at the caret
+           position they were inserted at. -->
+      <div class="composer-field">
+        <div id="input-mirror" class="input-mirror" aria-hidden="true"></div>
+        <textarea id="input" class="input" rows="2" data-i18n-placeholder="composer.placeholder" autofocus></textarea>
+      </div>
+      <!-- Pasted/dropped image and file attachments follow the typed text;
+           file and selection references travel inline in the field above. -->
       <div id="filebar" class="filebar" hidden></div>
       <div class="composer-bar">
         <div class="bar-left">
