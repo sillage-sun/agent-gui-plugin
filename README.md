@@ -44,8 +44,8 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
 
 - **流式回复与 Markdown 渲染**：回复从第一个字符起即按 Markdown 呈现（段落、列表、任务列表、代码块、表格、图片、链接）。流式更新只重建发生变化的块，已稳定的段落、代码块或表格不会重复渲染。
 - **代码块与表格**：代码块带语言标识、自动换行开关与复制按钮（复制的是原始源码），常见语言与 diff 提供轻量高亮；表格拥有独立横向滚动区域与边缘阴影。
-- **思考过程**：支持思考输出的 CLI 会在流式生成时直接展开当前思考内容；运行命令或工具时工作记录默认收起，仅在标题实时显示当前活动与详情（如“正在运行命令 · npm test”“正在分析请求 · ……”）。回答开始后整个“工作记录”收起为“工作了 N 秒”，内部保留每一轮思考的折叠摘要（折叠时显示首行或最新行预览）以及每段命令的折叠摘要；回复正文始终展开。
-- **工具调用与过程日志**：一段工具调用始终汇总为一个可展开／收起的摘要行（如“运行 3 条命令”“读取 2 个文件”），运行中显示旋转状态、失败时标红并显示叉号，不会自动展开全部命令。点击摘要行后才列出每一步的名称、命令/路径摘要、耗时与状态；只有展开具体调用才显示输入与输出，回合结束后统一收敛所有遗留的运行状态。
+- **思考与过程分组**：工作过程借鉴 DeepSeek Harness 的分组规则：相邻的思考与工具调用归入同一个过程组，组标题按活动类别组成（如“已读取文件并执行了命令”），运行中显示实时活动与详情（如“正在运行命令 · npm test”“正在分析请求 · ……”）。支持思考输出的 CLI 在流式生成时直接展开当前思考，思考正文同样按 Markdown 呈现，折叠时按 dsh 规则预览已完成段落的首行；回复正文始终展开，彼此分隔过程组。回合运行期间过程组保持可见，结束后“工作记录”收起为“工作了 N 秒”（失败或停止时保持展开并显示状态），展开后仍可逐个查看过程组、思考与工具行。
+- **工具调用与输出卡片**：过程组内的每次工具调用按 DeepSeek Harness 的 ToolRow／卡片模型渲染：终端命令显示命令行、工作目录、输出与退出码胶囊；写入／编辑／`apply_patch` 显示带增删统计的差异卡片；读取显示行号与行数窗口；搜索显示按文件分组的匹配或路径列表（无结果时显示空结果提示）；网页工具显示查询／链接与内容；待办清单（`todo_write` / `update_plan`）显示完成进度与逐项状态；其他工具回退到输入／输出。差异（前 9 行）、读取与搜索（前 8 行）超出时提供“展开更多”；运行中显示各自的计时与旋转状态，失败时标红并显示原因摘要。回合结束后统一收敛所有遗留的运行状态。
 - **用量与速度**：统计输入、输出、缓存读写、推理 token、上下文占用、首 token 延迟、生成时间与输出速度；点击 token 胶囊可查看完整明细与上下文进度条。
 - **消息操作**：悬停用户消息可复制或编辑。编辑会从该问题重新发送，丢弃该问题及之后的所有回合，并重置对应智能体会话分支。
 - **运行中队列**：回合运行期间按 Enter 将消息排入队列；队列消息可编辑回输入框或删除。队列按标签页独立。
@@ -150,13 +150,14 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
 - OpenIDEA `^1.21`（与 OpenIDEA 0.1.58 的插件 API 对应）
 - Rust（`openidea-plugin build` 在缺少 `wasm32-wasip2` 目标时会通过 rustup 自动安装）
 - `openidea-plugin` 命令行工具（构建、校验、链接）
-- Node.js（仅运行页面检查脚本时需要）
+- Node.js（运行页面检查与渲染模型测试时需要）
 
 ### 构建与链接
 
 ```sh
 cargo test                     # 单元测试（基于 SDK 的模拟宿主）
 node tools/check-web.mjs       # 页面检查：模块语法、i18n 键一致、无重复 CSS 块
+node --test tools/render.test.mjs  # 渲染模型单元测试（无需浏览器）
 openidea-plugin build          # 生成 dist/plugin.wasm，并按安装规则校验
 openidea-plugin link           # 将当前目录链接到 IDE（开发时免安装）
 ```
@@ -175,7 +176,7 @@ openidea-plugin link           # 将当前目录链接到 IDE（开发时免安�
 
 ## 权限与能力
 
-插件在 `plugin.toml` 中声明所需与可选能力。安装或链接后，在 **设置 › 插件 › Agent GUI → 查看权限… → 允许**，按需授予实际使用的 shell 与能力。
+插件在 `plugin.toml` 中声明所需与可选能力。安装或链接时确认所需能力；`clipboard` 与 `net:ask` 可在 **设置 › 插件 › Agent GUI → 查看权限…** 中按需授予。
 
 **必需能力**
 
@@ -189,13 +190,13 @@ openidea-plugin link           # 将当前目录链接到 IDE（开发时免安�
 | `vcs.write` | 将生成的提交信息写入提交窗口或对话框 |
 | `ide.commands` | 在 设置 › 系统 Agent 中显示/隐藏 OpenIDEA 内置 Agent 界面 |
 | `events` | 在项目关闭/切换时通知面板，丢弃旧项目的会话与历史并加载新项目的 |
+| `process:zsh`、`process:bash` | 在 macOS/Linux 上通过所选 shell 运行智能体 CLI、npm 与版本检查（优先 bash，回退 zsh） |
+| `process:powershell`、`process:pwsh`、`process:cmd` | 在 Windows 上通过所选 shell 运行上述命令（优先 powershell，其次 pwsh，最后回退 cmd） |
 
 **可选能力**
 
 | 能力 | 用途 |
 | --- | --- |
-| `process:zsh`、`process:bash` | 在 macOS/Linux 上通过所选 shell 运行智能体 CLI、npm 与版本检查（优先 bash，回退 zsh） |
-| `process:powershell`、`process:pwsh`、`process:cmd` | 在 Windows 上通过所选 shell 运行上述命令（优先 powershell，其次 pwsh，最后回退 cmd） |
 | `clipboard` | 复制回复或粘贴图片到输入框 |
 | `net:ask` | 首次连接你配置的任意 API 主机前询问（HTTPS 任意主机，或本机回环地址的 HTTP），用于拉取模型列表，以及使用共享 API 提供方时发送新对话首条问题（最多 3,600 字节）生成标题；每个主机单独授权，可在权限页随时移除 |
 
@@ -203,9 +204,9 @@ API 地址由用户自由配置，因此插件不预声明具体主机，也不�
 
 面板是沙箱化的网页，OpenIDEA 将网页消息视为非交互调用，因此网页本身无法弹出宿主的 `net:ask` 授权弹窗。对尚未获授权的 API 主机点击 **获取模型** 时，插件会显示一条带 **允许并获取** 按钮的通知（若尚未允许 `net:ask` 本身，则为 **打开权限设置**）。该按钮会在窗口中运行插件的 `Agent GUI: Allow API Host` 命令，属于用户主动发起的调用，宿主此时才会弹出主机授权对话框，并在允许后记住该主机。英文界面下对应 **Allow and fetch** / **Allow and generate title** 与 **Open permissions**。新对话使用共享 API 提供方生成标题时，若主机尚未获准，也会弹出同样的通知（**允许并生成标题**）；在此之前对话保留备用短标题。OpenIDEA 的能力中只有 `net:ask` 是 ask 形式，不存在 `process:ask`、`clipboard:ask` 或 `fs:ask`，shell 与剪贴板权限仍通过 设置 › 插件 授权。
 
-智能体 CLI 与 npm 也不再逐个声明 `process:<program>`，而是统一通过 shell 启动：macOS/Linux 优先 `bash`、回退 `zsh`；Windows 优先 `powershell`、其次 `pwsh`、最后回退 `cmd`。在对应平台至少授予一个 shell 权限即可使用全部智能体及后续新增的 CLI。任一 shell 权限都等同于运行任意代码（与单个 `process:` 权限同级的高风险），请只在需要时授予。
+智能体 CLI 与 npm 也不再逐个声明 `process:<program>`，而是统一通过 shell 启动：macOS/Linux 优先 `bash`、回退 `zsh`；Windows 优先 `powershell`、其次 `pwsh`、最后回退 `cmd`。shell 权限声明为必需能力，安装或更新时会随插件一并确认，因此新安装的插件无需再手动勾选即可检测与安装智能体；在对应平台任一可用的 shell 权限即可使用全部智能体及后续新增的 CLI。任一 shell 权限都等同于运行任意代码（与单个 `process:` 权限同级的高风险），请只在需要时安装本插件。
 
-默认未授予的可选能力保持关闭；智能体进程在项目根目录中启动，并随插件进程结束而终止。
+可选能力默认未授予；智能体进程在项目根目录中启动，并随插件进程结束而终止。
 
 ## 项目结构
 
@@ -224,6 +225,9 @@ API 地址由用户自由配置，因此插件不预声明具体主机，也不�
 | `web/index.html` | 面板页面骨架 |
 | `web/app.js` | 面板交互与页面逻辑 |
 | `web/markdown.js` | Markdown 渲染器（增量渲染、代码块、表格、任务列表等） |
+| `web/render/activity.js` | 过程活动归类、实时详情、分组标题与展示策略（移植自 dsh `ui-chat`） |
+| `web/render/tools.js` | 工具行与输出卡片模型：终端、差异、读取、搜索、网页、待办及通用回退（移植自 dsh `ui-tool`） |
+| `web/render/transcript.js` | 单回合的消息、过程组与回复建模（移植自 dsh `ui-chat`） |
 | `web/i18n.js` | 中英文界面文案 |
 | `web/dialog.js` | 页面内对话框（替代沙箱 iframe 中不可用的 `confirm`/`prompt`） |
 | `web/icons.js`、`icons/` | 面板图标与插件/命令图标 |
@@ -231,6 +235,7 @@ API 地址由用户自由配置，因此插件不预声明具体主机，也不�
 | `web/style.css` | 基于主题变量的样式表 |
 | `locales/zh.json` | 插件清单文本的中文翻译 |
 | `tools/check-web.mjs` | 页面静态检查（模块语法、i18n 键对齐、CSS 重复块） |
+| `tools/render.test.mjs` | 渲染模型单元测试（`node --test tools/render.test.mjs`） |
 | `tests/real_dsh.rs` | 针对本机真实 `dsh` 的端到端测试（未安装时跳过） |
 
 ## 页面与插件协议
@@ -253,6 +258,7 @@ API 地址由用户自由配置，因此插件不预声明具体主机，也不�
 - `cargo test` — 单元测试，基于 SDK 的模拟宿主，覆盖：各智能体参数与权限映射、各协议的解析、版本比较、模型列表解析与预设、存储裁剪、提示词构建、基础 URL 规范化、安装步骤与脚本策略、授权拒绝场景、流式增量解析与重试回滚等。
 - `cargo test --test real_dsh` — 在本机已安装 `dsh` 时对其运行真实端到端测试。
 - `node tools/check-web.mjs` — 修改 `web/` 下任何文件后运行：检查每个模块语法、`i18n.js` 的 `en`/`zh` 键一致、无重复 CSS 块。
+- `node --test tools/render.test.mjs` — 覆盖 `web/render/` 下移植自 dsh 的活动归类、过程分组、回合展示与工具卡片模型。
 - 新增智能体：在 `src/agents.rs` 的 `AGENTS` 中增加条目即可；所有智能体共用已声明的 shell 进程权限（`process:bash` / `process:zsh` / `process:powershell` / `process:pwsh` / `process:cmd`），无需再为单个 CLI 增加 `process:<program>`（按需添加中文权限说明到 `locales/zh.json` 和 i18n 文案）。
 - 本项目不是传统前端工程：`web/` 使用原生 ES 模块，无构建步骤。
 

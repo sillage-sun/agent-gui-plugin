@@ -385,6 +385,18 @@ pub fn named_capability(error: &Error) -> Option<String> {
     (end > 0).then(|| format!("process:{}", &rest[..end]))
 }
 
+/// Whether a capability names one of the shell programs this module runs.
+/// A refusal for one of these means the agent's own install state is unknown:
+/// the shell could not start at all.
+pub fn is_shell_capability(capability: &str) -> bool {
+    capability.strip_prefix("process:").is_some_and(|program| {
+        [Platform::Unix, Platform::Windows]
+            .into_iter()
+            .flat_map(ShellKind::candidates)
+            .any(|kind| kind.program() == program)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +503,21 @@ mod tests {
             Some("process:powershell")
         );
         assert_eq!(named_capability(&Error::Failed("spawn failed".into())), None);
+    }
+
+    #[test]
+    fn shell_capabilities_are_not_agent_capabilities() {
+        for capability in [
+            "process:bash",
+            "process:zsh",
+            "process:powershell",
+            "process:pwsh",
+            "process:cmd",
+        ] {
+            assert!(is_shell_capability(capability), "{capability}");
+        }
+        assert!(!is_shell_capability("process:claude"));
+        assert!(!is_shell_capability("process:npm"));
+        assert!(!is_shell_capability("project.read"));
     }
 }

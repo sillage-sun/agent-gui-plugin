@@ -47,6 +47,20 @@ import { applyTranslations, getLocale, setLocale, t } from "./i18n.js";
 import { agentIcon } from "./icons.js";
 import { codeDialog, confirmDialog, promptDialog, textDialog } from "./dialog.js";
 import { patchList, resetList } from "./core/list.js";
+import {
+  groupHeader,
+  presentationPolicyFor,
+  reasoningPreview,
+  reasoningText,
+  toolActivity,
+} from "./render/activity.js";
+import {
+  DIFF_MAX_LINES,
+  READ_MAX_LINES,
+  SEARCH_MAX_LINES,
+  deriveToolView,
+} from "./render/tools.js";
+import { buildTranscript, groupStartsOpen, turnProcessState } from "./render/transcript.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -415,6 +429,7 @@ const ICONS = {
   search: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.5" stroke="currentColor"/><path d="M10.1992 10.2002L13.4992 13.4961" stroke="currentColor" stroke-linecap="round"/></svg>',
   edit: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.5973 7.65471L13.6882 5.56049C14.1053 5.15406 14.1003 4.49602 13.6948 4.08627L12.0267 2.3136L12.0224 2.30932C11.6123 1.90004 10.942 1.89327 10.5331 2.31079L8.3867 4.44406M11.5973 7.65471L8.3867 4.44406M11.5973 7.65471L5.74041 13.5H2.50036L2.5 10.32L8.3867 4.44406" stroke="currentColor" stroke-miterlimit="10"/></svg>',
   tool: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.5 7.13397C14.1667 7.51888 14.1667 8.48112 13.5 8.86602L4.5 14.0622C3.83333 14.4471 3 13.966 3 13.1962L3 2.80385C3 2.03405 3.83333 1.55292 4.5 1.93782L13.5 7.13397Z" stroke="currentColor" stroke-linejoin="round"/></svg>',
+  globe: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.75" stroke="currentColor"/><path d="M2.5 8H13.5M8 2.25C9.8 4 10.6 5.9 10.6 8C10.6 10.1 9.8 12 8 13.75C6.2 12 5.4 10.1 5.4 8C5.4 5.9 6.2 4 8 2.25Z" stroke="currentColor" stroke-linejoin="round"/></svg>',
   brain: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2a2.1 2.1 0 0 0-4 .9c-.9.2-1.5 1-1.5 1.9 0 .5.2.9.5 1.3-.3.4-.5.8-.5 1.3 0 .9.6 1.7 1.5 1.9a2.1 2.1 0 0 0 4-.8V3.2Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 3.2a2.1 2.1 0 0 1 4 .9c.9.2 1.5 1 1.5 1.9 0 .5-.2.9-.5 1.3.3.4.5.8.5 1.3 0 .9-.6 1.7-1.5 1.9a2.1 2.1 0 0 1-4-.8V3.2Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 10.4V12" stroke="currentColor" stroke-linecap="round"/></svg>',
   // The orbiting-dots "agent is working" orb (ZCode's ChatLoadingOrbs): a ring
   // of circles that spin as a sphere and periodically morph into a "Z". Built
@@ -455,13 +470,26 @@ const ICONS = {
   revert: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 5.5H9.75C11.55 5.5 13 6.95 13 8.75C13 10.55 11.55 12 9.75 12H6.5" stroke="currentColor" stroke-linecap="round"/><path d="M6 2.5L2.5 5.5L6 8.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
-const toolIcon = (name) => {
-  const n = (name || "").toLowerCase();
-  if (/bash|shell|terminal|run|exec|command|cmd/.test(n)) return ICONS.terminal;
-  if (/read|cat|open|view|get|list|glob|grep|search|find/.test(n)) return /grep|search|find/.test(n) ? ICONS.search : ICONS.file;
-  if (/edit|write|patch|apply|create|replace|update|multiedit/.test(n)) return ICONS.edit;
-  return ICONS.tool;
+/** Process activity icons, keyed by dsh's activity vocabulary. */
+const ACTIVITY_ICONS = {
+  thinking: ICONS.brain,
+  read: ICONS.file,
+  readImage: ICONS.file,
+  search: ICONS.search,
+  write: ICONS.edit,
+  edit: ICONS.edit,
+  commands: ICONS.terminal,
+  code: ICONS.terminal,
+  webSearch: ICONS.globe,
+  webFetch: ICONS.globe,
+  subagents: ICONS.agent,
+  plan: ICONS.checklist,
+  questions: ICONS.info,
+  tools: ICONS.tool,
+  context: ICONS.tool,
 };
+
+const toolIcon = (name) => ACTIVITY_ICONS[toolActivity(name)] || ICONS.tool;
 
 // ---------------------------------------------------------------- scrolling
 
@@ -636,10 +664,15 @@ function updateJumpBtn(pane = shownPane) {
 function messageSignature(message) {
   const segments = message.segments || [];
   const tools = message.tools || [];
+  const streaming = message.status === "streaming";
   let toolSig = String(tools.length);
   for (let i = 0; i < tools.length; i += 1) {
     const tool = tools[i];
-    toolSig += `${tool.id}:${tool.name || ""}:${(tool.input || "").length}:${tool.status}:${(tool.output || "").length}:${tool.startedAt || 0};`;
+    // Streaming tools grow by appending, so lengths detect progress cheaply;
+    // settled snapshots hash content to also catch same-length corrections.
+    const inputSig = streaming ? String((tool.input || "").length) : contentHash(tool.input);
+    const outputSig = streaming ? String((tool.output || "").length) : contentHash(tool.output);
+    toolSig += `${tool.id}:${tool.name || ""}:${inputSig}:${tool.status}:${outputSig}:${tool.startedAt || 0};`;
   }
   let changeSig = String((message.changes || []).length);
   for (const change of message.changes || []) {
@@ -848,97 +881,6 @@ function appendToolSegment(message, group) {
   message.segments.push({ kind: "tools", text: "", group });
 }
 
-/** The blocks a reply draws, in order — the shape ZCode renders.
- *
- * A turn produces one `answer` (its final text stretch, always shown as open
- * Markdown) and, above it, a single `work` region holding everything the turn
- * did before that answer: each round of reasoning and its commands, in the
- * order they happened. ZCode draws that region as ONE fold summarising the
- * whole turn — "Worked for 12s" — whose body holds a "Thought for Ns" fold per
- * reasoning round and a compact summary row per run of tool calls (`Ran 3
- * commands`, `Explored 2 items`, `Changed 2 files`). The work region sits above
- * the answer; the answer itself never folds.
- *
- * A chat stored before `segments` existed has no `segments`: its thinking,
- * tools and text fall back to the same two-block shape in transcript order. */
-function segmentList(message) {
-  if (!message || message.role !== "assistant") return [];
-  const segs = message.segments || [];
-  const items = [];
-  const seenToolGroups = new Set();
-  if (segs.length) {
-    for (const seg of segs) {
-      if (seg.kind === "thinking") {
-        items.push({ kind: "thinking", text: seg.text || "", group: seg.group });
-      } else if (seg.kind === "tools") {
-        // Older stored transcripts (and rewrites from before the backend guard)
-        // can carry a second tools segment for a group already listed between
-        // narration rounds. One group draws one summary row, so skip repeats.
-        const key = seg.group ?? null;
-        if (seenToolGroups.has(key)) continue;
-        seenToolGroups.add(key);
-        items.push({ kind: "tools", group: seg.group });
-      } else if (seg.kind === "text") {
-        items.push({ kind: "text", text: seg.text || "" });
-      }
-    }
-    // A reply whose text is recorded but whose stretches lost their text
-    // segment would otherwise draw only the work fold ("Worked for Ns") with
-    // no answer at all. Keep the answer visible from `message.text` when no
-    // stretch carries text.
-    if (message.text && !items.some((item) => item.kind === "text" && item.text)) {
-      items.push({ kind: "text", text: message.text });
-    }
-  } else {
-    // A chat stored before `segments` existed: its thinking, tools and text
-    // still draw, in the order the old layout put them.
-    if (message.thinking) items.push({ kind: "thinking", text: message.thinking });
-    if (message.tools?.length) items.push({ kind: "tools", group: null, orphans: true });
-    if (message.text || message.status === "streaming") items.push({ kind: "text", text: message.text || "" });
-  }
-  // A call no stretch covers is still a step: the backend records a result whose
-  // call it never saw (a CLI started mid-session) with `group: null` and no
-  // segment, and such a call would otherwise never be drawn. `undefined` and
-  // `null` name the same ungrouped bucket, so a stored chat's `undefined` groups
-  // must not open a second orphan step (that drew the work fold twice).
-  const grouped = new Set(items.filter((item) => item.kind === "tools").map((item) => item.group ?? null));
-  if ((message.tools || []).some((tool) => !grouped.has(tool.group ?? null))) {
-    items.push({ kind: "tools", group: null, orphans: true });
-  }
-  // The answer is the turn's final text stretch — the one nothing follows. A
-// text stretch with a tool run or another reasoning round after it is
-// narration ("Now let me check X"), so it belongs inside the work region;
-// otherwise a still-streaming turn would show that sentence as the answer and
-// then yank it up into the fold when the real answer arrived.
-  let answerPos = -1;
-  for (let i = 0; i < items.length; i += 1) {
-    if (items[i].kind !== "text") continue;
-    if (items.slice(i + 1).some((later) => later.kind !== "text")) continue;
-    answerPos = i;
-  }
-  const blocks = [];
-  let open = null;
-  const close = () => {
-    if (open) blocks.push(open);
-    open = null;
-  };
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (item.kind === "text" && i === answerPos) {
-      close();
-      blocks.push({ kind: "answer", text: item.text });
-      continue;
-    }
-    if (!open) open = { kind: "work", steps: [] };
-    open.steps.push(item);
-  }
-  close();
-  blocks.forEach((block, index) => {
-    block.index = index;
-  });
-  return blocks;
-}
-
 /** Builds the persistent tree for one message. A user message is one bubble; a
  * reply is a `msg-body` whose children are its segments, built and patched by
  * `updateSegments`. `pane` is the tab that owns this node: listeners hold it
@@ -947,10 +889,8 @@ function createMessageNode(message, pane) {
   const wrap = document.createElement("div");
   wrap.dataset.id = message.id;
 
-  // ZCode draws no per-reply author label: the agent is named in the composer,
-  // and a reply is just its answer and its fold. Only a user message keeps a
-  // header row (the right-aligned "You"). So the header is created lazily, for
-  // a user message only, and left out of an assistant node entirely.
+  // User messages have no author header; the block is only a bubble (and the
+  // hover actions positioned outside the flow), so create only the bubble.
   const node = {
     wrap,
     head: null,
@@ -973,14 +913,6 @@ function createMessageNode(message, pane) {
   };
 
   if (message.role === "user") {
-    const head = document.createElement("div");
-    head.className = "msg-head";
-    const who = document.createElement("span");
-    who.className = "who";
-    head.appendChild(who);
-    wrap.appendChild(head);
-    node.head = head;
-    node.who = who;
     const bubble = document.createElement("div");
     bubble.className = "bubble";
     wrap.appendChild(bubble);
@@ -1075,57 +1007,13 @@ function createMessageNode(message, pane) {
  * call, in the order they happened. `answer` is the turn's final text, drawn as
  * open Markdown that never folds — the shape ZCode uses, where the reply is
  * always visible and only the working stretch collapses above it. */
-function createSegmentNode(kind) {
-  if (kind === "work") {
-    const details = document.createElement("details");
-    details.className = "work";
-    const summary = document.createElement("summary");
-    const chev = document.createElement("span");
-    chev.className = "fold-chev";
-    chev.innerHTML = ICONS.chevron;
-    const label = document.createElement("span");
-    label.className = "fold-label";
-    const detail = document.createElement("span");
-    detail.className = "work-detail";
-    summary.append(chev, label, detail);
-    const body = document.createElement("div");
-    body.className = "work-body";
-    details.append(summary, body);
-    // The log follows its newest line while the turn runs; a reader who scrolls
-    // up keeps that position (and the fade mask shows there is more above/below).
-    body.addEventListener("scroll", () => {
-      details.dataset.stick = scrollAtBottom(body) ? "1" : "0";
-      updateScrollMask(body);
-    });
-    body.dataset.stick = "1";
-    const entry = {
-      kind,
-      el: details,
-      details,
-      label,
-      detail,
-      body,
-      thoughts: new Map(),
-      notes: new Map(),
-      toolNodes: new Map(),
-    };
-    details.__entry = entry;
-    summary.addEventListener("click", (event) => {
-      event.preventDefault();
-      details.open = !details.open;
-      details.dataset.userToggled = "1";
-      if (entry.lastMessage) entry.lastMessage.workOpen = details.open;
-    });
-    return entry;
-  }
-  // The answer: open Markdown the turn leaves visible. Its body holds a
-  // `.bubble`, so the Markdown rules keep applying exactly as before.
+/** One reply block: open Markdown that never folds. dsh keeps every
+ * assistant reply visible while the turn's process groups collapse; this is the
+ * reply half of that model. */
+function createSegmentNode() {
   const answer = document.createElement("div");
-  answer.className = "answer";
-  const bubble = document.createElement("div");
-  bubble.className = "bubble";
-  answer.appendChild(bubble);
-  const entry = { kind, el: answer, block: bubble, view: null };
+  answer.className = "answer bubble";
+  const entry = { kind: "answer", el: answer, block: answer, view: null };
   answer.__entry = entry;
   return entry;
 }
@@ -1138,10 +1026,9 @@ function updateMessageNode(message, node, force, pane, latest = true) {
   if (node.copy) node.copy.dataset.copyMessage = message.id;
   node.running = message.status === "streaming";
 
-  // A user message just says "You"; a reply carries no author label at all —
-  // ZCode names the agent in the composer, and the answer speaks for itself.
+  // A user message is just its bubble; a reply carries no author label either
+  // — the agent is named in the composer, and the answer speaks for itself.
   if (message.role === "user") {
-    node.who.textContent = t("msg.you");
     // A repaint while the textarea is open keeps the reader's draft in place.
     if (node.editing) return;
     // Render the user's own turn as Markdown too, so the code block the
@@ -1301,27 +1188,309 @@ function fillOrbDots(orbEl) {
   group.innerHTML = html;
 }
 
-/** Draws a reply's stretches in order, patching nodes by position so a fold the
- * reader opened, a selection in a settled bubble and a running tool's clock all
- * survive the poll that follows. */
+/** The default work-details policy: dsh's Standard mode, which keeps group
+ * headers with live task detail, shows a settled reasoning preview, and opens
+ * the body of the group currently running. */
+const WORK_DETAILS_POLICY = presentationPolicyFor("standard");
+
+function renderEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+/** Compact FNV-1a content signature for card-structure diffing. */
+function contentHash(value) {
+  const text = String(value ?? "");
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${text.length}:${(hash >>> 0).toString(36)}`;
+}
+
+/** Shows or hides every process group of one message. Replies stay outside the
+ * fold (dsh's All replies default). Closing the turn resets each group's and
+ * inner disclosure's manual open state. */
+function applyTurnOpen(node, open) {
+  for (const entry of node.segNodes.values()) {
+    if (entry.kind !== "group") continue;
+    if (!open && !entry.el.hidden) entry.resetDisclosures();
+    entry.hiddenByTurn = !open;
+    entry.el.hidden = !open;
+    if (open) updateScrollMask(entry.body);
+  }
+}
+
+/** The turn-level process control: live activity while the turn works, then
+ * "Worked for Ns" / Stopped / Failed. Clicking folds completed process groups. */
+function createTurnControlNode() {
+  const wrap = renderEl("div", "turn-control");
+  wrap.hidden = true;
+  const button = renderEl("button", "turn-control-btn");
+  button.type = "button";
+  const chev = renderEl("span", "fold-chev");
+  chev.innerHTML = ICONS.chevron;
+  const icon = renderEl("span", "turn-control-icon");
+  const label = renderEl("span", "fold-label");
+  const detail = renderEl("span", "work-detail");
+  button.append(chev, icon, label, detail);
+  wrap.appendChild(button);
+  const entry = {
+    kind: "turn",
+    el: wrap,
+    button,
+    chev,
+    icon,
+    label,
+    detail,
+    lastTurn: null,
+    lastModel: null,
+    lastMessage: null,
+    toggle: null,
+    iconCache: "",
+  };
+  button.addEventListener("click", () => entry.toggle?.());
+  return entry;
+}
+
+function paintTurnControl(entry, turn) {
+  entry.el.hidden = !turn.visible;
+  if (!turn.visible) return;
+  const foldable = turn.foldable === true;
+  entry.button.disabled = !foldable;
+  entry.button.setAttribute("aria-expanded", String(turn.open));
+  entry.chev.hidden = !foldable;
+  entry.el.classList.toggle("live", turn.live === true);
+  entry.el.dataset.open = turn.open ? "1" : "0";
+  entry.el.dataset.activity = turn.activity || "thinking";
+  const iconHtml = ACTIVITY_ICONS[turn.activity] || ICONS.tool;
+  if (entry.iconCache !== iconHtml) {
+    entry.iconCache = iconHtml;
+    entry.icon.innerHTML = iconHtml;
+  }
+  if (entry.label.textContent !== turn.label) entry.label.textContent = turn.label;
+  if (entry.detail.textContent !== turn.detail) entry.detail.textContent = turn.detail;
+  entry.detail.hidden = !turn.detail;
+}
+
+/** One dsh-style process group: a category header ("Read files and ran
+ * commands", or the live category plus detail while running) with a capped,
+ * scrollable body holding its reasoning rows and tool calls. */
+function createProcessGroupNode() {
+  const details = document.createElement("details");
+  details.className = "process-group";
+  const summary = document.createElement("summary");
+  const chev = renderEl("span", "fold-chev");
+  chev.innerHTML = ICONS.chevron;
+  const icon = renderEl("span", "pg-icon");
+  const label = renderEl("span", "fold-label pg-label");
+  const detail = renderEl("span", "pg-detail");
+  const status = renderEl("span", "pg-status");
+  summary.append(chev, icon, label, detail, status);
+  details.appendChild(summary);
+
+  const body = renderEl("div", "process-group-body");
+  body.dataset.stick = "1";
+  details.appendChild(body);
+
+  const entry = {
+    kind: "group",
+    el: details,
+    details,
+    icon,
+    label,
+    detail,
+    status,
+    body,
+    children: new Map(),
+    lastGroup: null,
+    iconCache: "",
+    statusHtml: "",
+    hiddenByTurn: false,
+  };
+  body.addEventListener("scroll", () => {
+    details.dataset.stick = scrollAtBottom(body) ? "1" : "0";
+    updateScrollMask(body);
+  });
+  summary.addEventListener("click", (event) => {
+    event.preventDefault();
+    details.open = !details.open;
+    details.dataset.userToggled = "1";
+    if (details.open) {
+      if (entry.lastGroup?.closed) body.scrollTop = 0;
+      else followScroll(body);
+      updateScrollMask(body);
+    }
+  });
+  entry.resetDisclosures = () => {
+    delete details.dataset.userToggled;
+    details.open = false;
+    for (const child of entry.children.values()) {
+      delete child.el.dataset.userToggled;
+      child.el.open = false;
+    }
+  };
+  return entry;
+}
+
+function updateProcessGroup(entry, group, policy, streaming, pane) {
+  entry.lastGroup = group;
+  entry.el.hidden = false;
+  const header = groupHeader(group.summary, t, {
+    closed: group.closed,
+    liveProcessDetail: policy.liveProcessDetail,
+  });
+  if (entry.label.textContent !== header.label) entry.label.textContent = header.label;
+  if (entry.detail.textContent !== header.detail) entry.detail.textContent = header.detail;
+  entry.detail.hidden = !header.detail;
+  entry.el.dataset.activity = header.activity;
+  entry.el.classList.toggle("live", !group.closed);
+  entry.el.dataset.status = group.hasRunning ? "running" : group.hasError ? "error" : "completed";
+  entry.el.title = header.title;
+  const iconHtml = ACTIVITY_ICONS[header.activity] || ICONS.tool;
+  if (entry.iconCache !== iconHtml) {
+    entry.iconCache = iconHtml;
+    entry.icon.innerHTML = iconHtml;
+  }
+  const statusHtml = group.hasRunning ? ICONS.spinner : group.hasError ? ICONS.cross : "";
+  if (entry.statusHtml !== statusHtml) {
+    entry.statusHtml = statusHtml;
+    entry.status.innerHTML = statusHtml;
+  }
+  if (!entry.details.dataset.userToggled) {
+    const desired = groupStartsOpen(group, policy);
+    if (entry.details.open !== desired) entry.details.open = desired;
+  }
+
+  const live = new Set();
+  let cursor = entry.body.firstChild;
+  for (const member of group.members) {
+    live.add(member.key);
+    let child = entry.children.get(member.key);
+    if (!child) {
+      child = member.kind === "reasoning" ? createReasoningNode() : createToolNode();
+      entry.children.set(member.key, child);
+    }
+    if (member.kind === "reasoning") {
+      updateReasoningNode(child, member, policy, pane);
+    } else {
+      const tool = streaming || member.tool?.status !== "running"
+        ? member.tool
+        : { ...member.tool, status: "completed" };
+      updateToolNode(tool, child, !streaming);
+    }
+    if (cursor === child.el) cursor = cursor.nextSibling;
+    else entry.body.insertBefore(child.el, cursor);
+  }
+  for (const [key, child] of entry.children) {
+    if (live.has(key)) continue;
+    child.el.remove();
+    entry.children.delete(key);
+  }
+  if (entry.details.open) {
+    if (!group.closed && entry.details.dataset.stick !== "0") entry.body.scrollTop = entry.body.scrollHeight;
+    updateScrollMask(entry.body);
+  }
+}
+
+/** One reasoning row inside a process group. Streaming rounds open themselves
+ * so the reader watches the model think; a collapsed row previews the latest
+ * completed paragraph's first line while streaming, or the settled first line
+ * (dsh ReasoningRow rules). */
+function createReasoningNode() {
+  const details = document.createElement("details");
+  details.className = "t-thought";
+  const summary = document.createElement("summary");
+  const chev = renderEl("span", "fold-chev");
+  chev.innerHTML = ICONS.chevron;
+  const icon = renderEl("span", "t-thought-icon");
+  icon.innerHTML = ICONS.brain;
+  const label = renderEl("span", "fold-label");
+  const preview = renderEl("span", "t-thought-preview");
+  const previewText = renderEl("span", "t-thought-preview-text");
+  preview.appendChild(previewText);
+  summary.append(chev, icon, label, preview);
+  const body = renderEl("div", "t-thought-body");
+  const text = renderEl("div", "t-thought-text bubble");
+  const view = new MarkdownView();
+  text.appendChild(view.el);
+  body.appendChild(text);
+  details.append(summary, body);
+  installFollowScroll(body);
+  summary.addEventListener("click", (event) => {
+    event.preventDefault();
+    details.open = !details.open;
+    details.dataset.userToggled = "1";
+    if (details.open) updateScrollMask(body);
+  });
+  return {
+    kind: "reasoning",
+    el: details,
+    details,
+    label,
+    preview,
+    previewText,
+    body,
+    text,
+    view,
+    lastText: null,
+    lastLive: null,
+    lastPreview: null,
+  };
+}
+
+function updateReasoningNode(fold, member, policy) {
+  const raw = member.text || "";
+  const display = reasoningText(raw);
+  fold.el.hidden = display.trim() === "";
+  if (fold.el.hidden) return;
+  const live = member.running === true;
+  fold.el.classList.toggle("live", live);
+  fold.el.classList.toggle("streaming", live);
+  if (live && !fold.details.dataset.userToggled) fold.details.open = true;
+  if (fold.lastText !== display || fold.lastLive !== live) {
+    fold.lastText = display;
+    fold.lastLive = live;
+    // dsh's ReasoningRow renders the expanded body as Markdown (with secondary
+    // typography), not as a pre-wrapped text blob.
+    fold.view.update(display, { streaming: live, caret: false });
+  }
+  const labelText = live ? t("msg.thinkingNow") : t("msg.thought");
+  if (fold.label.textContent !== labelText) fold.label.textContent = labelText;
+  const preview = reasoningPreview(raw, live);
+  const previewAllowed = live || policy.settledReasoningPreview !== false;
+  const shown = previewAllowed ? preview : "";
+  if (fold.lastPreview !== shown) {
+    fold.lastPreview = shown;
+    fold.previewText.textContent = shown;
+  }
+  fold.el.dataset.preview = shown !== "" ? "1" : "0";
+  if (live) fold.preview.scrollLeft = fold.preview.scrollWidth;
+  else if (fold.preview.scrollLeft) fold.preview.scrollLeft = 0;
+  if (fold.details.open) {
+    if (live) followScroll(fold.body);
+    updateScrollMask(fold.body);
+  }
+}
+
+/** Draws a reply's ordered transcript entries (process groups and replies) and
+ * the turn's process control, patching nodes by key so the reader's open folds,
+ * text selection and a running tool's clock survive each poll. */
 function updateSegments(message, node, force, pane, latest = true) {
-  const list = segmentList(message);
+  const policy = WORK_DETAILS_POLICY;
+  const model = buildTranscript(message);
+  const turn = turnProcessState(message, model, policy, t, (seconds) => formatAdaptiveDuration(seconds));
   const container = node.body;
-  // Nothing to draw in the body yet (a turn that has not produced text or work):
-  // the turn-tail ChatLoading row (see `updateLoading`) already carries the
-  // "agent is working" signal, so the body stays empty rather than drawing a
-  // second "waiting" bubble next to it.
-  if (!list.length) {
+  if (!model.entries.length) {
     if (node.waiting) {
       node.waiting.remove();
       node.waiting = null;
     }
-    // A rewind or cleared reply can leave old blocks behind: drop them with
-    // their cached entries so the body never shows a stale stretch.
-    for (const [key, entry] of node.segNodes) {
-      entry.el.remove();
-      node.segNodes.delete(key);
-    }
+    for (const [, entry] of node.segNodes) entry.el.remove();
+    node.segNodes.clear();
     if (container.firstChild) container.replaceChildren();
     return;
   }
@@ -1329,536 +1498,74 @@ function updateSegments(message, node, force, pane, latest = true) {
     node.waiting.remove();
     node.waiting = null;
   }
-  const live = new Set();
+  const streaming = message.status === "streaming";
+  const lastEntry = model.entries[model.entries.length - 1];
+  const liveKeys = new Set();
   let cursor = container.firstChild;
-  // The reply's last block is the one still being written: only an answer in
-  // that position carries the caret.
-  const lastIndex = list.length ? list[list.length - 1].index : -1;
-  // The answer is the final text stretch segmentList produced; it is always
-  // drawn open, in full, as ZCode shows a reply.
-  let answerIndex = -1;
-  for (const seg of list) if (seg.kind === "answer") answerIndex = seg.index;
-  const settled = message.status !== "streaming";
-  for (const seg of list) {
-    const key = `${seg.kind}:${seg.index}`;
-    live.add(key);
+
+  if (turn.visible) {
+    const key = "turn";
+    liveKeys.add(key);
     let entry = node.segNodes.get(key);
     if (!entry) {
-      entry = createSegmentNode(seg.kind);
+      entry = createTurnControlNode();
       node.segNodes.set(key, entry);
     }
-    if (seg.kind === "work") {
-      // The work fold sits above the answer; it opens itself only while the
-      // answer has not started yet (the turn is still working) and otherwise
-      // reads "Worked for Ns" above the always-open reply. The answer "has
-      // started" the moment an answer block exists at all (segmentList only
-      // emits one once there is text), which is what flips this fold shut.
-      const answerStarted = answerIndex >= 0;
-      updateWork(message, entry, pane, seg, seg.index === lastIndex, settled, answerStarted);
+    entry.lastMessage = message;
+    entry.lastTurn = turn;
+    entry.lastModel = model;
+    entry.toggle = () => {
+      if (!entry.lastTurn?.foldable) return;
+      const next = !entry.lastTurn.open;
+      entry.lastMessage.workOpen = next;
+      entry.lastTurn = { ...entry.lastTurn, open: next };
+      paintTurnControl(entry, entry.lastTurn);
+      applyTurnOpen(node, next);
+    };
+    paintTurnControl(entry, turn);
+    if (cursor === entry.el) cursor = cursor.nextSibling;
+    else container.insertBefore(entry.el, cursor);
+  }
+
+  for (const item of model.entries) {
+    liveKeys.add(item.key);
+    let entry = node.segNodes.get(item.key);
+    if (!entry) {
+      entry = item.kind === "group" ? createProcessGroupNode() : createSegmentNode();
+      node.segNodes.set(item.key, entry);
+    }
+    if (item.kind === "group") {
+      updateProcessGroup(entry, item, policy, streaming, pane);
+      const hidden = !turn.open;
+      if (hidden && !entry.hiddenByTurn) entry.resetDisclosures();
+      entry.hiddenByTurn = hidden;
+      entry.el.hidden = hidden;
     } else {
-      updateReply(message, entry, force, pane, seg, seg.index === lastIndex, settled);
+      const isLast = item === lastEntry;
+      const complete = !(streaming && isLast);
+      updateReply(message, entry, force, pane, item, isLast, !streaming, complete);
     }
     if (cursor === entry.el) cursor = cursor.nextSibling;
     else container.insertBefore(entry.el, cursor);
   }
+
   for (const [key, entry] of node.segNodes) {
-    if (live.has(key)) continue;
+    if (liveKeys.has(key)) continue;
     entry.el.remove();
     node.segNodes.delete(key);
   }
 }
 
-/** Draws the turn's one work fold: reasoning rounds and tool calls, in the
- * order they happened, inside a single collapsible region above the answer.
- *
- * While the turn works the fold stays open so the reader watches the reasoning
- * and the commands run ("Thinking…", "Running command · npm test", …) in real
- * time; its header also names the live activity and target. Once the answer
- * takes over the header reads "Worked for Ns" and the whole body collapses
- * above the always-open reply. A reader's own toggle wins over this default.
- */
-function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStarted) {
-  const { details, label, detail, body } = entry;
-  const steps = seg.steps || [];
-  entry.lastMessage = message;
-  const streaming = message.status === "streaming";
-  const workingNow = streaming && !answerStarted;
-  const live = workingNow ? liveActivity(message, steps) : null;
-  // Open the whole working region for the duration of the work, so thinking
-  // text and running commands are readable as they arrive. Once the answer
-  // starts, or the turn ends, the fold closes for good. A reader's own toggle
-  // wins over this default.
-  if (!details.dataset.userToggled) {
-    const open = message.workOpen === true || (message.workOpen === undefined && workingNow);
-    if (details.open !== open) details.open = open;
-  }
-  details.classList.toggle("live", workingNow);
-  details.hidden = steps.length === 0;
-  if (!steps.length) {
-    // Nothing to draw: drop any children left from a previous segment list.
-    for (const map of [entry.thoughts, entry.notes, entry.toolNodes]) {
-      if (!map || !map.clear) continue;
-      for (const item of map.values()) (item.el || item).remove();
-      map.clear();
-    }
-    if (body.firstChild) body.replaceChildren();
-    return;
-  }
-  // The summary label: the live activity and its concrete detail (the command,
-  // path, query or newest reasoning line) while the turn works, so the reader
-  // can see what the agent is doing right now — the shape DeepSeek Harness
-  // uses for a running process group. Once the answer starts (or the turn
-  // ends), the same header reads "Worked for Ns".
-  let labelText;
-  let detailText = "";
-  if (workingNow) {
-    labelText = live.label;
-    detailText = live.detail;
-  } else {
-    const workMs = message.thinkingMs
-      || (message.startedAt && (message.firstTextAt || message.finishedAt)
-        ? (message.firstTextAt || message.finishedAt) - message.startedAt
-        : 0);
-    const seconds = Math.max(1, Math.round((workMs || 0) / 1000));
-    // "Worked for 2m 3s" once the answer has taken over (or the turn ended),
-    // in adaptive units: seconds alone under a minute, minutes and seconds
-    // under an hour, hours/minutes/seconds above. If no duration can be
-    // measured, fall back to plain "Worked" — ZCode never shows a bare
-    // "Process" header here.
-    labelText = workMs > 0 || settled
-      ? t("msg.workedFor", { duration: formatAdaptiveDuration(seconds) })
-      : t("msg.worked");
-  }
-  if (label.textContent !== labelText) label.textContent = labelText;
-  if (detail) {
-    if (detail.textContent !== detailText) detail.textContent = detailText;
-    detail.hidden = !detailText;
-  }
-  // Index the turn's calls by group once per paint instead of filtering the
-  // full call list for every tools step: a turn with forty calls in several
-  // groups used to walk the array O(steps × calls) on every stream batch.
-  const toolsByGroup = new Map();
-  const ungroupedTools = [];
-  for (const tool of message.tools || []) {
-    if (Number.isFinite(tool.group)) {
-      const list = toolsByGroup.get(tool.group);
-      if (list) list.push(tool);
-      else toolsByGroup.set(tool.group, [tool]);
-    } else {
-      ungroupedTools.push(tool);
-    }
-  }
-  // The body: reasoning rounds as their own "Thought for Ns" folds, mid-turn
-  // narration and runs of tool calls in the order they happened.
-  const liveKeys = new Set();
-  let cursor = body.firstChild;
-  let toolRunIndex = 0;
-  let thoughtIndex = 0;
-  for (let i = 0; i < steps.length; i += 1) {
-    const step = steps[i];
-    if (step.kind === "thinking") {
-      const key = `think:${i}`;
-      liveKeys.add(key);
-      let thought = entry.thoughts.get(key);
-      if (!thought) {
-        thought = createThoughtFold();
-        entry.thoughts.set(key, thought);
-        body.insertBefore(thought.el, cursor);
-        thought.lastThinking = null;
-        thought.lastLive = null;
-      }
-      const thinkingText = step.text || "";
-      const thoughtLive = streaming && !answerStarted;
-      if (thought.lastThinking !== thinkingText || thought.lastLive !== thoughtLive) {
-        thought.lastThinking = thinkingText;
-        thought.lastLive = thoughtLive;
-        updateThoughtFold(thought, message, thoughtIndex, thinkingText, thoughtLive, pane);
-      }
-      thoughtIndex += 1;
-      if (cursor === thought.el) cursor = cursor.nextSibling;
-      else body.insertBefore(thought.el, cursor);
-    } else if (step.kind === "text") {
-      // The agent's narration between tool runs. It used to be dropped entirely
-      // — no branch handled it, so a turn that said "Now let me check X" before
-      // each command showed only the commands, and the orphan-tool step after it
-      // re-drew the same calls. It is Markdown, drawn tight inside the fold.
-      const key = `note:${i}`;
-      liveKeys.add(key);
-      let note = entry.notes.get(key);
-      if (!note) {
-        const wrap = document.createElement("div");
-        wrap.className = "work-note";
-        note = { el: wrap, view: null, text: "" };
-        entry.notes.set(key, note);
-      }
-      const text = step.text || "";
-      if (text !== note.text) {
-        note.text = text;
-        if (!note.view) {
-          note.view = new MarkdownView();
-          note.el.replaceChildren(note.view.el);
-        }
-        note.view.update(text, { streaming: false, caret: false });
-      }
-      note.el.hidden = !text;
-      if (cursor === note.el) cursor = cursor.nextSibling;
-      else body.insertBefore(note.el, cursor);
-    } else {
-      const tools = step.group == null ? ungroupedTools : toolsByGroup.get(step.group) || [];
-      const key = `tools:${i}`;
-      liveKeys.add(key);
-      let group = entry.toolNodes.get(key);
-      if (!group) {
-        group = { el: createToolSummaryRow(), tools: new Map(), sig: "" };
-        entry.toolNodes.set(key, group);
-      }
-      // A settled tool group whose calls did not change is skipped entirely:
-      // updateToolSummaryRow would otherwise re-walk every call and rewrite
-      // its icon / title on every stream batch.
-      let groupSig = `${settled ? 1 : 0}:${workingNow ? 1 : 0}:${tools.length}`;
-      for (const tool of tools) {
-        groupSig += `|${tool.id}:${tool.name || ""}:${tool.status}:${(tool.input || "").length}:${(tool.output || "").length}`;
-      }
-      if (group.sig !== groupSig) {
-        group.sig = groupSig;
-        updateToolSummaryRow(message, group, tools, settled, toolRunIndex, workingNow);
-      }
-      toolRunIndex += 1;
-      if (cursor === group.el) cursor = cursor.nextSibling;
-      else body.insertBefore(group.el, cursor);
-    }
-  }
-  for (const [key, thought] of entry.thoughts) {
-    if (liveKeys.has(key)) continue;
-    thought.el.remove();
-    entry.thoughts.delete(key);
-  }
-  for (const [key, note] of entry.notes) {
-    if (liveKeys.has(key)) continue;
-    note.el.remove();
-    entry.notes.delete(key);
-  }
-  for (const [key, group] of entry.toolNodes) {
-    if (liveKeys.has(key)) continue;
-    group.el.remove();
-    entry.toolNodes.delete(key);
-  }
-  // Follow the newest line while the turn runs and the reader has not scrolled
-  // the log up: that is the "scroll as it works" the panel is for. The fade mask
-  // marks content still hidden above/below.
-  if (details.open) {
-    if (!settled && details.dataset.stick !== "0") body.scrollTop = body.scrollHeight;
-    updateScrollMask(body);
-  }
-}
-
-/** The calls a tools step draws: a `null` group owns the calls no stretch
- * covers (a result whose call the CLI started before this panel saw it). */
-function processTools(message, step) {
-  if (step.group == null) {
-    return (message.tools || []).filter((tool) => tool.group == null || !Number.isFinite(tool.group));
-  }
-  return (message.tools || []).filter((tool) => tool.group === step.group);
-}
-
-/** One reasoning round inside the work fold: a fold whose summary reads
- * "Thinking…" (shimmering) while it streams and "Thought" once it ends, with a
- * one-line preview while collapsed. Its body is the plain train of thought.
- *
- * A live round opens itself (see `updateThoughtFold`) because the reasoning is
- * what the reader came to watch; once settled it keeps the reader's open state
- * and folds away with the whole work region when the answer starts. */
-function createThoughtFold() {
-  const details = document.createElement("details");
-  details.className = "t-thought";
-  const summary = document.createElement("summary");
-  const chev = document.createElement("span");
-  chev.className = "fold-chev";
-  chev.innerHTML = ICONS.chevron;
-  const icon = document.createElement("span");
-  icon.className = "t-thought-icon";
-  icon.innerHTML = ICONS.brain;
-  const label = document.createElement("span");
-  label.className = "fold-label";
-  // The collapsed preview: the streaming round's newest line (scrolling left
-  // as it grows) or a settled round's first line. It is hidden while the body
-  // is open so the summary stays a quiet title.
-  const preview = document.createElement("span");
-  preview.className = "t-thought-preview";
-  const previewText = document.createElement("span");
-  previewText.className = "t-thought-preview-text";
-  preview.appendChild(previewText);
-  summary.append(chev, icon, label, preview);
-  const body = document.createElement("div");
-  body.className = "t-thought-body";
-  const text = document.createElement("div");
-  text.className = "t-thought-text";
-  body.appendChild(text);
-  details.append(summary, body);
-  summary.addEventListener("click", (event) => {
-    event.preventDefault();
-    details.open = !details.open;
-    details.dataset.userToggled = "1";
-    if (details.open) updateScrollMask(body);
-  });
-  installFollowScroll(body);
-  return { el: details, details, label, preview, previewText, body, text };
-}
-
-/** Takes the last non-empty line of a reasoning text — the line a streaming
- * collapsed summary shows (ZCode's `resolveReasoningStreamingSummary`). */
-function lastThinkingLine(text) {
-  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i].trim();
-    if (line) return line;
-  }
-  return "";
-}
-
-/** Takes the first non-empty line of a settled reasoning round — the preview a
- * collapsed thought row keeps once it is no longer streaming (dsh shows a
- * settled reasoning row's first line). */
-function firstThinkingLine(text) {
-  for (const line of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed) return trimmed;
-  }
-  return "";
-}
-
-function updateThoughtFold(fold, message, index, thinking, live, pane) {
-  if (!thinking) {
-    fold.el.hidden = true;
-    return;
-  }
-  fold.el.hidden = false;
-  fold.el.classList.toggle("live", live);
-  fold.el.classList.toggle("streaming", live);
-  if (fold.text.textContent !== thinking) fold.text.textContent = thinking;
-  // A streaming round shows its content directly — the reasoning is the reader-
-  // priority, unlike the folded tool runs below. A reader's own toggle wins and
-  // is remembered on the node; settled rounds keep their state.
-  if (live && !fold.el.dataset.userToggled) fold.el.open = true;
-  // Collapsed summary: streaming shows the newest line scrolling in view;
-  // settled keeps the first line as a stable one-line preview. Bold markers
-  // are dropped from the preview just as dsh's summary strips them.
-  const previewLine = (live ? lastThinkingLine(thinking) : firstThinkingLine(thinking))
-    .replaceAll("**", "")
-    .replace(/\s+/g, " ");
-  if (fold.previewText.textContent !== previewLine) fold.previewText.textContent = previewLine;
-  if (live) fold.preview.scrollLeft = fold.preview.scrollWidth;
-  else if (fold.preview.scrollLeft) fold.preview.scrollLeft = 0;
-  fold.label.textContent = live ? t("msg.thinkingNow") : t("msg.thought");
-  // The open body follows its newest line while streaming; a reader who scrolled
-  // up keeps their place (follow flag), and the mask shows there is more.
-  if (fold.details.open) {
-    if (live) followScroll(fold.body);
-    updateScrollMask(fold.body);
-  }
-}
-
-/** A run of tool calls as ONE summary row that expands to the calls —
- * "Ran 3 commands" / "Explored 2 items" / "Changed 1 file", with a
- * representative icon and, while any call runs, a spinner. While the turn is
- * still working the group opens itself so the commands and their output are
- * visible as they execute; once the answer starts (or the turn ends) it folds
- * up. A reader's own click wins and sticks. */
-function createToolSummaryRow() {
-  const details = document.createElement("details");
-  details.className = "tool-run";
-  const summary = document.createElement("summary");
-  const chev = document.createElement("span");
-  chev.className = "fold-chev";
-  chev.innerHTML = ICONS.chevron;
-  const icon = document.createElement("span");
-  icon.className = "t-run-icon";
-  const label = document.createElement("span");
-  label.className = "t-run-label fold-label";
-  const status = document.createElement("span");
-  status.className = "t-run-status";
-  summary.append(chev, icon, label, status);
-  const body = document.createElement("div");
-  body.className = "tool-run-body";
-  details.append(summary, body);
-  // A reader toggling the group themselves owns that choice afterwards.
-  summary.addEventListener("click", (event) => {
-    event.preventDefault();
-    details.open = !details.open;
-    details.dataset.userToggled = "1";
-  });
-  const entry = { el: details, details, icon, label, status, body, lines: new Map(), sig: "", iconCache: null, statusHtml: undefined, titleCache: null };
-  details.__entry = entry;
-  return entry.el;
-}
-
-function updateToolSummaryRow(message, group, tools, settled, runIndex, working = false) {
-  const el = group.el;
-  el.hidden = tools.length === 0;
-  const entry = el.__entry;
-  const running = !settled && tools.some((tool) => tool.status === "running");
-  // Choose a representative icon and build the statistic, as ZCode does: count
-  // by family, join the non-zero parts, fall back to a plain call count.
-  let explore = 0;
-  let run = 0;
-  let change = 0;
-  let anyError = false;
-  let iconName = "";
-  let iconPriority = Infinity;
-  for (const tool of tools) {
-    const cat = toolCategory(tool.name);
-    if (cat === "explore") explore += 1;
-    else if (cat === "run") run += 1;
-    else if (cat === "change") change += 1;
-    if (tool.status === "error") anyError = true;
-    const priority = cat === "change" ? 0 : cat === "run" ? 1 : cat === "explore" ? 2 : 3;
-    if (priority < iconPriority) {
-      iconPriority = priority;
-      iconName = tool.name || "";
-    }
-  }
-  const parts = [];
-  if (explore) parts.push(t("msg.explored", { count: explore }));
-  if (run) parts.push(t("msg.ran", { count: run }));
-  if (change) parts.push(t("msg.changed", { count: change }));
-  if (!parts.length) parts.push(t("msg.toolCalls", { count: tools.length }));
-  const labelText = parts.join(t("msg.countSep"));
-  if (entry.label.textContent !== labelText) entry.label.textContent = labelText;
-  el.classList.toggle("live", running);
-  el.dataset.status = running ? "running" : anyError ? "error" : "completed";
-  // While the turn works the group expands so the executed commands and their
-  // output stay visible; once the answer starts (or the turn ends) it collapses
-  // with the work fold. A reader's own click wins and sticks.
-  if (!el.dataset.userToggled && el.open !== working) el.open = working;
-  if (entry.iconCache !== iconName) {
-    entry.iconCache = iconName;
-    entry.icon.innerHTML = toolIcon(iconName || (tools[0] && tools[0].name));
-  }
-  // A running group shows a spinner; an error shows a cross even while folded
-  // so the failed run is not hidden behind the summary. A finished clean run
-  // stays quiet, matching the reference panel's collapsed process rows. Write
-  // the marker only on change so re-assigning it does not restart the spinner.
-  const statusHtml = running ? ICONS.spinner : anyError ? ICONS.cross : "";
-  if (entry.statusHtml !== statusHtml) {
-    entry.statusHtml = statusHtml;
-    entry.status.innerHTML = statusHtml;
-  }
-  // A single call's identity is worth a glance; a run of the same tool carries
-  // the first call's line preview. Keep the summary row to one line.
-  const titleText = tools.map((tool) => `${tool.name || "tool"} ${summarizeInput(tool.input)}`).join("\n");
-  if (entry.titleCache !== titleText) {
-    entry.titleCache = titleText;
-    el.title = titleText;
-  }
-  // The calls themselves, patched by id, inside the expandable body.
-  const live = new Set();
-  let cursor = entry.body.firstChild;
-  let index = 0;
-  for (const tool of tools) {
-    const key = tool.id || `idx:${index}`;
-    index += 1;
-    live.add(key);
-    let line = entry.lines.get(key);
-    if (!line) {
-      line = createToolNode();
-      entry.lines.set(key, line);
-    }
-    updateToolNode(tool, line, settled);
-    if (cursor === line.el) cursor = cursor.nextSibling;
-    else entry.body.insertBefore(line.el, cursor);
-  }
-  for (const [key, line] of entry.lines) {
-    if (live.has(key)) continue;
-    line.el.remove();
-    entry.lines.delete(key);
-  }
-}
-
-/** A tool call's family, for the summary statistic and its representative icon.
- * Mirrors ZCode's categories: explore (read/search), run (shell/exec), change
- * (edit/write), otherwise nothing (a plain call). */
-function toolCategory(name) {
-  const n = (name || "").toLowerCase();
-  if (/bash|shell|terminal|run|exec|command|cmd/.test(n)) return "run";
-  if (/read|cat|open|view|get|list|glob|grep|search|find|webfetch|web_fetch|fetch/.test(n)) return "explore";
-  if (/edit|write|patch|apply|create|replace|update|multiedit/.test(n)) return "change";
-  return null;
-}
-
-/** Live activity labels for the running-process header, matching DeepSeek
- * Harness's process titles: the reader sees what the agent is doing right now
- * (the command, file, query or reasoning line) without opening any fold. */
-const LIVE_ACTIVITY_KEYS = {
-  thinking: "msg.liveThinking",
-  commands: "msg.liveCommands",
-  read: "msg.liveRead",
-  search: "msg.liveSearch",
-  edit: "msg.liveEdit",
-  write: "msg.liveWrite",
-  webSearch: "msg.liveWebSearch",
-  webFetch: "msg.liveWebFetch",
-  subagent: "msg.liveSubagent",
-  tool: "msg.liveTool",
-};
-
-/** The live activity family of one tool name, as fine-grained as the reference
- * panel's categories (a shell command, a file read/search/edit/write, a web
- * call, a subagent, or a generic call). */
-function liveToolActivity(name) {
-  const n = (name || "").toLowerCase();
-  if (/bash|shell|terminal|run|exec|command|cmd|write_stdin/.test(n)) return "commands";
-  if (/websearch|web_search/.test(n)) return "webSearch";
-  if (/webfetch|web_fetch|fetch/.test(n)) return "webFetch";
-  if (/subagent|spawn_agent|list_agents|send_message|wait_agent/.test(n)) return "subagent";
-  if (/write|create|save/.test(n)) return "write";
-  if (/edit|patch|apply|replace|update|multiedit/.test(n)) return "edit";
-  if (/grep|search|find|glob/.test(n)) return "search";
-  if (/read|cat|open|view|list|ls/.test(n)) return "read";
-  return "tool";
-}
-
-/** What a still-working turn is doing right now: the latest running tool and
- * its concrete target, or the newest reasoning line before any call. The work
- * fold's sticky header shows this so the reader can notice an unexpected
- * operation and stop the turn without expanding a row first. */
-function liveActivity(message, steps) {
-  const tools = message.tools || [];
-  let running = null;
-  for (const tool of tools) {
-    if (tool.status !== "running") continue;
-    if (!running || (tool.startedAt || 0) >= (running.startedAt || 0)) running = tool;
-  }
-  if (running) {
-    const activity = liveToolActivity(running.name);
-    return {
-      activity,
-      label: t(LIVE_ACTIVITY_KEYS[activity] || "msg.liveTool"),
-      detail: summarizeInput(running.input) || running.name || "",
-    };
-  }
-  // No call in flight: show the newest reasoning line while the model is
-  // thinking it through. Right after a call settles the last step is tools,
-  // so keep the generic label rather than repeating an older thought.
-  const lastStep = steps[steps.length - 1];
-  if (lastStep && lastStep.kind === "thinking" && (lastStep.text || "").trim()) {
-    return {
-      activity: "thinking",
-      label: t("msg.liveThinking"),
-      detail: lastThinkingLine(lastStep.text).replace(/\s+/g, " ").slice(0, 160),
-    };
-  }
-  return { activity: "thinking", label: t("msg.liveThinking"), detail: "" };
-}
-
-/** Settles the work folds a message owns, once the message is in the
- * transcript: a fold left open follows its newest line. */
+/** Settles the process-group bodies a message owns, once the message is in the
+ * transcript: an open body follows its newest line while its group runs. */
 function settleToolsStrips(node) {
   if (!node.segNodes) return;
   for (const entry of node.segNodes.values()) {
-    if (entry.kind !== "work") continue;
+    if (entry.kind !== "group" || entry.el.hidden) continue;
     if (entry.details.open && entry.details.dataset.stick !== "0") {
       entry.body.scrollTop = entry.body.scrollHeight;
     }
+    updateScrollMask(entry.body);
   }
 }
 
@@ -1870,21 +1577,21 @@ function settleToolsStrips(node) {
  * keep their DOM, and only the tail is rebuilt per batch. `force` exists
  * because a retried attempt can leave a reply the same length as the abandoned
  * one, which the render memo's length signature cannot see. */
-function updateReply(message, entry, force, pane, seg, isLastBlock, settled) {
+function updateReply(message, entry, force, pane, seg, isLastBlock, settled, complete = !settled) {
   const text = seg.text || "";
-  const streaming = message.status === "streaming";
+  const streaming = !complete;
   entry.el.hidden = !text && !streaming;
   entry.lastMessage = message;
   entry.lastText = text;
-  entry.lastComplete = !streaming;
+  entry.lastComplete = complete;
   if (!text) {
     // A run that has not produced text yet still holds the answer's slot, so
     // the composer's "waiting" line is not mistaken for the whole reply.
-    if (streaming || entry.view) paintReply(entry, message, "", !streaming);
+    if (streaming || entry.view) paintReply(entry, message, "", complete);
     return;
   }
-  // A finished turn's answer carries no caret; a streaming one does.
-  paintReply(entry, message, text, !streaming);
+  // A finished reply carries no caret; the streaming tail does.
+  paintReply(entry, message, text, complete);
 }
 function updateError(message, node) {
   const error = message.error || "";
@@ -2326,187 +2033,457 @@ function renderChangesContent(message) {
   return frag;
 }
 
-/** One tool line, built once and then patched in place. Each line stands for
- * one call, so its status marker is that call's own: a finished command keeps
- * its ✓ while the next command runs below it, rather than the newest call
- * taking over the row and showing a spinner where the finished one's tick was.
- * The output fold's open state lives on the node, so a call updating in place
- * never closes what the reader opened. */
+/** One tool call row, built once and patched in place. The row follows dsh's
+ * ToolRow: an activity icon, a localized title, a one-line argument summary,
+ * optional exit/diff badges, its own clock and status marker; opening it shows
+ * the typed card derived by `render/tools.js` (terminal, diff, read, search,
+ * web) or the generic IN/OUT card. */
 function createToolNode() {
   const details = document.createElement("details");
   details.className = "tool";
 
   const summary = document.createElement("summary");
-  // IDEA's process rows lead with a chevron that turns when the output opens.
-  const chev = document.createElement("span");
-  chev.className = "fold-chev";
+  const chev = renderEl("span", "fold-chev");
   chev.innerHTML = ICONS.chevron;
-  summary.appendChild(chev);
-  const icon = document.createElement("span");
-  icon.className = "t-icon";
-  summary.appendChild(icon);
-  const name = document.createElement("span");
-  name.className = "t-name";
-  summary.appendChild(name);
-  const detail = document.createElement("span");
-  detail.className = "t-detail";
-  summary.appendChild(detail);
-  const elapsed = document.createElement("span");
-  elapsed.className = "t-elapsed";
-  summary.appendChild(elapsed);
-  const status = document.createElement("span");
-  status.className = "t-status";
-  summary.appendChild(status);
+  const icon = renderEl("span", "t-icon");
+  const name = renderEl("span", "t-name");
+  const detail = renderEl("span", "t-detail");
+  const suffix = renderEl("span", "t-suffix");
+  suffix.hidden = true;
+  const elapsed = renderEl("span", "t-elapsed");
+  const status = renderEl("span", "t-status");
+  summary.append(chev, icon, name, detail, suffix, elapsed, status);
   details.appendChild(summary);
 
-  // A reader clicking the row toggles the body themselves; that choice then
-  // wins over the running auto-open (below).
   summary.addEventListener("click", (event) => {
     event.preventDefault();
     details.open = !details.open;
     details.dataset.userToggled = "1";
   });
 
-  const body = document.createElement("div");
-  body.className = "t-body";
+  const body = renderEl("div", "t-body");
   body.hidden = true;
-  const io = document.createElement("div");
-  io.className = "t-io";
-  const inputLabel = document.createElement("div");
-  inputLabel.className = "t-label";
-  inputLabel.textContent = t("tool.input");
-  const inputPre = document.createElement("pre");
-  const outputLabel = document.createElement("div");
-  outputLabel.className = "t-label";
-  outputLabel.textContent = t("tool.output");
-  const outputPre = document.createElement("pre");
-  io.append(inputLabel, inputPre, outputLabel, outputPre);
-  body.append(io);
   details.appendChild(body);
 
   return {
+    kind: "tool",
     el: details,
+    details,
     icon,
     name,
     detail,
+    suffix,
     elapsed,
     status,
     body,
-    io,
-    inputLabel,
-    inputPre,
-    outputLabel,
-    outputPre,
-    inputCache: null,
-    outputCache: null,
+    cardSig: "",
+    cardKind: "",
+    cardRefs: null,
+    lightSig: "",
+    lightInput: null,
+    lightOutput: null,
+    paintedState: "",
     statusHtml: "",
+    iconCache: "",
+    suffixCache: "",
+    elapsedCache: null,
     ticking: false,
+    tool: null,
+    errorOpenedFor: null,
   };
 }
 
-/** Patches one call's line. `tool` is that call alone — its own status, clock
- * and I/O — so nothing about a later call touches a finished one's row.
- *
- * `settled` is the owning message's own state: once a turn is over no call can
- * still be running, so a stored `running` (an interrupted turn, a CLI that
- * never reported its result) is drawn as finished instead of spinning for the
- * rest of the session. */
-function updateToolNode(tool, entry, settled = false) {
-  // A call that stopped running is finished, whatever word it was stored with:
-  // the panel has three markers (spinning, tick, cross), and `done`/`pending`
-  // are neither a spinner nor an error — drawing them as a tick is what makes
-  // a finished command stop looking like it is still loading.
-  const state = tool.status === "running" && !settled ? "running" : tool.status === "error" ? "error" : "completed";
-  // A settled call's row is final: `summarizeInput` re-parses its JSON and
-  // `pretty()` reformats its I/O on every call, and a poll runs this for every
-  // tool in the reply. When the same object comes back *and* the row already
-  // shows this state, the row is right, so only a running call (whose clock
-  // still moves) needs the pass. Comparing the drawn state as well as the
-  // object is what lets `handleDone` settle a lingering call in place: it
-  // mutates the tool the node already holds, so an identity check alone would
-  // skip the repaint and leave the spinner turning after the turn ended.
-  if (entry.tool === tool && entry.paintedState === state && state !== "running") return;
+/** Adds rows to a card, hiding everything after `maxLines` behind a "show
+ * more" button (dsh's DiffBlock/ReadBlock/SearchBlock row caps). */
+function appendLimitedRows(container, rows, maxLines, moreLabel) {
+  if (rows.length <= maxLines) {
+    for (const row of rows) container.appendChild(row);
+    return;
+  }
+  const hidden = [];
+  rows.forEach((row, index) => {
+    if (index >= maxLines) {
+      row.hidden = true;
+      hidden.push(row);
+    }
+    container.appendChild(row);
+  });
+  const more = renderEl("button", "t-more", moreLabel);
+  more.type = "button";
+  more.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    for (const row of hidden) row.hidden = false;
+    more.remove();
+  });
+  container.appendChild(more);
+}
+
+function buildTerminalCard(view, entry) {
+  const card = renderEl("div", "t-card t-card-terminal");
+  const head = renderEl("div", "term-head");
+  head.append(renderEl("span", "term-prompt", "$"), renderEl("span", "term-cmd", view.card.command));
+  if (view.card.cwd) head.appendChild(renderEl("span", "term-cwd", view.card.cwd));
+  const out = renderEl("pre", "term-out");
+  const foot = renderEl("div", "card-foot");
+  const badge = renderEl("span", "card-badge");
+  foot.appendChild(badge);
+  card.append(head, out, foot);
+  entry.cardRefs = { termOut: out, termBadge: badge };
+  return card;
+}
+
+function buildDiffCard(view) {
+  const card = renderEl("div", "t-card t-card-diff");
+  const rows = [];
+  for (const file of view.card.files) {
+    const head = renderEl("div", "diff-file");
+    head.append(renderEl("span", "diff-path", file.path));
+    const stat = renderEl("span", "diff-file-stat");
+    stat.append(renderEl("span", "diff-add", `+${file.additions}`), document.createTextNode(" "));
+    stat.append(renderEl("span", "diff-del", `-${file.deletions}`));
+    head.appendChild(stat);
+    rows.push(head);
+    for (const line of file.lines) {
+      let cls = "diff-line diff-ctx";
+      let text = `  ${line.text}`;
+      if (line.type === "add") {
+        cls = "diff-line diff-add";
+        text = `+ ${line.text}`;
+      } else if (line.type === "del") {
+        cls = "diff-line diff-del";
+        text = `- ${line.text}`;
+      } else if (line.type === "gap") {
+        cls = "diff-line diff-gap";
+        text = line.text;
+      }
+      rows.push(renderEl("div", cls, text));
+    }
+  }
+  const extra = Math.max(0, rows.length - DIFF_MAX_LINES);
+  appendLimitedRows(card, rows, DIFF_MAX_LINES, t("tool.diff.expandRest", { count: extra }));
+  return card;
+}
+
+function buildReadCard(view) {
+  const card = renderEl("div", "t-card t-card-read");
+  const head = renderEl("div", "read-file");
+  head.append(renderEl("span", "read-path", view.card.path));
+  card.appendChild(head);
+  const rows = view.card.lines.map((line) => {
+    const row = renderEl("div", "read-line");
+    row.append(renderEl("span", "read-num", String(line.number)), renderEl("span", "read-text", line.text));
+    return row;
+  });
+  const extra = Math.max(0, rows.length - READ_MAX_LINES);
+  appendLimitedRows(card, rows, READ_MAX_LINES, t("tool.read.expandRest", { count: extra }));
+  if (view.card.totalKnown === true && view.card.totalLines > view.card.lines.length) {
+    card.appendChild(renderEl("div", "card-note", t("tool.read.window", {
+      shown: view.card.lines.length,
+      total: view.card.totalLines,
+    })));
+  }
+  return card;
+}
+
+function buildSearchCard(view) {
+  const card = renderEl("div", "t-card t-card-search");
+  const rows = [];
+  if (view.card.total === 0) {
+    card.appendChild(renderEl("div", "card-note", t("tool.search.noResults")));
+    return card;
+  }
+  if (view.card.shape === "matches") {
+    card.appendChild(renderEl("div", "card-note", t("tool.search.matches", {
+      shown: view.card.total,
+      files: view.card.files.length,
+    })));
+    for (const file of view.card.files) {
+      rows.push(renderEl("div", "search-file", file.path));
+      for (const match of file.matches) {
+        const row = renderEl("div", "search-line");
+        row.append(
+          renderEl("span", "search-num", String(match.lineNumber)),
+          renderEl("span", "search-text", match.line),
+        );
+        rows.push(row);
+      }
+    }
+  } else {
+    card.appendChild(renderEl("div", "card-note", t("tool.search.paths", { shown: view.card.paths.length })));
+    for (const path of view.card.paths) rows.push(renderEl("div", "search-path", path));
+  }
+  const extra = Math.max(0, rows.length - SEARCH_MAX_LINES);
+  appendLimitedRows(card, rows, SEARCH_MAX_LINES, t("tool.search.expandRest", { count: extra }));
+  return card;
+}
+
+function buildWebCard(view) {
+  const card = renderEl("div", "t-card t-card-web");
+  const head = renderEl("div", "web-head");
+  if (view.card.query) head.appendChild(renderEl("span", "web-query", view.card.query));
+  if (view.card.url) {
+    if (view.card.href) {
+      const link = renderEl("a", "web-link", view.card.url);
+      link.href = view.card.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      head.appendChild(link);
+    } else {
+      head.appendChild(renderEl("span", "web-url", view.card.url));
+    }
+  }
+  if (head.childElementCount) card.appendChild(head);
+  if (view.card.content.trim() === "") {
+    card.appendChild(renderEl("div", "card-note", t("tool.web.noResults")));
+  } else {
+    card.appendChild(renderEl("pre", "web-content", view.card.content));
+  }
+  return card;
+}
+
+function buildTodoCard(view) {
+  const card = renderEl("div", "t-card t-card-todo");
+  if (view.card.items.length === 0) {
+    card.appendChild(renderEl("div", "card-note", t("tool.todo.empty")));
+    return card;
+  }
+  for (const item of view.card.items) {
+    const row = renderEl("div", `todo-item todo-${item.status}`);
+    const icon = renderEl("span", "todo-status");
+    icon.innerHTML = item.status === "completed"
+      ? ICONS.check
+      : item.status === "in_progress" ? ICONS.half : ICONS.circle;
+    icon.title = t(`tool.todo.status.${item.status}`);
+    icon.setAttribute("aria-label", t(`tool.todo.status.${item.status}`));
+    row.append(icon, renderEl("span", "todo-text", item.content));
+    card.appendChild(row);
+  }
+  return card;
+}
+
+function buildGenericCard(view, entry) {
+  const card = renderEl("div", "t-card t-card-generic");
+  const refs = {};
+  const addSection = (key, label, text) => {
+    if (text === null || text === undefined) return;
+    const sec = renderEl("div", `t-section t-section-${key}`);
+    sec.appendChild(renderEl("div", "t-label", label));
+    const pre = renderEl("pre", `t-pre io-${key}-text`, text);
+    sec.appendChild(pre);
+    card.appendChild(sec);
+    refs[key] = pre;
+  };
+  addSection("input", t("tool.input"), view.card.inputText);
+  addSection("output", t("tool.output"), view.card.outputText);
+  if (view.state === "error" && refs.output) refs.output.dataset.error = "1";
+  entry.cardRefs = refs;
+  return card;
+}
+
+function buildToolCard(view, entry) {
+  entry.cardRefs = null;
+  switch (view.card.kind) {
+    case "terminal":
+      return buildTerminalCard(view, entry);
+    case "diff":
+      return buildDiffCard(view);
+    case "read":
+      return buildReadCard(view);
+    case "search":
+      return buildSearchCard(view);
+    case "web":
+      return buildWebCard(view);
+    case "todo":
+      return buildTodoCard(view);
+    default:
+      return buildGenericCard(view, entry);
+  }
+}
+
+function toolCardStructure(view) {
+  const card = view.card;
+  const parts = [state.locale || "", view.state, view.variant, card.kind];
+  if (card.kind === "terminal") {
+    parts.push(card.command, card.cwd || "");
+  } else if (card.kind === "generic") {
+    parts.push(String(card.inputText !== null && card.inputText !== undefined),
+      String(card.outputText !== null && card.outputText !== undefined));
+  } else if (card.kind === "diff") {
+    parts.push(card.files.map((file) => `${file.path}:${file.additions}:${file.deletions}:${contentHash(
+      file.lines.map((line) => `${line.type}:${line.text}`).join("\n"),
+    )}`).join("|"));
+  } else if (card.kind === "read") {
+    parts.push(
+      card.path,
+      String(card.lines.length),
+      String(card.totalLines),
+      String(card.totalKnown === true),
+      contentHash(card.lines.map((line) => `${line.number}:${line.text}`).join("\n")),
+    );
+  } else if (card.kind === "search") {
+    const body = card.shape === "matches"
+      ? card.files.map((file) => `${file.path}\n${file.matches.map((match) => `${match.lineNumber}:${match.line}`).join("\n")}`).join("\n\n")
+      : (card.paths || []).join("\n");
+    parts.push(card.shape, String(card.total), contentHash(body));
+  } else if (card.kind === "web") {
+    parts.push(card.mode, card.url || "", contentHash(card.content));
+  } else if (card.kind === "todo") {
+    parts.push(String(card.done), String(card.total), contentHash(
+      card.items.map((item) => `${item.status}:${item.content}`).join("\n"),
+    ));
+  }
+  return parts.join("\u0001");
+}
+
+/** Patches the parts of a structured card that change while its tool runs
+ * (terminal output and status, generic IN/OUT text), keeping the DOM and the
+ * reader's scroll position stable across stream deltas. */
+function updateToolCard(entry, view) {
+  const refs = entry.cardRefs;
+  if (!refs) return;
+  if (view.card.kind === "terminal") {
+    if (refs.termOut) {
+      const output = view.card.output || "";
+      const text = output === "" ? t("tool.terminal.noOutput") : output;
+      if (refs.termOut.textContent !== text) refs.termOut.textContent = text;
+    }
+    if (refs.termBadge) {
+      let label;
+      let stateName = "done";
+      if (view.state === "running") {
+        label = t("tool.terminal.running");
+        stateName = "running";
+      } else if (view.exitLabel) {
+        label = view.exitLabel;
+        stateName = "failed";
+      } else if (view.state === "error") {
+        label = t("tool.terminal.failed");
+        stateName = "failed";
+      } else {
+        label = t("tool.terminal.done");
+      }
+      if (refs.termBadge.textContent !== label) refs.termBadge.textContent = label;
+      refs.termBadge.dataset.state = stateName;
+    }
+  } else if (view.card.kind === "generic") {
+    if (refs.input && refs.input.textContent !== (view.card.inputText || "")) {
+      refs.input.textContent = view.card.inputText || "";
+    }
+    if (refs.output) {
+      const text = view.card.outputText || "";
+      if (refs.output.textContent !== text) refs.output.textContent = text;
+      if (view.state === "error") refs.output.dataset.error = "1";
+      else delete refs.output.dataset.error;
+    }
+  }
+}
+
+function updateToolNode(rawTool, entry, settled = false) {
+  const tool = settled && rawTool.status === "running" ? { ...rawTool, status: "completed" } : rawTool;
+  const input = String(tool.input || "");
+  const output = String(tool.output || "");
+  const light = [
+    tool.id || "",
+    tool.name || "",
+    tool.status || "",
+    input.length,
+    output.length,
+    tool.startedAt || 0,
+    settled ? 1 : 0,
+    state.locale || "",
+  ].join("|");
+  if (
+    entry.lightSig === light
+    && entry.lightInput === input
+    && entry.lightOutput === output
+    && entry.el.dataset.status
+  ) {
+    return;
+  }
+  entry.lightSig = light;
+  entry.lightInput = input;
+  entry.lightOutput = output;
   entry.tool = tool;
-  entry.paintedState = state;
-  entry.el.dataset.status = state;
-  // A running command stays folded while it executes — the row's spinner and
-  // clock show it is alive, and opening its output is the reader's click. An
-  // error still opens itself so the reason is not hidden behind a fold.
-  if (state === "error" && entry.errorOpenedFor !== tool.id) {
+
+  const view = deriveToolView(tool, t);
+  const stateName = view.state === "completed" ? "completed" : view.state === "error" ? "error" : "running";
+  entry.paintedState = stateName;
+  entry.el.dataset.status = stateName;
+  entry.el.dataset.variant = view.variant;
+  entry.el.dataset.tool = view.name;
+  if (view.state === "error" && entry.errorOpenedFor !== tool.id) {
     entry.errorOpenedFor = tool.id;
     entry.el.open = true;
   }
-  const iconHtml = toolIcon(tool.name);
-  if (entry.iconHtml !== iconHtml) {
-    entry.iconHtml = iconHtml;
+  const iconHtml = ACTIVITY_ICONS[view.activity] || ICONS.tool;
+  if (entry.iconCache !== iconHtml) {
+    entry.iconCache = iconHtml;
     entry.icon.innerHTML = iconHtml;
   }
-  const label = tool.name || "tool";
-  if (entry.name.textContent !== label) entry.name.textContent = label;
-  const lineSummary = summarizeInput(tool.input);
-  if (entry.detail.textContent !== lineSummary) {
-    entry.detail.textContent = lineSummary;
-    // The row shows one ellipsized line, but the hover tip carries the whole
-    // command/path so an unexpected argument near the end stays inspectable.
-    entry.detail.title = summarizeInput(tool.input, 1000);
+  if (entry.name.textContent !== view.title) entry.name.textContent = view.title;
+  entry.name.title = view.name;
+  if (entry.detail.textContent !== view.summary) entry.detail.textContent = view.summary;
+  const tip = view.baseSummary || tool.input || "";
+  entry.detail.title = tip.length > 1000 ? tip.slice(0, 1000) : tip;
+
+  let suffixKey = "";
+  if (view.exitLabel) suffixKey = `exit:${view.exitLabel}`;
+  else if (view.diffStat && (view.diffStat.added || view.diffStat.removed)) {
+    suffixKey = `diff:${view.diffStat.added}:${view.diffStat.removed}`;
   }
+  if (entry.suffixCache !== suffixKey) {
+    entry.suffixCache = suffixKey;
+    if (view.exitLabel) {
+      entry.suffix.hidden = false;
+      entry.suffix.dataset.kind = "exit";
+      entry.suffix.textContent = view.exitLabel;
+    } else if (view.diffStat && (view.diffStat.added || view.diffStat.removed)) {
+      entry.suffix.hidden = false;
+      entry.suffix.dataset.kind = "diff";
+      entry.suffix.replaceChildren(
+        renderEl("span", "diff-add", `+${view.diffStat.added}`),
+        document.createTextNode(" "),
+        renderEl("span", "diff-del", `-${view.diffStat.removed}`),
+      );
+    } else {
+      entry.suffix.hidden = true;
+      entry.suffix.textContent = "";
+      delete entry.suffix.dataset.kind;
+    }
+  }
+
   // A running call shows its own clock, so a long build is visibly alive.
-  const started = state === "running" ? tool.startedAt || 0 : 0;
+  const started = view.state === "running" ? tool.startedAt || 0 : 0;
   if (started) entry.el.dataset.started = String(started);
   else delete entry.el.dataset.started;
   const seconds = started ? (Date.now() - started) / 1000 : 0;
   entry.ticking = seconds > 0;
-  if (seconds > 0) {
-    const text = `${seconds < 60 ? seconds.toFixed(0) : formatDuration(seconds * 1000)}s`;
-    if (entry.elapsed.textContent !== text) entry.elapsed.textContent = text;
-  } else if (entry.elapsed.textContent) {
-    entry.elapsed.textContent = "";
-  }
-  const statusIconHtml = state === "running" ? ICONS.spinner : state === "error" ? ICONS.cross : ICONS.check;
-  // Re-assigning the same markup restarts the spinner's animation; write it
-  // only when the marker actually changes.
+  const elapsedText = seconds > 0
+    ? `${seconds < 60 ? seconds.toFixed(0) : formatDuration(seconds * 1000)}s`
+    : "";
+  if (entry.elapsed.textContent !== elapsedText) entry.elapsed.textContent = elapsedText;
+
+  const statusIconHtml = view.state === "running" ? ICONS.spinner : view.state === "error" ? ICONS.cross : ICONS.check;
   if (entry.statusHtml !== statusIconHtml) {
     entry.statusHtml = statusIconHtml;
     entry.status.innerHTML = statusIconHtml;
   }
-  const hasInput = Boolean(tool.input);
-  const hasOutput = Boolean(tool.output);
-  entry.io.hidden = !hasInput && !hasOutput;
-  entry.body.hidden = entry.io.hidden;
-  entry.inputLabel.hidden = !hasInput;
-  entry.inputPre.hidden = !hasInput;
-  // `pretty()` and the raw output are string work on every poll; compare first.
-  if (entry.inputCache !== `${tool.id}|${tool.input || ""}`) {
-    entry.inputCache = `${tool.id}|${tool.input || ""}`;
-    entry.inputPre.textContent = pretty(tool.input);
-  }
-  entry.outputLabel.hidden = !hasOutput;
-  entry.outputPre.hidden = !hasOutput;
-  if (entry.outputCache !== `${tool.id}|${tool.output || ""}`) {
-    entry.outputCache = `${tool.id}|${tool.output || ""}`;
-    entry.outputPre.textContent = tool.output || "";
-  }
-}
 
-function summarizeInput(input, limit = 120) {
-  if (!input) return "";
-  try {
-    const value = JSON.parse(input);
-    const first =
-      value.command ?? value.cmd ?? value.path ?? value.file_path ?? value.filePath
-      ?? value.pattern ?? value.query ?? value.description ?? value.title ?? value.url;
-    if (typeof first === "string") return first.replace(/\s+/g, " ").slice(0, limit);
-    return JSON.stringify(value).slice(0, limit);
-  } catch {
-    return String(input).replace(/\s+/g, " ").slice(0, limit);
-  }
-}
-
-function pretty(input) {
-  try {
-    return JSON.stringify(JSON.parse(input), null, 2);
-  } catch {
-    return input;
+  const structure = toolCardStructure(view);
+  if (entry.cardSig !== structure) {
+    entry.cardSig = structure;
+    entry.cardKind = view.card.kind;
+    entry.body.replaceChildren(buildToolCard(view, entry));
+    // Builders create the card skeleton; patch its live text/status now so a
+    // freshly built (or rebuilt) terminal/generic card is never left blank.
+    updateToolCard(entry, view);
+    const emptyGeneric = view.card.kind === "generic"
+      && (view.card.inputText === null || view.card.inputText === undefined)
+      && (view.card.outputText === null || view.card.outputText === undefined);
+    entry.body.hidden = emptyGeneric || entry.body.childElementCount === 0;
+  } else {
+    updateToolCard(entry, view);
   }
 }
 
@@ -2518,17 +2495,35 @@ function agentInfo(id) {
   return state.agents.find((a) => a.id === id);
 }
 
+/** Shell permissions the plugin runs every agent CLI and npm through. */
+const SHELL_CAPABILITIES = new Set([
+  "process:bash",
+  "process:zsh",
+  "process:powershell",
+  "process:pwsh",
+  "process:cmd",
+]);
+
+/** An agent whose probe was refused by a missing/stale shell grant. Unlike a
+ * refused agent launcher, this says nothing about whether the agent itself is
+ * installed — the panel needs the shell permission before it can know. */
+function shellDenied(agent) {
+  return Boolean(agent?.denied && SHELL_CAPABILITIES.has(agent.deniedCapability || ""));
+}
+
 /** The order every agent list uses: installed agents first, each group
  * alphabetical by label. An agent whose probe has not answered yet keeps its
  * cached `installed` value, so the order does not jump when a refresh starts. */
 function orderedAgents() {
   return [...state.agents].sort((a, b) => {
     // Usable agents lead; one that only needs re-approval still counts as
-    // installed, since the CLI itself is there. `usable` is coerced to a
-    // boolean: `denied` is a message string, and `Number("…")` is NaN — a NaN
-    // difference is falsy, so the comparator fell through to the label and an
-    // installed-but-denied agent (ZCode) sorted into the missing group.
-    const usable = (agent) => Boolean(agent.installed || agent.denied);
+    // installed, since the CLI itself is there. A shell-permission refusal
+    // says nothing about the agent, so those rows stay with the missing group.
+    // `usable` is coerced to a boolean: `denied` is a message string, and
+    // `Number("…")` is NaN — a NaN difference is falsy, so the comparator fell
+    // through to the label and an installed-but-denied agent (ZCode) sorted
+    // into the missing group.
+    const usable = (agent) => Boolean(agent.installed || (agent.denied && !shellDenied(agent)));
     const diff = Number(usable(b)) - Number(usable(a));
     if (diff) return diff;
     return a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
@@ -4093,6 +4088,7 @@ function agentListSignature() {
       a.id,
       a.installed,
       a.denied,
+      a.deniedCapability,
       a.checking,
       a.version,
       a.modelConfigured,
@@ -4166,7 +4162,7 @@ function renderAgentList(force = false) {
   // alike, distinguished only by a badge.
   let group = "";
   for (const agent of orderedAgents()) {
-    const usable = Boolean(agent.installed || agent.denied);
+    const usable = Boolean(agent.installed || (agent.denied && !shellDenied(agent)));
     const nextGroup = usable ? "installed" : "missing";
     if (nextGroup !== group) {
       group = nextGroup;
@@ -4199,9 +4195,11 @@ function renderAgentList(force = false) {
     // heading and the version picker, so they stay quiet.
     const statusText = agent.checking
       ? t("agent.checking")
-      : agent.denied
-        ? t("agent.needsApproval")
-        : "";
+      : shellDenied(agent)
+        ? t("agent.permissionNeeded")
+        : agent.denied
+          ? t("agent.needsApproval")
+          : "";
     if (statusText) {
       const badge = document.createElement("span");
       badge.className = "badge";
@@ -4216,6 +4214,16 @@ function renderAgentList(force = false) {
 
     if (agent.checking) {
       // The probe has not reached this agent yet.
+    } else if (shellDenied(agent)) {
+      // Every probe runs through a shell: without a usable shell grant
+      // OpenIDEA exposes neither versions nor installs. Point at the shell
+      // permission instead of blaming this agent's executable.
+      const hint = document.createElement("div");
+      hint.className = "agent-warn-hint";
+      hint.textContent = t("agent.shellNeededHint", {
+        capability: agent.deniedCapability || "",
+      });
+      extras.push(hint);
     } else if (agent.denied) {
       // OpenIDEA has no approved executable to start: the permission was
       // confirmed before the CLI was on PATH, or a reinstall replaced the file
@@ -4325,6 +4333,15 @@ function renderAgentList(force = false) {
           }
         });
         buttons.appendChild(upd);
+      } else if (shellDenied(agent)) {
+        // The probe could not run any shell at all, so there is nothing to
+        // re-approve for this agent: grant the named shell permission (or
+        // confirm its executable) on the plugin's permissions page.
+        const fix = document.createElement("button");
+        fix.className = "mini-btn primary";
+        fix.textContent = t("agent.openPermissions");
+        fix.addEventListener("click", () => post({ op: "permissions" }));
+        buttons.appendChild(fix);
       } else if (agent.denied) {
         // The CLI is installed; only the approval is unusable. Reinstalling
         // would replace the file and *provoke the same refusal* (or, when the
@@ -5980,17 +5997,14 @@ function tickToolClocks() {
     for (const node of pane.nodes.values()) {
       if (!node.running || !node.segNodes) continue;
       for (const seg of node.segNodes.values()) {
-        if (!seg.toolNodes) continue;
-        for (const group of seg.toolNodes.values()) {
-          const lines = group && group.el && group.el.__entry ? group.el.__entry.lines : null;
-          if (!lines) continue;
-          for (const entry of lines.values()) {
-            const started = Number(entry.el.dataset.started || 0);
-            if (!entry.ticking || !started) continue;
-            const seconds = (now - started) / 1000;
-            const text = `${seconds < 60 ? seconds.toFixed(0) : formatDuration(seconds * 1000)}s`;
-            if (entry.elapsed.textContent !== text) entry.elapsed.textContent = text;
-          }
+        if (seg.kind !== "group" || !seg.children) continue;
+        for (const entry of seg.children.values()) {
+          if (entry.kind !== "tool") continue;
+          const started = Number(entry.el.dataset.started || 0);
+          if (!entry.ticking || !started) continue;
+          const seconds = (now - started) / 1000;
+          const text = `${seconds < 60 ? seconds.toFixed(0) : formatDuration(seconds * 1000)}s`;
+          if (entry.elapsed.textContent !== text) entry.elapsed.textContent = text;
         }
       }
     }
@@ -8593,7 +8607,7 @@ function installTranscriptClicks(pane) {
 
     // A markdown link cannot navigate the sandboxed frame itself; the host
     // opens the URL in the system browser (http/https/mailto only).
-    const external = event.target.closest("a.md-link");
+    const external = event.target.closest("a.md-link, a.web-link");
     if (external) {
       event.preventDefault();
       const url = external.getAttribute("href") || "";

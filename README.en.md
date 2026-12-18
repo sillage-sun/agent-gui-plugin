@@ -44,8 +44,8 @@ Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness
 
 - **Streamed replies and Markdown rendering**: replies are rendered as Markdown from the first character (paragraphs, lists, task lists, code blocks, tables, images, links). Streaming updates rebuild only the blocks that changed, so settled paragraphs, code blocks or tables are never re-rendered.
 - **Code blocks and tables**: code blocks carry a language label, a wrap toggle and a copy button (which copies the exact source), with lightweight highlighting for common languages and diffs; tables get their own horizontal scroll frame with edge shadows.
-- **Thinking**: CLIs that stream reasoning expand the active reasoning round live; while a command or tool runs the work fold stays folded by default, with its header naming the live activity and detail (such as "Running command · npm test" or "Analyzing the request · …"). Once the answer begins the whole work fold collapses to "Worked for Ns", keeping each reasoning round as a collapsible summary (with a first-line or latest-line preview while folded) and each command run as a compact summary; the answer itself always stays open.
-- **Tool calls and process log**: a run of tool calls always stays one expand/collapse summary row (for example "Ran 3 commands" or "Explored 2 items"), showing a spinner while live and a red cross on failure — it never expands every command by itself. Clicking the summary lists each call's name, command/path summary, clock and status; input and output appear only when that call is expanded, and every leftover running state settles when the turn ends.
+- **Thinking and process groups**: the work transcript follows DeepSeek Harness's grouping rules: adjacent reasoning and tool calls join one process group whose header is composed from its activity categories (for example "Read files and ran commands"), and a running group names the live activity and detail (such as "Running commands · npm test" or "Analyzing the request · …"). CLIs that stream reasoning expand the active reasoning round live, and the reasoning body renders as Markdown; a collapsed round previews the first line of its latest completed paragraph as dsh does. Replies always stay open and separate process groups. A running turn keeps its process groups visible; once the turn ends normally the work control folds to "Worked for Ns" (failed or stopped turns stay open with their status). Opening it reveals each process group, reasoning row and tool call.
+- **Tool calls and output cards**: each tool call in a process group renders through DeepSeek Harness's ToolRow and card models: terminal commands show the command line, working directory, output and an exit-status capsule; write/edit/`apply_patch` show a diff card with added/removed totals; reads show numbered lines and the window size; searches show per-file matches or a path list (with an empty-results note when nothing matches); web tools show the query/URL and content; to-do lists (`todo_write` / `update_plan`) show completion progress and per-item status; every other tool falls back to input/output. Diffs (first 9 lines), reads and searches (first 8 lines) offer "show more"; running calls keep their own clock and spinner and failures show the error summary in red. Every leftover running state settles when the turn ends.
 - **Usage and speed**: input, output, cache read/write, reasoning tokens, context occupancy, time to first token, generation time and output speed. Click the token pill for the full breakdown and a context meter.
 - **Message actions**: hover a user message to copy or edit it. Editing re-sends from that question, drops that question and every later turn, and resets the agent's native session branch.
 - **Queue while running**: press Enter while a turn runs to queue the text; queued messages can be edited back into the field or deleted. The queue is per tab.
@@ -150,13 +150,14 @@ Four permission modes, mapped to each CLI's own flags:
 - OpenIDEA `^1.21` (matches the plugin API of OpenIDEA 0.1.58)
 - Rust (`openidea-plugin build` installs the `wasm32-wasip2` target via rustup if missing)
 - The `openidea-plugin` CLI (build, validate, link)
-- Node.js (only for the page check script)
+- Node.js (for the page checks and render-model tests)
 
 ### Build and link
 
 ```sh
 cargo test                     # unit tests against the SDK's mock host
 node tools/check-web.mjs       # page checks: module syntax, i18n key parity, no duplicate CSS blocks
+node --test tools/render.test.mjs  # render-model unit tests (no browser required)
 openidea-plugin build          # produces dist/plugin.wasm and validates it like an install
 openidea-plugin link           # links this folder into the IDE (no install needed during development)
 ```
@@ -175,7 +176,7 @@ openidea-plugin link           # links this folder into the IDE (no install need
 
 ## Permissions and capabilities
 
-The plugin declares required and optional capabilities in `plugin.toml`. After installing or linking, go to **Settings › Plugins › Agent GUI → View Permissions… → Allow** and grant the shells and capabilities you actually use.
+The plugin declares required and optional capabilities in `plugin.toml`. Required capabilities are confirmed when installing or linking; grant `clipboard` and `net:ask` on demand in **Settings › Plugins › Agent GUI → View Permissions…**.
 
 **Required capabilities**
 
@@ -189,13 +190,13 @@ The plugin declares required and optional capabilities in `plugin.toml`. After i
 | `vcs.write` | Writes the generated commit message into the Commit window or dialog |
 | `ide.commands` | Shows or hides OpenIDEA's built-in agent UI from Settings › System Agent |
 | `events` | Tells the panel when a project closes or switches, so it drops the old project's chats and loads the new one's |
+| `process:zsh`, `process:bash` | Runs agent CLIs, npm and version checks through the chosen shell on macOS/Linux (bash preferred, zsh fallback) |
+| `process:powershell`, `process:pwsh`, `process:cmd` | Runs the same commands through the chosen shell on Windows (powershell preferred, then pwsh, then cmd) |
 
 **Optional capabilities**
 
 | Capability | Purpose |
 | --- | --- |
-| `process:zsh`, `process:bash` | Runs agent CLIs, npm and version checks through the chosen shell on macOS/Linux (bash preferred, zsh fallback) |
-| `process:powershell`, `process:pwsh`, `process:cmd` | Runs the same commands through the chosen shell on Windows (powershell preferred, then pwsh, then cmd) |
 | `clipboard` | Copies a reply or pastes an image into the composer |
 | `net:ask` | Asks before connecting to any API host you configure (any HTTPS host, or HTTP on loopback), to fetch its model list or send a new chat's first question (up to 3,600 bytes) to generate its title when using a shared API provider; each host is approved separately and can be removed in the permissions page at any time |
 
@@ -203,7 +204,7 @@ Because API addresses are configured freely by the user, the plugin declares no 
 
 The panel is a sandboxed web page, and OpenIDEA treats web-page messages as unattended: they cannot raise the host's `net:ask` dialog. Clicking **Fetch models** for an API host that has not been approved yet therefore shows a notification with an **Allow and fetch** button (or **Open permissions** when `net:ask` itself is not allowed yet). That button runs the plugin's `Agent GUI: Allow API Host` command in a window, which is a user-invoked call, so OpenIDEA asks for the host and remembers it once allowed. In the Chinese UI the buttons read **允许并获取** / **允许并生成标题** and **打开权限设置**. A new conversation's title request that uses a shared API provider shows the same notification with **Allow and generate title** when the host is not approved yet; the short fallback title stays until then. In OpenIDEA's capability set `net:ask` is the only ask-style permission — there are no `process:ask`, `clipboard:ask` or `fs:ask` forms, so shell and clipboard grants are still changed in Settings › Plugins.
 
-Agent CLIs and npm likewise no longer declare one `process:<program>` each; they all start through a shell: `bash` then `zsh` on macOS/Linux, and `powershell`, then `pwsh`, then `cmd` on Windows. Granting at least one shell permission on the platform enables every agent and any CLI added later. Any shell grant is equivalent to running arbitrary code (high risk, like any `process:` grant), so grant it only when needed.
+Agent CLIs and npm likewise no longer declare one `process:<program>` each; they all start through a shell: `bash` then `zsh` on macOS/Linux, and `powershell`, then `pwsh`, then `cmd` on Windows. The shell grants are required capabilities, so they are confirmed together with the plugin on install or update and a freshly installed plugin can detect and install agents without manually ticking high-risk optional boxes; any working shell grant on the platform enables every agent and any CLI added later. Any shell grant is equivalent to running arbitrary code (high risk, like any `process:` grant), so install this plugin only when you need it.
 
 Optional capabilities are off until granted; agent processes are spawned in the project root and terminate with the plugin process.
 
@@ -224,6 +225,9 @@ Optional capabilities are off until granted; agent processes are spawned in the 
 | `web/index.html` | Panel page skeleton |
 | `web/app.js` | Panel interaction and page logic |
 | `web/markdown.js` | Markdown renderer (incremental rendering, code blocks, tables, task lists, etc.) |
+| `web/render/activity.js` | Process activity classification, live detail, group titles and presentation policy (ported from dsh `ui-chat`) |
+| `web/render/tools.js` | Tool row and output card models: terminal, diff, read, search, web, to-do and generic fallback (ported from dsh `ui-tool`) |
+| `web/render/transcript.js` | Per-turn message, process-group and reply model (ported from dsh `ui-chat`) |
 | `web/i18n.js` | Chinese/English UI strings |
 | `web/dialog.js` | In-page dialogs (replaces `confirm`/`prompt`, unavailable in the sandboxed iframe) |
 | `web/icons.js`, `icons/` | Panel icons and plugin/command icons |
@@ -231,6 +235,7 @@ Optional capabilities are off until granted; agent processes are spawned in the 
 | `web/style.css` | Theme-variable-driven stylesheet |
 | `locales/zh.json` | Chinese translations of manifest text |
 | `tools/check-web.mjs` | Page static checks (module syntax, i18n key parity, duplicate CSS blocks) |
+| `tools/render.test.mjs` | Render-model unit tests (`node --test tools/render.test.mjs`) |
 | `tests/real_dsh.rs` | End-to-end test against a real local `dsh` (skipped when absent) |
 
 ## Page ⇄ plugin protocol
@@ -253,6 +258,7 @@ The page is a sandboxed web view that exchanges JSON messages with the plugin vi
 - `cargo test` — unit tests against the SDK's mock host, covering: argv and permission mapping per agent, every dialect's event parsing, version comparison, model-list parsing and presets, storage trimming, prompt building, base-URL normalization, install steps and script policy, approval-refusal cases, streaming delta reconciliation and retry rewind, etc.
 - `cargo test --test real_dsh` — runs a real end-to-end test against a locally installed `dsh`.
 - `node tools/check-web.mjs` — run after touching anything under `web/`: checks every module's syntax, that `i18n.js`'s `en`/`zh` keys match, and that no CSS blocks are duplicated.
+- `node --test tools/render.test.mjs` — pure-module tests for the dsh-derived activity, group, transcript and tool-card models under `web/render/`.
 - Adding an agent: add an entry to `AGENTS` in `src/agents.rs`; every agent shares the declared shell process permissions (`process:bash`, `process:zsh`, `process:powershell`, `process:pwsh`, `process:cmd`), so no per-CLI `process:<program>` declaration is needed (add a Chinese permission reason to `locales/zh.json` and any i18n strings as needed).
 - This is not a conventional front-end project: `web/` uses plain ES modules with no build step.
 

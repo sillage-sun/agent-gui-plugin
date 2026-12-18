@@ -1029,6 +1029,7 @@ export class MarkdownView {
 
   update(text, options = {}) {
     const streaming = Boolean(options.streaming);
+    const showCaret = options.caret !== false;
     const source = String(text ?? "").replace(/\r\n?/g, "\n");
     const defs = collectDefinitions(source);
     const blocks = parseBlocks(stripDefinitions(source));
@@ -1100,7 +1101,7 @@ export class MarkdownView {
     if (!streaming) unwrapRevealSpans(this.el);
     else scheduleRevealCleanup(createdSpans);
 
-    this.setCaret(streaming);
+    this.setCaret(streaming && showCaret);
   }
 
   /** A soft caret after the reply's last character — ZCode's "still writing"

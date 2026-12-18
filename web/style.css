@@ -334,16 +334,19 @@ a:focus-visible,
 .msg-head .who-icon svg { width: 13px; height: 13px; }
 .msg.user .msg-head { justify-content: flex-end; }
 .msg.assistant .bubble { max-width: 100%; }
-.msg.user { position: relative; }
+/* User turns carry no author row (removing the old 18px header + 5px gap) and
+   use a tighter bottom gap than replies. */
+.msg.user { position: relative; margin-bottom: 12px; }
 .msg.user .bubble {
   align-self: flex-end;
   width: fit-content;
   max-width: min(84%, 720px);
-  padding: 8px 12px;
+  padding: 4px 12px;
   border-radius: 12px 12px 4px 12px;
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
   border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-soft));
   color: var(--fg-strong);
+  line-height: 1.6;
   word-break: break-word;
 }
 /* The user's own turn keeps a quiet edit/copy pair at its bottom-right corner,
@@ -406,7 +409,7 @@ a:focus-visible,
   background: transparent;
   color: inherit;
   font: inherit;
-  line-height: 1.75;
+  line-height: 1.6;
   letter-spacing: 0.01em;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -840,9 +843,15 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   color: var(--fg-muted);
   font-size: var(--fs-small);
   line-height: 1.55;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* The reasoning body is Markdown inside a `.bubble` container so the shared
+   Markdown vocabulary applies; keep it at the quieter secondary type scale. */
+.t-thought-text .md-h { color: var(--fg-strong); font-size: var(--fs-small); }
+.t-thought-text .md > * + * { margin-top: 6px; }
+.t-thought-text .md-pre { font-size: 11.5px; }
+.t-thought-text .md-code-block,
+.t-thought-text .md-table { margin: 6px 0; }
 @media (prefers-reduced-motion: reduce) {
   .t-thought.streaming > summary .fold-label { animation: none; color: var(--fg-muted); background: none; }
 }
@@ -889,7 +898,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 /* The answer: always-open Markdown, the transcript's body text. Never folds —
    this is what the eye lands on after the work fold above it. */
 .answer { min-width: 0; }
-.answer .bubble { padding-right: 2px; }
+.answer.bubble { padding-right: 2px; }
 
 /* The turn-tail "agent is working" row — ZCode's ChatLoading: an orbiting-dot
    orb, a shimmering "Working" label and a mono elapsed clock. It sits below the
@@ -1045,6 +1054,361 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .t-thought[open] > summary:hover,
 .tool-run[open] > summary:hover,
 .tool[open] > summary:hover { background: var(--bg-hover); }
+
+/* ------------------------------------------- dsh-derived process rendering */
+
+/* The turn's process control: one header above its process groups. While the
+   turn runs it names the live activity and detail; once it ends it reads
+   "Worked for Ns" (or Stopped / Failed) and folds the groups below. Replies
+   stay outside the fold, as dsh's All replies default keeps them. */
+.turn-control { min-width: 0; }
+.turn-control[hidden] { display: none; }
+.turn-control-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: var(--h-row);
+  padding: 0 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: var(--radius-row);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+  text-align: left;
+  user-select: none;
+}
+.turn-control-btn:not(:disabled):hover { background: var(--bg-hover); color: var(--fg); }
+.turn-control-btn:disabled { cursor: default; }
+.turn-control-btn .fold-chev[hidden] { display: none; }
+.turn-control-icon { flex: none; display: inline-flex; width: 14px; height: 14px; color: var(--fg-muted); }
+.turn-control-icon svg { width: 14px; height: 14px; }
+.turn-control .fold-label { flex: none; }
+.turn-control.live .fold-label {
+  background: linear-gradient(100deg, var(--fg-muted) 30%, var(--fg-strong) 50%, var(--fg-muted) 70%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: thinking-sheen 1.6s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-control.live .fold-label { animation: none; color: var(--fg); background: none; }
+}
+
+/* One process group: a category header plus a capped, scrollable body. */
+.process-group { min-width: 0; }
+.process-group[hidden] { display: none; }
+.process-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--h-control-small);
+  padding: 0 5px;
+  margin-left: -5px;
+  border-radius: var(--radius-small);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.process-group > summary::-webkit-details-marker { display: none; }
+.process-group > summary:hover { background: var(--bg-hover); color: var(--fg); }
+.process-group .pg-icon { flex: none; display: inline-flex; width: 14px; height: 14px; color: var(--fg-muted); }
+.process-group .pg-icon svg { width: 14px; height: 14px; }
+.process-group .pg-label { flex: none; font-family: var(--font-ui); }
+.process-group .pg-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-faint);
+  font-size: var(--fs-small);
+}
+.process-group .pg-detail[hidden] { display: none; }
+.process-group .pg-status { flex: none; display: inline-flex; width: 13px; height: 13px; }
+.process-group .pg-status:empty { display: none; }
+.process-group .pg-status svg { width: 13px; height: 13px; }
+.process-group[data-status="running"] .pg-status { color: var(--info); }
+.process-group[data-status="error"] .pg-status { color: var(--danger); }
+.process-group[data-status="error"] .pg-label { color: var(--danger); }
+.process-group .pg-status .spin { animation: spin 1s linear infinite; transform-origin: 50% 50%; }
+.process-group.live .pg-label {
+  background: linear-gradient(100deg, var(--fg-muted) 30%, var(--fg-strong) 50%, var(--fg-muted) 70%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: thinking-sheen 1.6s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .process-group.live .pg-label { animation: none; color: var(--fg); background: none; }
+}
+.process-group[open] > summary {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+.process-group[open] > summary:hover { background: var(--bg-hover); }
+.process-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-height: min(400px, 50vh);
+  margin: 1px 0 6px 4px;
+  padding: 4px 0 4px 10px;
+  border-left: 1px solid var(--border-strong);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.process-group-body[hidden] { display: none; }
+.process-group-body .tool[open] > summary { top: 0; }
+
+/* dsh's settled reasoning preview can be switched off by mode; hide the
+   preview span outright when the policy or the streaming rules produce none. */
+.t-thought[data-preview="0"] > summary .t-thought-preview { display: none; }
+.t-thought .t-thought-preview[hidden] { display: none; }
+
+/* Tool card header extras: exit-status capsule and diff totals. */
+.tool .t-suffix {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+.tool .t-suffix[hidden] { display: none; }
+.tool .t-suffix[data-kind="exit"] {
+  padding: 0 5px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--bg);
+}
+.tool .t-suffix[data-kind="diff"] .diff-add,
+.t-card .diff-add { color: var(--success); }
+.tool .t-suffix[data-kind="diff"] .diff-del,
+.t-card .diff-del { color: var(--danger); }
+.tool[data-status="error"] .t-detail { color: var(--danger); }
+
+/* Typed tool card bodies (terminal, diff, read, search, web, generic). */
+.tool .t-body {
+  max-height: 360px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-soft);
+  font-family: var(--font-ui);
+  font-size: var(--fs-small);
+  white-space: normal;
+  word-break: normal;
+  color: var(--fg-muted);
+}
+.t-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.t-card pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.term-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  color: var(--fg-strong);
+}
+.term-prompt { flex: none; color: var(--fg-faint); }
+.term-cmd { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.term-cwd {
+  flex: none;
+  max-width: 45%;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-faint);
+  font-size: 10.5px;
+}
+.t-card pre.term-out {
+  max-height: 280px;
+  overflow: auto;
+  color: var(--fg);
+  white-space: pre;
+  word-break: normal;
+  scrollbar-width: thin;
+}
+.card-foot { display: flex; align-items: center; gap: 6px; }
+.card-badge {
+  padding: 0 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--fg-muted);
+  font-family: var(--font-ui);
+  font-size: var(--fs-tiny);
+}
+.card-badge[data-state="running"] {
+  color: var(--info);
+  border-color: color-mix(in srgb, var(--info) 40%, var(--border-soft));
+}
+.card-badge[data-state="failed"] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border-soft));
+}
+.card-note { color: var(--fg-faint); font-size: var(--fs-tiny); }
+.diff-file,
+.read-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-strong);
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+}
+.diff-path,
+.read-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-file-stat { flex: none; font-family: var(--font-mono); font-size: 10.5px; }
+.diff-line {
+  padding: 0 4px;
+  border-radius: 3px;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-line.diff-add {
+  color: color-mix(in srgb, var(--success) 82%, var(--fg));
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+}
+.diff-line.diff-del {
+  color: color-mix(in srgb, var(--danger) 82%, var(--fg));
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.diff-line.diff-gap,
+.diff-line.diff-ctx { color: var(--fg-faint); }
+.read-line {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+}
+.read-num {
+  flex: none;
+  min-width: 2.5em;
+  text-align: right;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.read-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); }
+.search-file {
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+}
+.search-file:first-of-type { margin-top: 0; }
+.search-line {
+  display: flex;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+}
+.search-num {
+  flex: none;
+  min-width: 2.5em;
+  text-align: right;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+}
+.search-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-muted); }
+.search-path {
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  overflow-wrap: anywhere;
+}
+.web-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.web-query { color: var(--fg-strong); font-size: var(--fs-small); }
+.web-link,
+.web-url {
+  color: var(--link);
+  font-family: var(--font-mono);
+  font-size: var(--fs-tiny);
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+.web-link:hover { text-decoration: underline; }
+.t-card pre.web-content {
+  max-height: 280px;
+  overflow: auto;
+  color: var(--fg);
+  scrollbar-width: thin;
+}
+.t-section { display: flex; flex-direction: column; gap: 2px; }
+.t-section .t-label {
+  margin: 0;
+  color: var(--fg-muted);
+  font-family: var(--font-ui);
+  font-size: var(--fs-tiny);
+}
+.t-section .t-pre { color: var(--fg-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.t-pre[data-error="1"] { color: var(--danger); }
+.t-more {
+  align-self: flex-start;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--link);
+  font-size: var(--fs-tiny);
+  cursor: pointer;
+}
+.t-more:hover { text-decoration: underline; }
+.todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+.todo-status {
+  flex: none;
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  color: var(--fg-faint);
+}
+.todo-status svg { width: 14px; height: 14px; }
+.todo-completed .todo-status { color: var(--success); }
+.todo-in_progress .todo-status { color: var(--info); }
+.todo-text { min-width: 0; overflow-wrap: anywhere; color: var(--fg); }
+.todo-completed .todo-text { color: var(--fg-muted); }
 
 /* ------------------------------------------------------- status panel (composer) */
 

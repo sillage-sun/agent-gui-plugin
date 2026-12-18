@@ -372,11 +372,15 @@ struct Detected {
     /// A user-clicked refresh is running for this agent (the daily silent
     /// sweep leaves it false).
     refreshing: bool,
-    /// Why the host refused to run the agent's launcher, when it did. A
-    /// denied spawn is not "not installed": the program was approved once and
-    /// its file has since been replaced or removed (an npm reinstall does
-    /// exactly that), so the grant has to be re-confirmed instead.
+    /// Why the host refused to run the shell that would run the agent's
+    /// launcher, when it did. A denied spawn is not "not installed": the
+    /// shell grant is missing, or its approved executable has to be
+    /// re-confirmed, so the agent's own install state is still unknown.
     denied: Option<String>,
+    /// The `process:<program>` capability named by that refusal (usually one
+    /// of the shell capabilities), so the panel can point at the actual
+    /// permission instead of the agent's executable.
+    denied_capability: Option<String>,
 }
 
 /// One published-version listing in flight (`npm view` or `git ls-remote`).
@@ -589,7 +593,8 @@ impl AgentGui {
                             }),
                         program: hit.and_then(|p| p.program.clone()),
                         refreshing: false,
-                        denied: None,
+                        denied: hit.and_then(|p| p.denied.clone()),
+                        denied_capability: hit.and_then(|p| p.denied_capability.clone()),
                     }
                 })
                 .collect(),
@@ -751,6 +756,7 @@ impl AgentGui {
         // absent (nothing pinned) or when the pinned file has since been
         // replaced. Both are fixed in Settings › Plugins, never by reinstalling.
         let mut denied: Option<String> = None;
+        let mut denied_capability: Option<String> = None;
         let platform = shell::platform(self.project.as_deref());
         for program in &candidates {
             // A spawn error (missing from PATH, or a withheld shell grant) or
@@ -759,6 +765,14 @@ impl AgentGui {
                 Ok(out) => out,
                 Err(error) => {
                     if grant_refusal(&error) {
+                        // The shell grant is the gate for every launcher now.
+                        // When the refusal names a shell capability, whether the
+                        // agent CLI itself is installed is unknown: report the
+                        // shell permission problem instead of guessing.
+                        let capability = shell::named_capability(&error);
+                        let shell_refusal = capability
+                            .as_deref()
+                            .is_some_and(shell::is_shell_capability);
                         // Two refusals mean the launcher file itself is gone,
                         // not merely replaced: the grant was confirmed while
                         // the CLI was absent (nothing pinned), or the pinned
@@ -769,11 +783,12 @@ impl AgentGui {
                         // whose file still exists changed content (a reinstall
                         // replaced it), so it always needs re-approval.
                         let gone = grant_missing_pin(&error) || pinned_file_missing(&error);
-                        let present = !gone || agent_installed_via_npm(&agent, platform);
-                        if present {
-                            denied.get_or_insert_with(|| {
-                                grant_refusal_probe(&agent, program, &error)
-                            });
+                        let present = shell_refusal
+                            || !gone
+                            || agent_installed_via_npm(&agent, platform);
+                        if present && denied.is_none() {
+                            denied_capability = capability;
+                            denied = Some(grant_refusal_probe(&agent, program, &error));
                         }
                     }
                     continue;
@@ -805,12 +820,20 @@ impl AgentGui {
             {
                 models = merge_models(Vec::new(), &help.stdout);
             }
-            self.finish_probe(id, true, Some(version), models, Some(program.clone()), None);
+            self.finish_probe(id, true, Some(version), models, Some(program.clone()), None, None);
             return;
         }
         // No launcher answered with a version: a denied grant is reported as
         // such (the fix is re-confirming it), everything else as not installed.
-        self.finish_probe(id, false, None, Vec::new(), None, denied);
+        self.finish_probe(
+            id,
+            false,
+            None,
+            Vec::new(),
+            None,
+            denied,
+            denied_capability,
+        );
     }
 
     /// Records one agent's probe result.
@@ -822,6 +845,7 @@ impl AgentGui {
         models: Vec<String>,
         program: Option<String>,
         denied: Option<String>,
+        denied_capability: Option<String>,
     ) {
         let fallback = agents::spec(id)
             .map(|a| {
@@ -867,6 +891,7 @@ impl AgentGui {
             }
             entry.refreshing = false;
             entry.denied = if installed { None } else { denied };
+            entry.denied_capability = if installed { None } else { denied_capability };
         }
         if installed && self.recheck_denied == Some(id) {
             self.recheck_denied = None;
@@ -899,6 +924,8 @@ impl AgentGui {
                     version: d.version.clone(),
                     models: d.models.clone(),
                     program: d.program.clone(),
+                    denied: d.denied.clone(),
+                    denied_capability: d.denied_capability.clone(),
                 })
             })
             .collect();
@@ -1334,6 +1361,7 @@ impl AgentGui {
                         // gone or changed, so the panel asks for a re-approval
                         // instead of offering an install.
                         "denied": probe.and_then(|p| p.denied.clone()),
+                        "deniedCapability": probe.and_then(|p| p.denied_capability.clone()),
                         "version": probe.and_then(|p| p.version.clone()),
                         "models": probe.map(|p| p.models.clone()).unwrap_or_default(),
                         "modelConfigured": a.model_flag == agents::ModelFlag::Configured,
@@ -9147,6 +9175,8 @@ mod tests {
                 version: Some("1.0".into()),
                 models: Vec::new(),
                 program: None,
+                denied: None,
+                denied_capability: None,
             }],
         });
         let mut gui = AgentGui::default();
@@ -9169,8 +9199,9 @@ mod tests {
             Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
         };
         drive(&mut gui, r#"{"op":"ready"}"#);
-        // No `process:codex` grant: the probe records the host's refusal as a
-        // denied agent instead of "not installed".
+        // No shell grant: the probe cannot run the CLI, records the shell
+        // refusal instead of claiming the agent is not installed, and names
+        // the shell capability the panel has to send the user to grant.
         drive(&mut gui, r#"{"op":"reapprove","agent":"codex"}"#);
         let codex = gui
             .detected
@@ -9179,6 +9210,7 @@ mod tests {
             .expect("codex is tracked");
         assert_eq!(codex.installed, Some(false));
         assert!(codex.denied.is_some(), "the refusal is remembered: {:?}", codex.denied);
+        assert_eq!(codex.denied_capability.as_deref(), Some("process:bash"));
         assert_eq!(
             mock.opened_permissions(),
             1,
@@ -9190,6 +9222,33 @@ mod tests {
         drive(&mut gui, r#"{"op":"refresh-agents","silent":true}"#);
         assert!(gui.probe_queue.contains(&"codex"), "the re-approval is re-checked");
         assert_eq!(gui.recheck_denied, None, "only the one check is forced");
+    }
+
+    #[test]
+    fn denied_shell_capability_survives_detection_cache_reload() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let drive = |gui: &mut AgentGui, text: &str| {
+            let _ = Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation());
+        };
+        let mut gui = AgentGui::default();
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"reapprove","agent":"codex"}"#);
+
+        // A fresh process loads the detection cache instead of re-probing; the
+        // shell refusal and its capability must still be present for the panel.
+        let mut reloaded = AgentGui::default();
+        drive(&mut reloaded, r#"{"op":"ready"}"#);
+        let codex = reloaded
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == "codex"))
+            .expect("codex is tracked after reload");
+        assert_eq!(codex.installed, Some(false));
+        assert!(codex.denied.is_some(), "the refusal survives the cache: {:?}", codex.denied);
+        assert_eq!(codex.denied_capability.as_deref(), Some("process:bash"));
     }
 
     #[test]
@@ -10215,6 +10274,8 @@ mod provider_tests {
                     version: installed.then(|| "1.0.0".into()),
                     models: Vec::new(),
                     program: None,
+                    denied: None,
+                    denied_capability: None,
                 })
                 .collect(),
         }

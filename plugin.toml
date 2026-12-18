@@ -12,13 +12,28 @@ wasm = "dist/plugin.wasm"
 activation = ["on-view:agent-gui", "on-command:*"]
 
 [capabilities]
-required = ["storage", "project.read", "project.write", "editor.read", "vcs.read", "vcs.write", "ide.commands", "events"]
-optional = [
+# The shell grants are required: every agent probe, install/version job and
+# chat turn runs through one of these shells. As optional capabilities the
+# host's install dialog leaves high-risk grants unchecked by default, so a
+# fresh install loaded without any shell grant and could neither detect nor
+# install agents. Required grants are confirmed together with the plugin, and
+# an update that adds them asks for consent instead of loading silently.
+required = [
+  "storage",
+  "project.read",
+  "project.write",
+  "editor.read",
+  "vcs.read",
+  "vcs.write",
+  "ide.commands",
+  "events",
   "process:zsh",
   "process:bash",
   "process:powershell",
   "process:pwsh",
   "process:cmd",
+]
+optional = [
   "clipboard",
   "net:ask",
 ]

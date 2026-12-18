@@ -1403,12 +1403,15 @@ mod tests {
                 version: Some("0.2.2-rc.5".into()),
                 models: vec!["deepseek-chat".into()],
                 program: None,
+                denied: Some("permission denied".into()),
+                denied_capability: Some("process:bash".into()),
             }],
         };
         let json = serde_json::to_string(&cache).unwrap();
         let back: DetectionCache = serde_json::from_str(&json).unwrap();
         assert_eq!(back.at, 42);
         assert_eq!(back.agents[0].version.as_deref(), Some("0.2.2-rc.5"));
+        assert_eq!(back.agents[0].denied_capability.as_deref(), Some("process:bash"));
         // A cache written before a field existed still loads.
         let old = serde_json::from_str::<DetectionCache>(
             r#"{"at":1,"agents":[{"id":"pi","installed":false}]}"#,
@@ -1416,6 +1419,8 @@ mod tests {
         .unwrap();
         assert!(!old.agents[0].installed);
         assert!(old.agents[0].version.is_none());
+        assert!(old.agents[0].denied.is_none());
+        assert!(old.agents[0].denied_capability.is_none());
     }
 
     #[test]
@@ -2323,6 +2328,13 @@ pub struct AgentProbe {
     pub models: Vec<String>,
     #[serde(default)]
     pub program: Option<String>,
+    /// Why the host refused the probe's shell, when it did. Persisted so the
+    /// permission hint survives a plugin reload while the cache is still fresh.
+    #[serde(default)]
+    pub denied: Option<String>,
+    /// The `process:<program>` capability named by that refusal.
+    #[serde(default)]
+    pub denied_capability: Option<String>,
 }
 
 /// The detection cache, so opening the panel does not re-run every agent's
