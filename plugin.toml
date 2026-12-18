@@ -78,18 +78,6 @@ id = "generate-commit-message"
 title = "Agent GUI: Generate Commit Message"
 category = "Agent GUI"
 icon = "icons/commit-message.svg"
-when = "!plugin.sillage-sun.agent-gui.commitBusy"
-
-# The busy-state button shown in the same toolbar spot while the generation
-# runs. `icon = "loading"` is the host's in-progress marker; the host keeps the
-# plugin's commit icon from the idle command and sweeps a light across it. The
-# menu entry's `when` swaps the two as the plugin's `commitBusy` context changes.
-[[contributes.commands]]
-id = "generate-commit-message-busy"
-title = "Agent GUI: Generate Commit Message"
-category = "Agent GUI"
-icon = "loading"
-when = "plugin.sillage-sun.agent-gui.commitBusy"
 
 # Runs after the user clicks "Allow and fetch" / "Allow and generate title" /
 # "Open permissions" on the notification a network request raises when its API
@@ -121,20 +109,14 @@ menu = "editor.context"
 command = "send-file-path"
 
 # A button in the toolbar above the commit message (Commit tool window and
-# dialog): has the selected agent write the commit message for the staged
-# changes. Its agent, provider, model and extra instructions are configured in
-# the panel's Settings › Commit section. While a generation is in flight the
-# plugin sets its `commitBusy` context, which swaps this button for the loading
-# one until the message has been written (or the run ends).
+# dialog): has the selected agent write the commit message for the pending
+# changes. The command runs while the host shows its action-running spinner, so
+# the button keeps loading until the message is written. Its agent, provider,
+# model and extra instructions are configured in the panel's Settings › Commit
+# section.
 [[contributes.menus]]
 menu = "commit.message"
 command = "generate-commit-message"
-when = "!plugin.sillage-sun.agent-gui.commitBusy"
-
-[[contributes.menus]]
-menu = "commit.message"
-command = "generate-commit-message-busy"
-when = "plugin.sillage-sun.agent-gui.commitBusy"
 
 [[contributes.keymaps]]
 command = "send-selection"

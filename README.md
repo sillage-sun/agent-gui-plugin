@@ -138,10 +138,9 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
 | `send-file-path` | Agent GUI: Send File Path to Chat | 将选中的文件路径作为 `@` 引用发送 |
 | `focus-input` | Agent GUI: Focus Chat Input | 聚焦对话输入框 |
 | `generate-commit-message` | Agent GUI: Generate Commit Message | 为待提交变更生成提交信息 |
-| `generate-commit-message-busy` | Agent GUI: Generate Commit Message | 生成期间的忙碌态按钮（由 `commitBusy` 上下文切换） |
 
 - **快捷键**：`send-selection` 绑定 `Ctrl+Alt+G`，macOS 为 `Meta+Alt+G`。
-- **菜单贡献**：编辑器右键菜单（`send-selection`、`send-file-path`）、项目树右键菜单（`send-file-path`）、编辑器标签页右键菜单（`send-file-path`）、提交信息菜单（`generate-commit-message` 及其忙碌态）。
+- **菜单贡献**：编辑器右键菜单（`send-selection`、`send-file-path`）、项目树右键菜单（`send-file-path`）、编辑器标签页右键菜单（`send-file-path`）、提交信息菜单（`generate-commit-message`）。
 - **视图**：右侧栏工具窗口 `agent-gui`，标题“Agent GUI”，页面入口 `web/index.html`。
 
 ## 安装与构建

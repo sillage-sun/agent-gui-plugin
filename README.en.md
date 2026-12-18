@@ -138,10 +138,9 @@ Four permission modes, mapped to each CLI's own flags:
 | `send-file-path` | Agent GUI: Send File Path to Chat | Sends the selected file paths as `@` references |
 | `focus-input` | Agent GUI: Focus Chat Input | Focuses the chat input field |
 | `generate-commit-message` | Agent GUI: Generate Commit Message | Generates a commit message for the pending changes |
-| `generate-commit-message-busy` | Agent GUI: Generate Commit Message | Busy-state button shown while generating (switched by the `commitBusy` context) |
 
 - **Shortcut**: `send-selection` is bound to `Ctrl+Alt+G`, or `Meta+Alt+G` on macOS.
-- **Menu contributions**: editor context menu (`send-selection`, `send-file-path`), Project tree context menu (`send-file-path`), editor-tab context menu (`send-file-path`), commit message menu (`generate-commit-message` and its busy state).
+- **Menu contributions**: editor context menu (`send-selection`, `send-file-path`), Project tree context menu (`send-file-path`), editor-tab context menu (`send-file-path`), commit message menu (`generate-commit-message`).
 - **View**: right-sidebar tool window `agent-gui`, titled "Agent GUI", with `web/index.html` as its page.
 
 ## Install and build

@@ -539,6 +539,7 @@ impl Chat {
     /// Markdown framing, polite filler is dropped, and the result is capped to
     /// a handful of words and 40 UTF-8 bytes. A model-backed title may replace
     /// it later, but this fallback is always available and costs nothing.
+    #[cfg(test)]
     pub fn auto_title(&mut self) {
         if self.title != "New chat" {
             return;

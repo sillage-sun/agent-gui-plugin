@@ -36,7 +36,6 @@ const POLL_TIMER: &str = "agent-gui-poll";
 const JOB_TIMER: &str = "agent-gui-job";
 const PROBE_TIMER: &str = "agent-gui-probe";
 const VERSION_TIMER: &str = "agent-gui-versions";
-const COMMIT_TIMER: &str = "agent-gui-commit";
 const POLL_MS: u32 = 250;
 const MAX_POLL_BYTES: u32 = 64 << 10;
 const MAX_POLLS_PER_WAKE: usize = 8;
@@ -223,8 +222,6 @@ pub struct AgentGui {
     /// A one-shot CLI agent run writing the title when the turn runs on the
     /// CLI's own login (no shared API provider to call directly).
     title_cli: Option<TitleCliRun>,
-    /// A one-shot commit-message generation running in the Commit tool window.
-    commit_run: Option<CommitRun>,
     /// Whether OpenIDEA's built-in agent UI is shown (the host setting
     /// `agents.showAgentUi`), as last read from or written to the IDE. `None`
     /// until the host answers, so the panel falls back to the default (shown).
@@ -301,7 +298,6 @@ enum PendingHostRequest {
         expected: String,
         fallback: String,
         dialect: String,
-        url: String,
         request: HttpRequest,
     },
 }
@@ -437,51 +433,64 @@ impl CliRun {
     /// once the process exited, failed or exceeded `max_ticks`.
     fn poll_until_done(&mut self, max_ticks: u32) -> bool {
         self.ticks += 1;
-        let mut events = Vec::new();
         let mut ended = false;
-        let mut poll_error: Option<String> = None;
         for _ in 0..4 {
             let chunk = match self.child.poll(64 << 10) {
                 Ok(chunk) => chunk,
                 Err(error) => {
-                    poll_error = Some(error.to_string());
+                    self.error = Some(error.to_string());
+                    ended = true;
                     break;
                 }
             };
-            if !chunk.stderr.is_empty() {
-                self.stderr.push_str(&chunk.stderr);
-                if self.stderr.len() > 16 << 10 {
-                    let mut keep = self.stderr.len() - (8 << 10);
-                    while !self.stderr.is_char_boundary(keep) {
-                        keep += 1;
-                    }
-                    self.stderr = self.stderr.split_off(keep);
-                }
-            }
-            if !chunk.stdout.is_empty() {
-                self.pending.push_str(&chunk.stdout);
-                let complete = match self.pending.rfind('\n') {
-                    Some(index) => index + 1,
-                    None => 0,
-                };
-                let rest = self.pending.split_off(complete);
-                let buffer = std::mem::replace(&mut self.pending, rest);
-                for line in buffer.split_inclusive('\n') {
-                    events.extend(parsers::parse_line(
-                        self.dialect,
-                        line.trim_end_matches(['\r', '\n']),
-                    ));
-                }
-                if self.pending.len() > 8 << 20 {
-                    self.pending.clear();
-                }
-            }
-            if chunk.status.is_some() {
+            let empty = chunk.stdout.is_empty() && chunk.stderr.is_empty() && chunk.status.is_none();
+            if self.ingest_chunk(chunk) {
                 ended = true;
                 break;
             }
-            if chunk.stdout.is_empty() && chunk.stderr.is_empty() {
+            if empty {
                 break;
+            }
+        }
+        if !ended && self.ticks > max_ticks {
+            self.error = Some("The agent did not finish in time.".into());
+            let _ = self.child.kill();
+            ended = true;
+        }
+        ended
+    }
+
+    /// Appends one chunk to the run's buffered output and parses its complete
+    /// lines. Returns whether the chunk carried the process's exit status.
+    fn ingest_chunk(&mut self, chunk: host::Chunk) -> bool {
+        let mut events = Vec::new();
+        let ended = chunk.status.is_some();
+        if !chunk.stderr.is_empty() {
+            self.stderr.push_str(&chunk.stderr);
+            if self.stderr.len() > 16 << 10 {
+                let mut keep = self.stderr.len() - (8 << 10);
+                while !self.stderr.is_char_boundary(keep) {
+                    keep += 1;
+                }
+                self.stderr = self.stderr.split_off(keep);
+            }
+        }
+        if !chunk.stdout.is_empty() {
+            self.pending.push_str(&chunk.stdout);
+            let complete = match self.pending.rfind('\n') {
+                Some(index) => index + 1,
+                None => 0,
+            };
+            let rest = self.pending.split_off(complete);
+            let buffer = std::mem::replace(&mut self.pending, rest);
+            for line in buffer.split_inclusive('\n') {
+                events.extend(parsers::parse_line(
+                    self.dialect,
+                    line.trim_end_matches(['\r', '\n']),
+                ));
+            }
+            if self.pending.len() > 8 << 20 {
+                self.pending.clear();
             }
         }
         for event in events {
@@ -492,14 +501,6 @@ impl CliRun {
             for event in parsers::parse_line(self.dialect, line.trim_end_matches(['\r', '\n'])) {
                 self.apply_event(event);
             }
-        }
-        if let Some(error) = poll_error {
-            self.error = Some(error);
-            ended = true;
-        } else if !ended && self.ticks > max_ticks {
-            self.error = Some("The agent did not finish in time.".into());
-            let _ = self.child.kill();
-            ended = true;
         }
         ended
     }
@@ -529,14 +530,6 @@ impl CliRun {
             self.final_text.clone().unwrap_or_default()
         }
     }
-}
-
-/// One commit-message generation in flight: the agent CLI writing a message
-/// for the pending commit and the draft revision to write to.
-struct CommitRun {
-    cli: CliRun,
-    agent_label: String,
-    revision: u64,
 }
 
 /// A one-shot CLI title generation in flight: the chat it names and the
@@ -1001,6 +994,12 @@ impl AgentGui {
         let project = self.project.clone().ok_or_else(|| Error::Invalid("no project".into()))?;
         let tab = msg.get("tab").and_then(Value::as_str).unwrap_or_default();
         let wanted = msg.get("id").and_then(Value::as_str).unwrap_or_default();
+        // The first tab is the panel's own open chat, so resetting it replaces
+        // `self.chat` rather than opening a background tab chat. `replace`
+        // names the conversation it was showing; that one stays in history and,
+        // if its turn is still running, keeps running from `background`.
+        let main = msg.get("main").and_then(Value::as_bool).unwrap_or(false);
+        let replace = msg.get("replace").and_then(Value::as_str).unwrap_or_default();
         let mut chat = if !wanted.is_empty() {
             // A tab may name a chat the history list showed: take it wherever it
             // is (on screen, held for a turn, or in storage).
@@ -1009,6 +1008,25 @@ impl AgentGui {
                 None => return Err(Error::NotFound(format!("chat {wanted}"))),
             }
         } else {
+            if main && !replace.is_empty() {
+                // The conversation the first tab replaced leaves the main slot.
+                // A stopped or idle one keeps its saved transcript in history;
+                // a running one stays in `background` so its turn finishes and
+                // is saved there.
+                let old = if self.chat.as_ref().is_some_and(|open| open.id == replace) {
+                    self.chat.take()
+                } else {
+                    self.background.remove(replace)
+                };
+                if let Some(mut old) = old {
+                    if self.runs.contains_key(&old.id) {
+                        self.background.insert(old.id.clone(), old);
+                    } else {
+                        let _ = store::save_chat(&project, &mut old);
+                    }
+                }
+                self.tabs.remove(replace);
+            }
             // The tab starts a fresh conversation, copying the picks the panel
             // sent for it: its agent, permission, model and thinking level are
             // the ones the composer showed, so a tab with its own model starts
@@ -1037,6 +1055,21 @@ impl AgentGui {
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned);
             let _ = store::save_chat(&project, &mut chat);
+            if main {
+                // The panel's open conversation: it moves to `self.chat` and
+                // becomes the active chat so a reopen restores it. A fresh chat
+                // on the first tab must not be mistaken for an extra tab chat.
+                self.ensure_state(&project).touch(&chat);
+                self.chat = Some(chat);
+                self.save_state(&project);
+                let chat = self.chat.as_ref().expect("just inserted");
+                self.send_to_page(&json!({
+                    "op": "tab-chat",
+                    "tab": tab,
+                    "chat": chat,
+                }));
+                return Ok(());
+            }
             // `touch_meta` writes only the list fields; it used to take a whole
             // cloned transcript just to read title/time/count.
             self.ensure_state(&project).touch_meta(&chat);
@@ -4186,29 +4219,11 @@ impl AgentGui {
         }));
     }
 
-    /// Marks the commit-message generation in flight in the host's `when`
-    /// context, so the commit toolbar swaps the plugin icon for a spinner.
-    fn set_commit_busy(&self, busy: bool) {
-        if let Err(error) = host::set_context("commitBusy", busy) {
-            host::log(
-                LogLevel::Warn,
-                &format!("agent-gui: cannot set commitBusy context: {error}"),
-            );
-        }
-    }
-
-    /// Starts a one-shot agent run that writes a commit message for the commit
-    /// the user is preparing, then applies it to the commit box when the agent
-    /// finishes (see [`AgentGui::pump_commit`]). Reads the draft through
-    /// OpenIDEA's commit API, so it only works from a command of a trusted
-    /// project window.
+    /// Generates a commit message for the pending commit and writes it into the
+    /// commit box. Runs synchronously inside the command call, so the host marks
+    /// the toolbar action as running for the whole generation and keeps its
+    /// spinner visible until the message is written or the run fails.
     fn start_commit_generation(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        if let Some(previous) = self.commit_run.take() {
-            let _ = previous.cli.child.kill();
-        }
-        // A replaced run is no longer in flight; any early return below must
-        // not leave the toolbar stuck on the loading icon.
-        self.set_commit_busy(false);
         let Some(draft) = host::pending_commit()? else {
             host::notify(
                 NotificationLevel::Warning,
@@ -4329,80 +4344,76 @@ impl AgentGui {
                 return Ok(());
             }
         };
-        drop(build);
-        if stdin_prompt {
-            let _ = child.write(&sent).and_then(|()| child.close_stdin());
-        }
-        self.commit_run = Some(CommitRun {
-            cli: CliRun {
-                child,
-                dialect: agent.dialect,
-                pending: String::new(),
-                stderr: String::new(),
-                text: String::new(),
-                covered: 0,
-                final_text: None,
-                error: None,
-                ticks: 0,
-            },
-            agent_label: agent.label.to_owned(),
-            revision: draft.revision,
-        });
-        self.set_commit_busy(true);
-        if let Err(error) = host::schedule(COMMIT_TIMER, 300) {
-            self.set_commit_busy(false);
-            host::log(
-                LogLevel::Warn,
-                &format!("agent-gui: cannot schedule commit generation: {error}"),
-            );
-        }
-        Ok(())
-    }
-
-    /// One tick of the commit-message agent run: drains its output, collects
-    /// the reply text, and once the CLI exits applies the cleaned message to
-    /// the commit draft (unless the user edited the message meanwhile).
-    fn pump_commit(&mut self) {
-        let done = {
-            let Some(run) = self.commit_run.as_mut() else {
-                return;
-            };
-            run.cli.poll_until_done(400)
-        };
-        if !done {
-            let _ = host::schedule(COMMIT_TIMER, 300);
-            return;
-        }
-        let Some(run) = self.commit_run.take() else {
-            return;
-        };
-        // Keep the loading icon until the run's result has been handled:
-        // whichever way it ended, the toolbar returns to the plugin icon and
-        // no completion popup is raised.
-        if let Some(error) = run.cli.error.clone() {
-            let _ = run.cli.child.kill();
+        if stdin_prompt && let Err(error) = child.write(&sent).and_then(|()| child.close_stdin()) {
+            let _ = child.kill();
             host::notify(
                 NotificationLevel::Error,
                 "Agent GUI — Commit message",
-                &format!("{} could not generate a commit message: {error}", run.agent_label),
+                &format!("Could not send the prompt to {}: {error}", agent.label),
             );
-            self.set_commit_busy(false);
-            return;
+            return Ok(());
         }
-        let raw = run.cli.reply();
+        let mut cli = CliRun {
+            child,
+            dialect: agent.dialect,
+            pending: String::new(),
+            stderr: String::new(),
+            text: String::new(),
+            covered: 0,
+            final_text: None,
+            error: None,
+            ticks: 0,
+        };
+        // Keep the command call (and therefore the host's action-running spinner)
+        // alive while the CLI works; report progress so the call keeps its
+        // background budget and the user can cancel it from the status bar.
+        let task = host::begin_task("Generating commit message", true);
+        let status = format!("{} is writing the commit message…", agent.label);
+        loop {
+            if task.is_cancelled() {
+                let _ = cli.child.kill();
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Agent GUI — Commit message",
+                    "Commit message generation was cancelled.",
+                );
+                return Ok(());
+            }
+            task.report(0, None, Some(&status));
+            match cli.child.wait(200) {
+                Ok(chunk) => {
+                    if cli.ingest_chunk(chunk) {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    cli.error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(error) = cli.error.clone() {
+            let _ = cli.child.kill();
+            host::notify(
+                NotificationLevel::Error,
+                "Agent GUI — Commit message",
+                &format!("{} could not generate a commit message: {error}", agent.label),
+            );
+            return Ok(());
+        }
+        let raw = cli.reply();
         let message = models::clean_commit_message(&raw);
         if message.is_empty() {
-            let detail = first_line(&run.cli.stderr);
+            let detail = first_line(&cli.stderr);
             let body = if detail.is_empty() {
-                format!("{} returned no commit message.", run.agent_label)
+                format!("{} returned no commit message.", agent.label)
             } else {
-                format!("{} returned no commit message: {detail}", run.agent_label)
+                format!("{} returned no commit message: {detail}", agent.label)
             };
             host::notify(NotificationLevel::Error, "Agent GUI — Commit message", &body);
-            self.set_commit_busy(false);
-            return;
+            return Ok(());
         }
-        match host::set_commit_message(run.revision, &message) {
+        match host::set_commit_message(draft.revision, &message) {
             Ok(()) => {}
             // The user edited the message meanwhile; their text is kept, silently.
             Err(Error::Stale) => {}
@@ -4419,7 +4430,7 @@ impl AgentGui {
                 &format!("Could not set the commit message: {error}"),
             ),
         }
-        self.set_commit_busy(false);
+        Ok(())
     }
 
     /// Starts the auxiliary model request that names a fresh conversation from
@@ -4467,7 +4478,6 @@ impl AgentGui {
                     expected: expected.to_owned(),
                     fallback: fallback.to_owned(),
                     dialect: route.dialect.clone(),
-                    url: url.clone(),
                     request,
                 });
                 self.show_host_permission_notice(HostRequestKind::Title, &url, &token);
@@ -4602,7 +4612,6 @@ impl AgentGui {
             }
             Err(_) => return false,
         };
-        drop(build);
         if stdin_prompt {
             let _ = child.write(&sent).and_then(|()| child.close_stdin());
         }
@@ -6124,10 +6133,6 @@ impl Plugin for AgentGui {
                 self.start_commit_generation(ctx)?;
                 Ok(None)
             }
-            // The loading icon shown above the commit message while a
-            // generation runs (swapped in by the `commitBusy` context). Clicks
-            // on it do nothing; the real command returns when the run ends.
-            "generate-commit-message-busy" => Ok(None),
             // The notification action for a network request whose API host
             // needs approval (the page's message cannot ask for it).
             "allow-api-host" => {
@@ -6151,7 +6156,6 @@ impl Plugin for AgentGui {
                     POLL_TIMER => self.pump(),
                     PROBE_TIMER => self.pump_probe_tick(),
                     VERSION_TIMER => self.pump_versions(),
-                    COMMIT_TIMER => self.pump_commit(),
                     _ => {}
                 },
                 openidea_plugin::Event::ProjectClosed(root) => {
@@ -8865,6 +8869,73 @@ mod tests {
         // the instance: one transcript per tab ever opened.
         assert!(gui.tabs.is_empty(), "the tab membership is gone");
         assert!(!gui.background.contains_key(&chat), "its idle chat is released too");
+    }
+
+    /// Resetting the first tab while its turn runs must not lose the original
+    /// task: the old chat moves to the background (or its saved transcript stays
+    /// listed), the new chat takes the main slot, and finishing the old turn
+    /// must not flip the active chat back to the old one.
+    #[test]
+    fn resetting_the_main_tab_while_running_keeps_the_old_task_in_history() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let old_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"send","text":"long task","agent":"opencode","chatId":"{old_chat}"}}"#),
+        );
+        assert!(gui.runs.contains_key(&old_chat), "the task is running");
+
+        // The page's New chat path: forget the old tab, then ask the first tab
+        // for a fresh chat naming the conversation it replaced.
+        drive(&mut gui, &format!(r#"{{"op":"tab-close","id":"{old_chat}"}}"#));
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"tab-chat","tab":"tab-0","id":"","replace":"{old_chat}","main":true,"agent":"opencode","permission":"ask"}}"#
+            ),
+        );
+        let answered = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("tab-chat"))
+            .expect("the tab is answered");
+        let new_chat = answered["chat"]["id"].as_str().unwrap().to_owned();
+        assert_ne!(new_chat, old_chat, "a fresh conversation was created");
+        assert_eq!(
+            gui.chat.as_ref().map(|chat| chat.id.clone()).as_deref(),
+            Some(new_chat.as_str()),
+            "the new chat takes the panel's main slot",
+        );
+        assert!(gui.background.contains_key(&old_chat), "the running task keeps running in the background");
+        drive(&mut gui, &format!(r#"{{"op":"tab-focus","id":"{new_chat}"}}"#));
+
+        // Stopping the old task (what the confirmation does) saves it to
+        // history without moving the active chat back.
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{old_chat}"}}"#));
+        assert!(!gui.runs.contains_key(&old_chat), "the old task stopped");
+        assert_eq!(
+            gui.chat.as_ref().map(|chat| chat.id.clone()).as_deref(),
+            Some(new_chat.as_str()),
+            "finishing the old task must not hijack the main chat",
+        );
+        let state = gui.states.get("/project").expect("project state");
+        assert_eq!(state.active.as_deref(), Some(new_chat.as_str()), "the new chat stays active");
+        let listed: Vec<&str> = state.chats.iter().map(|chat| chat.id.as_str()).collect();
+        assert!(listed.contains(&old_chat.as_str()), "the old task stays in history: {listed:?}");
+        assert!(listed.contains(&new_chat.as_str()), "the new chat is listed: {listed:?}");
+        let old_meta = state.chats.iter().find(|chat| chat.id == old_chat).unwrap();
+        assert!(old_meta.messages >= 2, "the old task keeps its transcript");
     }
 
     #[test]

@@ -1371,13 +1371,11 @@ function updateSegments(message, node, force, pane, latest = true) {
 /** Draws the turn's one work fold: reasoning rounds and tool calls, in the
  * order they happened, inside a single collapsible region above the answer.
  *
- * While the turn works the fold opens only for a live reasoning round and its
- * header names the live activity and target ("Running command · npm test",
- * "Reading file · src/app.ts", "Thinking · …"); during a command or tool the
- * fold stays folded so the log never pushes the reply around. Each run of tool
- * calls stays a compact summary row that expands on a click. Once the answer
+ * While the turn works the fold stays open so the reader watches the reasoning
+ * and the commands run ("Thinking…", "Running command · npm test", …) in real
+ * time; its header also names the live activity and target. Once the answer
  * takes over the header reads "Worked for Ns" and the whole body collapses
- * above the always-open reply.
+ * above the always-open reply. A reader's own toggle wins over this default.
  */
 function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStarted) {
   const { details, label, detail, body } = entry;
@@ -1386,16 +1384,12 @@ function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStart
   const streaming = message.status === "streaming";
   const workingNow = streaming && !answerStarted;
   const live = workingNow ? liveActivity(message, steps) : null;
-  // Only a reasoning round streaming live opens the work fold by itself, so
-  // the thought is readable as it arrives. While a command or tool executes
-  // the fold stays folded: its header already names the live activity and
-  // target, and expanding it would show the command log above the reply. Once
-  // the answer starts, or the turn ends, the fold closes. A reader's own toggle
+  // Open the whole working region for the duration of the work, so thinking
+  // text and running commands are readable as they arrive. Once the answer
+  // starts, or the turn ends, the fold closes for good. A reader's own toggle
   // wins over this default.
-  const lastStep = steps[steps.length - 1];
-  const thinkingNow = workingNow && live?.activity === "thinking" && lastStep?.kind === "thinking";
   if (!details.dataset.userToggled) {
-    const open = message.workOpen === true || (message.workOpen === undefined && thinkingNow);
+    const open = message.workOpen === true || (message.workOpen === undefined && workingNow);
     if (details.open !== open) details.open = open;
   }
   details.classList.toggle("live", workingNow);
@@ -1521,13 +1515,13 @@ function updateWork(message, entry, pane, seg, isLastBlock, settled, answerStart
       // A settled tool group whose calls did not change is skipped entirely:
       // updateToolSummaryRow would otherwise re-walk every call and rewrite
       // its icon / title on every stream batch.
-      let groupSig = `${settled ? 1 : 0}:${tools.length}`;
+      let groupSig = `${settled ? 1 : 0}:${workingNow ? 1 : 0}:${tools.length}`;
       for (const tool of tools) {
         groupSig += `|${tool.id}:${tool.name || ""}:${tool.status}:${(tool.input || "").length}:${(tool.output || "").length}`;
       }
       if (group.sig !== groupSig) {
         group.sig = groupSig;
-        updateToolSummaryRow(message, group, tools, settled, toolRunIndex);
+        updateToolSummaryRow(message, group, tools, settled, toolRunIndex, workingNow);
       }
       toolRunIndex += 1;
       if (cursor === group.el) cursor = cursor.nextSibling;
@@ -1664,11 +1658,12 @@ function updateThoughtFold(fold, message, index, thinking, live, pane) {
   }
 }
 
-/** A run of tool calls as ONE compact summary row that expands to the calls —
+/** A run of tool calls as ONE summary row that expands to the calls —
  * "Ran 3 commands" / "Explored 2 items" / "Changed 1 file", with a
- * representative icon and, while any call runs, a spinner. Whether the turn is
- * running or settled the group stays folded unless the reader opens it, so the
- * log never buries the reasoning or reply under every command it ran. */
+ * representative icon and, while any call runs, a spinner. While the turn is
+ * still working the group opens itself so the commands and their output are
+ * visible as they execute; once the answer starts (or the turn ends) it folds
+ * up. A reader's own click wins and sticks. */
 function createToolSummaryRow() {
   const details = document.createElement("details");
   details.className = "tool-run";
@@ -1697,7 +1692,7 @@ function createToolSummaryRow() {
   return entry.el;
 }
 
-function updateToolSummaryRow(message, group, tools, settled, runIndex) {
+function updateToolSummaryRow(message, group, tools, settled, runIndex, working = false) {
   const el = group.el;
   el.hidden = tools.length === 0;
   const entry = el.__entry;
@@ -1731,11 +1726,10 @@ function updateToolSummaryRow(message, group, tools, settled, runIndex) {
   if (entry.label.textContent !== labelText) entry.label.textContent = labelText;
   el.classList.toggle("live", running);
   el.dataset.status = running ? "running" : anyError ? "error" : "completed";
-  // A group stays folded in both states (the summary row is the toggle and
-  // carries its live spinner): publishing every call by itself, as an earlier
-  // pass did, buried the reasoning and left no collapse control. Expanding
-  // waits for the reader's click, and that choice sticks.
-  if (!el.dataset.userToggled && el.open) el.open = false;
+  // While the turn works the group expands so the executed commands and their
+  // output stay visible; once the answer starts (or the turn ends) it collapses
+  // with the work fold. A reader's own click wins and sticks.
+  if (!el.dataset.userToggled && el.open !== working) el.open = working;
   if (entry.iconCache !== iconName) {
     entry.iconCache = iconName;
     entry.icon.innerHTML = toolIcon(iconName || (tools[0] && tools[0].name));
@@ -6606,6 +6600,80 @@ function expandSelectionRefs(text, pane) {
   });
 }
 
+/** The ranges of the inline reference chips rendered inside `value` (the same
+ * tokens the mirror paints as `.input-ref`). The Delete / Backspace handler
+ * uses these so a chip is cleared as one unit instead of character by
+ * character. */
+function inlineChipRanges(value, pane) {
+  const ranges = [];
+  const ref = new RegExp(INLINE_REF_PATTERN, "g");
+  let match;
+  while ((match = ref.exec(value))) {
+    const full = match[0];
+    const inner = match[1];
+    const suffix = full.slice(inner.length + 2);
+    if (!isInlineRefToken(full, inner, suffix, pane)) continue;
+    ranges.push({ start: match.index, end: match.index + full.length });
+  }
+  return ranges;
+}
+
+/** Handles Delete / Backspace over a rendered inline chip (a selected file
+ * range or a file path reference). A collapsed caret inside or at the far edge
+ * of a chip removes the whole chip; a selection that cuts into a chip expands
+ * to the whole chip. Returns true when the key was handled. */
+function deleteInlineChip(event) {
+  if (event.key !== "Backspace" && event.key !== "Delete") return false;
+  if (event.isComposing) return false;
+  const input = els.input;
+  const value = input.value;
+  if (!value) return false;
+  const pane = currentPane();
+  const chips = inlineChipRanges(value, pane);
+  if (!chips.length) return false;
+  let start = input.selectionStart ?? value.length;
+  let end = input.selectionEnd ?? start;
+  if (start !== end) {
+    // Leave a selection that merely surrounds whole chips to the browser; only
+    // a selection cutting into a chip is widened to swallow it entirely.
+    let widened = false;
+    for (const chip of chips) {
+      if (chip.end <= start || chip.start >= end) continue;
+      if (chip.start < start) {
+        start = chip.start;
+        widened = true;
+      }
+      if (chip.end > end) {
+        end = chip.end;
+        widened = true;
+      }
+    }
+    if (!widened) return false;
+  } else if (event.key === "Backspace") {
+    const chip = chips.find((item) => item.start < start && start <= item.end);
+    if (!chip) return false;
+    start = chip.start;
+    end = chip.end;
+  } else {
+    const chip = chips.find((item) => item.start <= start && start < item.end);
+    if (!chip) return false;
+    start = chip.start;
+    end = chip.end;
+  }
+  event.preventDefault();
+  for (const chip of chips) {
+    if (chip.end <= start || chip.start >= end) continue;
+    const token = value.slice(chip.start, chip.end);
+    pane?.pathRefs?.delete(token);
+    pane?.selectionTexts?.delete(token);
+  }
+  input.value = value.slice(0, start) + value.slice(end);
+  input.selectionStart = input.selectionEnd = start;
+  autoGrow();
+  updateMention();
+  return true;
+}
+
 /** Whether `value` already holds `token` as a complete inline reference.
  * A plain substring test would treat the path token as present inside a
  * selection token for the same file (`path` (line N)). */
@@ -6819,16 +6887,63 @@ function addTab(chatId = "") {
   return pane;
 }
 
+/** Keeps the history page's list current for a chat the panel is showing or
+ * replacing, without waiting for the next snapshot. A chat created by a tab
+ * (`tab-chat` with an empty id) only reached the plugin's list, so resetting
+ * the tab before a snapshot dropped it from the page's own history. */
+function rememberChatMeta(chat, messageCount, updated) {
+  if (!chat?.id) return;
+  const previous = state.chats.find((item) => item.id === chat.id);
+  const meta = {
+    id: chat.id,
+    title: chat.title || previous?.title || t("chat.new"),
+    agent: chat.agent || previous?.agent || "",
+    updated: updated || chat.updated || previous?.updated || Math.floor(Date.now() / 1000),
+    messages: messageCount ?? previous?.messages ?? 0,
+  };
+  state.chats = state.chats.filter((item) => item.id !== meta.id);
+  state.chats.unshift(meta);
+  state.chats.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+}
+
 /** Starts a fresh conversation in a tab, in place: the chat it was showing
- * stays in the history list (and keeps its turn running), and the tab's
- * transcript, draft and attachments are cleared for the new one. This is what
- * the header's New chat does — it adds no tab and removes none, so it behaves
- * the same with one tab open or several.
+ * stays in the history list, and the tab's transcript, draft and attachments
+ * are cleared for the new one. This is what the header's New chat does — it
+ * adds no tab and removes none, so it behaves the same with one tab open or
+ * several.
+ *
+ * When a turn is still running in this tab, ask first: replacing the view
+ * would hide the work under way. Confirming stops that turn and starts a new
+ * conversation; the stopped turn is saved and stays reachable in history.
  *
  * The tab keeps its picks (agent, model, permission, thinking), because they
  * are the tab's, not the chat's. */
-function resetTab(pane) {
-  if (pane.activeChatId) post({ op: "tab-close", id: pane.activeChatId });
+async function resetTab(pane) {
+  if (!pane) return;
+  const running = paneIsRunning(pane);
+  if (running) {
+    const title = pane.messages.length ? pane.chat?.title?.trim() || t("chat.new") : t("chat.new");
+    const ok = await confirmDialog({
+      title: t("chat.newRunningTitle"),
+      body: t("chat.newRunningBody", { title }),
+      confirm: t("chat.newRunningConfirm"),
+      cancel: t("dialog.cancel"),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  const oldChatId = pane.activeChatId || "";
+  // Snapshot the outgoing chat into the list before the tab drops it. A
+  // running chat is stopped first so its transcript is final and saved; it is
+  // still kept in history either way.
+  if (oldChatId && pane.chat) {
+    rememberChatMeta(
+      { ...pane.chat, agent: pane.agent, updated: Math.floor(Date.now() / 1000) },
+      pane.messages.length,
+    );
+  }
+  if (running && oldChatId) post({ op: "cancel", chatId: oldChatId });
+  if (oldChatId) post({ op: "tab-close", id: oldChatId });
   unloadPaneChat(pane);
   // The queue belongs to the conversation the tab was showing; a fresh chat
   // starts with an empty one, so a queued turn does not land in a brand-new
@@ -6841,11 +6956,15 @@ function resetTab(pane) {
   // The plugin starts the chat and answers with it; naming the tab keeps the
   // answer here even if the user switches tabs before it arrives. The tab's
   // picks travel with the request, so a fresh chat keeps the agent, provider,
-  // model, thinking and permission the tab was showing.
+  // model, thinking and permission the tab was showing. The first tab is the
+  // panel's own open chat, so a fresh conversation there replaces the main
+  // chat instead of waiting in the background.
   post({
     op: "tab-chat",
     tab: pane.id,
     id: "",
+    replace: oldChatId,
+    main: pane === panes[0],
     agent: pane.agent,
     permission: pane.permission,
     model: pane.model || "",
@@ -7091,6 +7210,9 @@ function renderChatTabs() {
 function applyTabChat(pane, chat) {
   pane.chat = chatMeta(chat);
   pane.activeChatId = chat?.id || null;
+  // A chat opened in a tab joins the history list immediately: the plugin added
+  // it on its side, but the page only hears about it on the next snapshot.
+  rememberChatMeta(pane.chat, (chat?.messages || []).length, chat?.updated);
   pane.todos = Array.isArray(chat?.todos) ? chat.todos : [];
   pane.subagents = Array.isArray(chat?.subagents) ? chat.subagents : [];
   pane.messages = (chat?.messages || []).map(normalizeMessage);
@@ -8040,6 +8162,7 @@ els.input.addEventListener("keydown", (event) => {
     closeMention();
     return;
   }
+  if (deleteInlineChip(event)) return;
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     // While this tab's own turn runs, Enter queues the text instead of sending
