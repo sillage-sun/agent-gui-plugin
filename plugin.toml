@@ -1,13 +1,7 @@
 id = "sillage-sun.agent-gui"
 name = "Agent GUI"
 version = "0.2.1"
-description = """A chat panel for terminal coding agents inside OpenIDEA.
-
-Pick an installed agent CLI (Claude Code, CodeBuddy CLI, Codex, DeepSeek Harness `dsh`, OpenCode, Pi CLI, ZCode), type a task, and talk to it in a real conversation: streamed replies, tool calls with their results, thinking, permission modes, per-project sessions you can resume, and `@file` references taken from the project index. Run several conversations in tabs, manage agent installs and versions, configure API providers and models, and generate commit messages from the pending changes.
-
-Note: the ZCode entry runs `zcode-app-cli`, a community-packaged terminal client for the ZCode agent runtime — it is not the official ZCode build (the first-party agent CLI is built from source in github.com/zai-org/ZCode). The panel labels it as a community package.
-
-The panel is a sandboxed page with no network of its own; agents and npm run through a shell you approve on install, in the project root. Conversations are stored in the plugin's own storage so they survive restarts."""
+description = """A GUI version for terminal coding agents — Claude Code CLI, CodeBuddy CLI, Codex CLI, DeepSeek Harness (`dsh`), OpenCode, Pi CLI and ZCode — inside OpenIDEA: pick an installed agent CLI, type a task, and chat with streamed replies, tool calls, permission modes, resumable per-project sessions and `@file` references. It also manages agent installs and versions, API providers and models, and generates commit messages. ZCode runs the community `zcode-app-cli` package, not the official build."""
 authors = ["Agent GUI contributors"]
 license = "MIT"
 change-notes = """0.2.1 — Republished under the sillage-sun plugin id (previously alice.agent-gui), with the 0.2.0 configuration import & export: one-click export and import of all API & model configuration (providers, API keys, enabled state, API formats and model lists) plus the commit-message settings under Settings › Import & export, with validation before replacing anything."""
