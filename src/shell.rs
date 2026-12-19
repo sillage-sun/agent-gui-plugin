@@ -100,7 +100,12 @@ if ($null -ne $found) { $resolved = [string]$found.Source }
 $isBatch = $resolved -match '(?i)\.(cmd|bat)$'
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
+# CreateNoWindow must stay false: on Windows PowerShell 5.1 (.NET Framework)
+# setting it to true starts the child without the parent's standard handles, so
+# its stdout/stderr and stdin pipe disappear (probes see an empty version and
+# agent turns hang waiting for the prompt). The host already starts this
+# PowerShell hidden, so the child inherits a hidden console and no window appears.
+$psi.CreateNoWindow = $false
 if ($isBatch) {
   foreach ($part in @($resolved) + $rest) {
     $text = [string]$part
@@ -335,6 +340,35 @@ pub fn run_process(
     run_command(platform, &target, None, stdin)
 }
 
+/// The command that locates every executable named `program` on PATH, in
+/// resolution order. Kept separate from running it so a caller can poll it
+/// asynchronously instead of blocking the plugin actor.
+pub fn locate_command(platform: Platform, program: &str) -> Command {
+    match platform {
+        Platform::Windows => Command::new("where.exe").args([program.to_owned()]),
+        // POSIX `command -v` prints only the first match; walk PATH instead so
+        // every Node/npm installation that has a same-named launcher is found.
+        // The wrapper passes the program as `$1`, keeping it out of shell parsing.
+        Platform::Unix => Command::new("sh").args([
+            "-c".into(),
+            r#"IFS=:; for d in $PATH; do p="${d:-.}/$1"; if [ -f "$p" ] && [ -x "$p" ]; then printf '%s\n' "$p"; fi; done"#.into(),
+            "agent-gui".into(),
+            program.to_owned(),
+        ]),
+    }
+}
+
+/// Parses the path lines a `locate_command` prints.
+pub fn parse_located_paths(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .map(|line| line.trim_matches('"'))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Starts `target` behind a child handle through the first working shell.
 pub fn start(
     platform: Platform,
@@ -413,6 +447,18 @@ mod tests {
         let zsh = wrapped(ShellKind::Zsh, &target, None).unwrap();
         assert_eq!(zsh.program, "zsh");
         assert_eq!(zsh.args[1], "exec \"$@\"");
+    }
+
+    #[test]
+    fn windows_script_keeps_the_child_standard_handles_under_powershell_5() {
+        // Windows PowerShell 5.1 loses the child's stdout/stderr/stdin when
+        // ProcessStartInfo.CreateNoWindow is true (only PowerShell 7 keeps the
+        // handles), so the launcher must leave it false.
+        assert!(
+            WINDOWS_SCRIPT.contains("$psi.CreateNoWindow = $false"),
+            "the child must inherit the shell's standard handles on PowerShell 5.1"
+        );
+        assert!(!WINDOWS_SCRIPT.contains("$psi.CreateNoWindow = $true"));
     }
 
     #[test]

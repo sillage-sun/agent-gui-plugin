@@ -83,11 +83,7 @@ const els = {
   agentIcon: $("agent-icon"),
   agentMenu: $("agent-menu"),
   agentPicker: $("agent-picker"),
-  configPicker: $("config-picker"),
-  configBtn: $("config-btn"),
-  configName: $("config-name"),
-  configMenu: $("config-menu"),
-  modelPicker: $("model-picker"),
+  comboPicker: $("combo-picker"),
   permissionPicker: $("permission-picker"),
   thinkingPicker: $("thinking-picker"),
   usagePill: $("usage-pill"),
@@ -224,10 +220,6 @@ const state = {
   versionErrors: {},
   /** Whether the agent menu is open. */
   agentMenuOpen: false,
-  /** Whether the configuration menu (CLI's own vs a provider) is open. */
-  configMenuOpen: false,
-  /** The provider id whose format disclosure is expanded in that menu. */
-  configFormatOpen: "",
   /** Whether the settings page is showing. */
   settingsOpen: false,
   /** Which rail section the settings page is on (`agents`, `providers`,
@@ -263,6 +255,8 @@ const state = {
   /** History page: whether rows are being ticked, and which ones. */
   historySelecting: false,
   historySelected: new Set(),
+  /** Whether the header's "refresh everything" action is still running. */
+  refreshAllRunning: false,
   /** Set when the agent list changed while the settings page was hidden. */
   agentsDirty: false,
   /** The signature of the agent list as last drawn, so an unchanged state skips
@@ -2789,6 +2783,12 @@ function shellDenied(agent) {
   return Boolean(agent?.denied && SHELL_CAPABILITIES.has(agent.deniedCapability || ""));
 }
 
+/** The project itself is in Restricted Mode (untrusted), so the host refuses
+ * every process before checking any shell or executable grant. */
+function projectUntrusted(agent) {
+  return Boolean(agent?.projectUntrusted);
+}
+
 /** The order every agent list uses: installed agents first, each group
  * alphabetical by label. An agent whose probe has not answered yet keeps its
  * cached `installed` value, so the order does not jump when a refresh starts. */
@@ -2801,8 +2801,12 @@ function orderedAgents() {
     // `Number("…")` is NaN — a NaN difference is falsy, so the comparator fell
     // through to the label and an installed-but-denied agent (ZCode) sorted
     // into the missing group.
-    const usable = (agent) => Boolean(agent.installed || (agent.denied && !shellDenied(agent)));
-    const diff = Number(usable(b)) - Number(usable(a));
+    const usable = (agent) =>
+      Boolean(agent.installed || (agent.denied && !shellDenied(agent) && !projectUntrusted(agent)));
+    // Installed first, then agents that cannot be probed because the project
+    // is untrusted, then genuinely missing ones.
+    const rank = (agent) => (usable(agent) ? 0 : projectUntrusted(agent) ? 1 : 2);
+    const diff = rank(a) - rank(b);
     if (diff) return diff;
     return a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
   });
@@ -3177,51 +3181,11 @@ function syncControls(pane = shownPane) {
   if (state.agentMenuOpen) renderAgentMenu();
   renderEmptyState(pane);
 
-  // Configuration picker: the CLI's own login/settings, or a shared provider.
-  // Shown only when there is a genuine choice to make — a provider exists that
-  // this CLI can actually speak to. With none configured the composer stays
-  // uncluttered and the panel runs the agent as the user set it up.
-  renderConfigPicker(pane);
-
-  // Model picker: always shown, for every agent, so the composer's row keeps
-  // the same shape. A `Patch` agent (dsh) accepts a typed-in id, and a
-  // provider's models appear per its config.
-  const models = modelsFor(pane.agent, pane);
-  const modelOptions = [];
-  if (agent?.modelConfigured) {
-    modelOptions.push({ value: "", text: t("agent.modelOwn") });
-    // The options are replaced too, not just disabled: switching to an agent
-    // that configures its own model used to leave the previous agent's model
-    // name sitting in the disabled trigger.
-    els.modelPicker.setOptions(modelOptions, "");
-    els.modelPicker.setDisabled(true);
-    els.modelPicker.setTitle(t("agent.modelNote"));
-  } else {
-    els.modelPicker.setDisabled(false);
-    modelOptions.push({ value: "", text: t("agent.modelDefault") });
-    for (const model of models) modelOptions.push({ value: model.name, text: model.name });
-    // A typed-in id that isn't in the list (a `Patch` agent's custom model)
-    // still needs an entry to select, and a way to open the prompt.
-    if (agent?.modelCustom) {
-      const remembered = pane.model;
-      if (remembered && !models.some((m) => m.name === remembered)) {
-        modelOptions.push({ value: remembered, text: remembered });
-      }
-      modelOptions.push({ value: MODEL_CUSTOM_VALUE, text: t("agent.modelCustom") });
-    }
-    if (!models.length && !agent?.modelCustom) {
-      modelOptions.push({ value: "", text: t("agent.modelNone") });
-    }
-    const modelValue = models.some((m) => m.name === pane.model)
-      ? pane.model
-      : agent?.modelCustom && pane.model
-        ? pane.model
-        : "";
-    els.modelPicker.setOptions(modelOptions, modelValue);
-    const provider = providerFor(pane.agent, pane);
-    els.modelPicker.setTitle(provider ? `${provider.name}${provider.baseUrl ? " · " + provider.baseUrl : ""}` : "");
-  }
-  els.modelPicker.setPlaceholder(t("agent.modelDefault"));
+  // Configuration + model: one picker whose menu lists configurations on the
+  // left and the hovered configuration's models on the right. The trigger
+  // names the current route and model together, so the footer row keeps one
+  // chip instead of two and never needs to wrap.
+  els.comboPicker.paint(pane);
 
   // Permission options, translated, least to most access. Each carries its
   // permission explanation for the info icon trailing the row.
@@ -3261,12 +3225,14 @@ function syncControls(pane = shownPane) {
   els.thinkingPicker.setTitle(t("thinking.hint"));
 }
 
-/** The enabled models an agent can pick: a tab's chosen provider's models
- * (enabled only) plus the agent's own known models, in configuration order.
- * `pane` names the tab whose provider choice applies (the stored preference
- * for that agent when omitted). */
-function modelsFor(agentId, pane = null) {
-  const provider = providerFor(agentId, pane);
+/** The enabled models a configuration can pick: its own enabled models plus
+ * the agent's known models, in configuration order. `remembered` (the model
+ * last used on this route) stays selectable even when it is not listed — a
+ * typed-in id from a `Patch` agent's custom model. */
+function modelsForConfig(agentId, providerId, remembered = "") {
+  const provider = providerId
+    ? state.providerList.find((entry) => entry.id === providerId && entry.enabled !== false)
+    : null;
   const fromProvider = provider ? provider.models.filter((model) => model.enabled !== false) : [];
   const fromAgents = (agentInfo(agentId)?.models || []).map((name) => ({ name, enabled: true }));
   const seen = new Set();
@@ -3277,11 +3243,37 @@ function modelsFor(agentId, pane = null) {
     seen.add(name);
     list.push(typeof model === "string" ? { name, enabled: true } : model);
   }
-  // A model this agent last used, when it is not in the list, is offered too:
-  // a typed-in id (a `Patch` agent's custom model) must stay selectable.
-  const remembered = pane ? pane.model : state.models[agentId];
   if (remembered && !seen.has(remembered)) list.unshift({ name: remembered, enabled: true });
   return list;
+}
+
+/** The enabled models an agent can pick: a tab's chosen provider's models
+ * (enabled only) plus the agent's own known models, in configuration order.
+ * `pane` names the tab whose provider choice applies (the stored preference
+ * for that agent when omitted). */
+function modelsFor(agentId, pane = null) {
+  const provider = providerFor(agentId, pane);
+  const remembered = pane ? pane.model : state.models[agentId];
+  return modelsForConfig(agentId, provider ? provider.id : "", remembered);
+}
+
+/** The choice rows for one configuration's model list: default, the enabled
+ * models, and (for a `Patch` agent) the custom-model prompt. `remembered`
+ * belongs to the active configuration only; previewing another configuration
+ * in the menu shows its own list without the current route's pick. */
+function modelChoicesFor(agentId, providerId, remembered = "") {
+  const agent = agentInfo(agentId);
+  if (agent?.modelConfigured) return { options: [], value: "" };
+  const models = modelsForConfig(agentId, providerId, remembered);
+  const custom = Boolean(agent?.modelCustom);
+  const hasModels = models.length > 0 || custom;
+  const options = [
+    { value: "", text: hasModels ? t("agent.modelDefault") : t("agent.modelNone") },
+  ];
+  for (const model of models) options.push({ value: model.name, text: model.name });
+  if (custom) options.push({ value: MODEL_CUSTOM_VALUE, text: t("agent.modelCustom") });
+  const value = remembered && (models.some((model) => model.name === remembered) || custom) ? remembered : "";
+  return { options, value };
 }
 
 /** The thinking levels the chosen agent and model support. The agent's own
@@ -3378,189 +3370,13 @@ function providersFor(agentId) {
   );
 }
 
-/** Renders the "which configuration" control in the composer: the CLI's own
- * configuration, or one of the shared providers this agent can speak to.
- *
- * A configured-model CLI (ZCode) keeps its own configuration, so the control
- * is hidden there. Every other agent shows it: when no configured provider
- * speaks its dialect it stays visible but disabled, because hiding it silently
- * is what made Claude Code with a custom gateway model look like a bug — the
- * fix (mark the gateway as also serving Anthropic Messages) has to be
- * discoverable from here. */
-function renderConfigPicker(pane = shownPane) {
-  const agent = agentInfo(pane.agent);
-  const formats = agent?.providerFormats || [];
-  // No provider switch where it cannot do anything: an agent that signs in to
-  // its own account and ignores provider keys is hidden, not shown disabled.
-  // ZCode keeps this switch: it takes a provider, only through a config file
-  // rather than environment variables.
-  if (agent?.modelConfigured === true || !formats.length) {
-    els.configPicker.hidden = true;
-    els.configBtn.hidden = true;
-    if (state.configMenuOpen) closeConfigMenu();
-    return;
-  }
-  const options = providersFor(pane.agent);
-  els.configPicker.hidden = false;
-  els.configBtn.hidden = false;
-  const chosen = providerFor(pane.agent, pane);
-  const usable = options.length > 0;
-  // Not `disabled`: the menu is where the reason and the "configure a provider"
-  // footer live, so it must stay reachable — the user fixes the problem there.
-  els.configName.textContent = chosen ? chosen.name : t("config.own");
-  els.configBtn.title = !usable
-    ? t("config.noCompatible", {
-        label: agent?.label || "",
-        formats: (agent?.providerFormats || []).join(", "),
-      })
-    : chosen
-      ? // The tooltip states the route and, when the gateway serves more than
-        // one dialect for this CLI, the one the turn will actually travel over.
-        `${chosen.name}${chosen.baseUrl ? ` · ${chosen.baseUrl}` : ""}${
-          formatSelectable(pane.agent, chosen)
-            ? ` · ${formatLabel(dialectFor(pane.agent, chosen, pane))}`
-            : ""
-        }`
-      : t("config.ownHint", { label: agent?.label || "" });
-  els.configBtn.classList.toggle("using-provider", Boolean(chosen));
-  els.configBtn.classList.toggle("no-provider", !usable && !chosen);
-  if (state.configMenuOpen) renderConfigMenu(pane);
-}
-
-/** The list of configurations to choose from: the CLI's own entry first, then
- * every provider it can speak to. A row names the entry and nothing else —
- * the formats it answers belong to a disclosure below it, which is also where
- * the format this agent talks over is chosen by hand. */
-function renderConfigMenu(pane = shownPane) {
-  if (!state.configMenuOpen) return;
-  els.configMenu.innerHTML = "";
-  els.configMenu.hidden = false;
-  const agent = agentInfo(pane.agent);
-  const chosen = providerFor(pane.agent, pane);
-  const entries = [{ id: "", name: t("config.own"), provider: null }];
-  for (const provider of providersFor(pane.agent)) {
-    entries.push({ id: provider.id, name: provider.name, note: "", provider });
-  }
-  // With no compatible provider the menu explains why, so the fix (mark the
-  // gateway as also serving this CLI's dialect) is readable where the user
-  // looked for the switch. It also shows the provider list's incompatible
-  // entries, greyed out, instead of pretending they do not exist.
-  if (providersFor(pane.agent).length === 0 && state.providerList.length) {
-    const why = document.createElement("div");
-    why.className = "popover-note muted";
-    why.textContent = t("config.noCompatible", {
-      label: agent?.label || "",
-      formats: (agent?.providerFormats || []).join(", "),
-    });
-    els.configMenu.appendChild(why);
-  }
-  for (const entry of entries) {
-    const active = (chosen?.id || "") === entry.id;
-    // A row with a disclosure (a provider serving several dialects) needs two
-    // targets, so it is a wrapper holding the choosing button and the arrow;
-    // a plain entry is the button alone. Nesting the arrow inside the button
-    // would put a button in a button.
-    const disclosable = Boolean(entry.provider) && formatSelectable(pane.agent, entry.provider);
-    const row = disclosable ? document.createElement("div") : null;
-    if (row) {
-      row.className = "popover-row";
-    }
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = `popover-item${active ? " active" : ""}${row ? " grow" : ""}`;
-    item.setAttribute("role", "option");
-    item.setAttribute("aria-selected", String(active));
-    const label = document.createElement("span");
-    label.className = "popover-label";
-    label.textContent = entry.name;
-    item.append(label);
-    if (entry.id === "") item.title = t("config.ownNote");
-    item.addEventListener("click", () => {
-      closeConfigMenu();
-      chooseConfig(entry.id);
-    });
-    if (row) {
-      // A provider that serves this CLI over more than one dialect gets a
-      // disclosure: opening it lists those dialects, and the one the agent
-      // talks over is switched by picking it there. The row itself stays a
-      // plain name, so a long format name never crowds out the provider's own.
-      const open = state.configFormatOpen === entry.provider.id;
-      const reveal = document.createElement("button");
-      reveal.type = "button";
-      reveal.className = "popover-disclosure";
-      reveal.setAttribute("aria-expanded", String(open));
-      reveal.setAttribute("aria-label", t("config.formatSwitch"));
-      reveal.title = t("config.formatSwitchHint", { label: agent?.label || "" });
-      reveal.innerHTML = ICONS.chevron;
-      reveal.addEventListener("click", (event) => {
-        // The re-render below replaces this very button, so the click's target
-        // would no longer be inside the picker when it reaches the document's
-        // outside-click handler — which would then close the menu. Stopping it
-        // here keeps the disclosure open on the row the user just expanded.
-        event.stopPropagation();
-        state.configFormatOpen = open ? "" : entry.provider.id;
-        renderConfigMenu(pane);
-      });
-      row.append(item, reveal);
-      els.configMenu.appendChild(row);
-    } else {
-      els.configMenu.appendChild(item);
-    }
-    if (entry.provider && state.configFormatOpen === entry.provider.id) {
-      els.configMenu.appendChild(formatChoices(pane, entry.provider, active));
-    }
-  }
-  const manage = document.createElement("button");
-  manage.type = "button";
-  manage.className = "popover-foot";
-  manage.textContent = t("welcome.configure");
-  manage.addEventListener("click", () => {
-    closeConfigMenu();
-    openSettings();
-    switchSettingsTab("providers");
-  });
-  els.configMenu.appendChild(manage);
-}
-
-/** The dialects a provider and this agent share, as a small list under the
- * provider row: picking one switches the wire format the agent talks over,
- * which is how one gateway answers Codex over Responses and ZCode over
- * Anthropic Messages at the same time. */
-function formatChoices(pane, provider, providerActive) {
-  const wrap = document.createElement("div");
-  wrap.className = "popover-formats";
-  const active = dialectFor(pane.agent, provider, pane);
-  const head = document.createElement("div");
-  head.className = "popover-formats-head";
-  head.textContent = t("config.formatSwitch");
-  head.title = t("config.formatSwitchHint", { label: agentInfo(pane.agent)?.label || "" });
-  wrap.appendChild(head);
-  for (const format of sharedFormats(pane.agent, provider)) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `popover-item format-option${format === active ? " active" : ""}`;
-    button.setAttribute("role", "option");
-    button.setAttribute("aria-selected", String(format === active));
-    const label = document.createElement("span");
-    label.className = "popover-label";
-    label.textContent = formatLabel(format);
-    button.append(label);
-    if (format === active) {
-      const check = document.createElement("span");
-      check.className = "popover-meta";
-      check.innerHTML = ICONS.checkSmall;
-      button.append(check);
-    }
-    button.addEventListener("click", (event) => {
-      // Same reason as the disclosure arrow: choosing re-renders this button
-      // away, and the document's outside-click check would then close the menu
-      // the user is still working in.
-      event.stopPropagation();
-      chooseFormat(pane, provider.id, format, providerActive);
-    });
-    wrap.appendChild(button);
-  }
-  return wrap;
+/** Whether this agent offers a configuration choice at all: a configured-model
+ * CLI (ZCode) keeps its own configuration, and an agent whose CLI takes no
+ * provider at all signs in with its own account, so neither gets a provider
+ * column. Every other agent shows it, even with no compatible provider, so the
+ * fix (mark the gateway as also serving this CLI's dialect) is discoverable. */
+function configSelectable(agent) {
+  return agent?.modelConfigured !== true && (agent?.providerFormats || []).length > 0;
 }
 
 /** Records the format this agent talks over for a provider. The choice is per
@@ -3583,43 +3399,61 @@ function chooseFormat(pane, providerId, format, providerActive) {
   } else {
     post({ op: "prefs", agent: pane.agent, apiFormat: format });
   }
-  // The menu stays open on the same disclosure: seeing the check move (and the
-  // provider become the chosen one) is the confirmation the switch landed.
+  // The menu stays open on the hovered provider: seeing the check move (and
+  // the provider become the chosen one) is the confirmation the switch landed.
   syncControls(pane);
   if (state.settingsOpen) renderAgentList();
-}
-
-function openConfigMenu() {
-  state.configMenuOpen = true;
-  state.configFormatOpen = "";
-  renderConfigMenu();
-}
-
-function closeConfigMenu() {
-  state.configMenuOpen = false;
-  state.configFormatOpen = "";
-  if (els.configMenu) els.configMenu.hidden = true;
 }
 
 /** Switches this tab's agent between the CLI's own configuration (`id` empty)
- * and a shared provider. The model choice is reset because a provider's models
- * are its own; the panel then re-renders the composer from the new source. */
+ * and a shared provider, resetting the model and dialect because they belong
+ * to the previous configuration. */
 function chooseConfig(id) {
   const pane = currentPane();
   if (!pane) return;
+  applyComboSelection(pane, id, "");
+}
+
+/** Commits one configuration + model choice from the merged picker. When the
+ * configuration changes, the old dialect resets too: the new provider's
+ * primary format applies until the user picks one of its others. */
+function applyComboSelection(pane, configId, modelValue) {
+  if (!pane) return;
   const agentId = pane.agent;
-  pane.provider = id;
-  // A model picked under one configuration is not meaningful under another,
-  // and neither is the dialect: the new provider's primary format applies until
-  // the user picks one of its others.
-  pane.model = "";
-  pane.apiFormat = "";
-  state.providers[agentId] = id;
-  state.models[agentId] = "";
-  delete state.apiFormats[agentId];
-  post({ op: "prefs", agent: agentId, provider: id, model: "", apiFormat: "" });
+  const previousConfig = providerFor(agentId, pane)?.id || "";
+  const configChanged = previousConfig !== configId;
+  pane.provider = configId;
+  pane.model = modelValue;
+  if (configChanged) pane.apiFormat = "";
+  state.providers[agentId] = configId;
+  state.models[agentId] = modelValue;
+  state.model = modelValue;
+  if (configChanged) delete state.apiFormats[agentId];
+  const prefs = { op: "prefs", agent: agentId, provider: configId, model: modelValue };
+  if (configChanged) prefs.apiFormat = "";
+  post(prefs);
   syncControls(pane);
   if (state.settingsOpen) renderAgentList();
+}
+
+/** "Custom model…" opens a prompt for the configuration the user is pointing
+ * at; the typed id (or cancelling) is what gets remembered. */
+async function chooseCustomModel(configId) {
+  const pane = currentPane();
+  if (!pane) return;
+  const previousConfig = providerFor(pane.agent, pane)?.id || "";
+  const value = await promptDialog({
+    title: t("agent.modelCustom"),
+    body: t("agent.customModelPrompt"),
+    value: configId === previousConfig ? pane.model : "",
+    confirm: t("agent.modelCustom"),
+  });
+  if (value === null) {
+    // Cancelled: put the picker back on the remembered model.
+    syncControls(pane);
+    return;
+  }
+  applyComboSelection(pane, configId, value.trim());
 }
 
 /** Chats with a turn in flight, and the assistant message it writes. */
@@ -4172,6 +4006,438 @@ function showOptionTip(anchor, text) {
   optionTip = tip;
 }
 
+/** The composer's merged configuration + model picker.
+ *
+ * The trigger shows the current route and model on one chip, so a narrow
+ * footer row keeps a single control instead of wrapping two pickers onto a
+ * second line. Clicking opens a two-column menu: the configurations on the
+ * left, the hovered configuration's models on the right. Hovering a route
+ * previews its models without switching anything; picking a model commits
+ * both the route and the model in one step. */
+function createComboPicker() {
+  const wrap = document.createElement("div");
+  wrap.className = "dropdown combo-picker";
+  wrap.id = "combo-picker";
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "version-trigger dropdown-trigger combo-trigger";
+  trigger.setAttribute("aria-haspopup", "menu");
+  trigger.setAttribute("aria-expanded", "false");
+  const configLabel = document.createElement("span");
+  configLabel.className = "version-label dropdown-label combo-config-label";
+  const sep = document.createElement("span");
+  sep.className = "combo-sep";
+  sep.textContent = "·";
+  const modelLabel = document.createElement("span");
+  modelLabel.className = "version-label dropdown-label combo-model-label";
+  const chev = document.createElement("span");
+  chev.className = "chev-inline";
+  chev.innerHTML = ICONS.down;
+  trigger.append(configLabel, sep, modelLabel, chev);
+  wrap.appendChild(trigger);
+
+  let menu = null;
+  let current = null;
+  let pane = null;
+  let previewId = "";
+
+  function close(restoreFocus = false) {
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    previewId = "";
+    trigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus) trigger.focus();
+  }
+
+  function entriesFor(d) {
+    if (!d.showConfig) return [{ id: d.configId, name: t("config.own"), provider: null }];
+    const entries = [{ id: "", name: t("config.own"), provider: null }];
+    for (const provider of d.providers) entries.push({ id: provider.id, name: provider.name, provider });
+    return entries;
+  }
+
+  function paintTrigger() {
+    const d = current;
+    if (!d) return;
+    configLabel.hidden = !d.showConfig;
+    sep.hidden = !d.showConfig;
+    configLabel.textContent = d.showConfig ? d.configName : "";
+    const modelText = d.modelConfigured
+      ? t("agent.modelOwn")
+      : d.modelOptions.find((option) => option.value === d.modelValue)?.text || t("agent.modelDefault");
+    modelLabel.textContent = modelText;
+    modelLabel.classList.toggle("is-placeholder", !d.modelConfigured && !d.modelValue);
+    trigger.disabled = d.modelConfigured;
+    trigger.title = d.title;
+    trigger.setAttribute(
+      "aria-label",
+      [d.showConfig ? `${t("config.label")}: ${d.configName}` : "", `${t("agent.model")}: ${modelText}`]
+        .filter(Boolean)
+        .join(" · "),
+    );
+    fitLabels();
+    scheduleFit();
+  }
+
+  /** Fits the two names in priority order: the configuration title is shown
+   * only while it fits in full beside the model name; if it does not, it is
+   * dropped whole so the model name keeps its room. Only once the title is
+   * gone does the model label shrink (ellipsis) with the trigger. While the
+   * title is shown the CSS keeps the model label at its full width, so a
+   * clipped title means there is no room for both. */
+  function fitLabels() {
+    if (!current || !current.showConfig) {
+      trigger.classList.remove("is-config-hidden");
+      return;
+    }
+    trigger.classList.remove("is-config-hidden");
+    if (configLabel.scrollWidth > configLabel.clientWidth + 1) {
+      trigger.classList.add("is-config-hidden");
+    }
+  }
+
+  let fitFrame = 0;
+  function scheduleFit() {
+    if (fitFrame) return;
+    fitFrame = requestAnimationFrame(() => {
+      fitFrame = 0;
+      fitLabels();
+    });
+  }
+  // The picker's own width follows its labels, so watch the row instead: a
+  // window resize or a sibling picker appearing changes the room available.
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => fitLabels()).observe(trigger.closest(".bar-left") || wrap);
+  } else {
+    window.addEventListener("resize", fitLabels);
+  }
+
+  /** Refreshes this composer picker from a tab's own choices. Called by
+   * `syncControls` on every tab switch, snapshot and preference change. */
+  function paint(nextPane = shownPane) {
+    if (!nextPane) return;
+    pane = nextPane;
+    const agent = agentInfo(pane.agent);
+    const showConfig = configSelectable(agent);
+    const providers = showConfig ? providersFor(pane.agent) : [];
+    const chosen = showConfig ? providerFor(pane.agent, pane) : null;
+    const configId = chosen ? chosen.id : "";
+    const modelConfigured = agent?.modelConfigured === true;
+    const modelChoice = modelConfigured
+      ? { options: [], value: "" }
+      : modelChoicesFor(pane.agent, configId, pane.model);
+    let title = "";
+    if (showConfig) {
+      if (chosen) {
+        // The tooltip states the route and, when the gateway serves more than
+        // one dialect for this CLI, the one the turn will actually travel over.
+        title = `${chosen.name}${chosen.baseUrl ? ` · ${chosen.baseUrl}` : ""}${
+          formatSelectable(pane.agent, chosen)
+            ? ` · ${formatLabel(dialectFor(pane.agent, chosen, pane))}`
+            : ""
+        }`;
+      } else if (!providers.length) {
+        title = t("config.noCompatible", {
+          label: agent?.label || "",
+          formats: (agent?.providerFormats || []).join(", "),
+        });
+      } else {
+        title = t("config.ownHint", { label: agent?.label || "" });
+      }
+    }
+    if (modelConfigured) title = title ? `${title} · ${t("agent.modelNote")}` : t("agent.modelNote");
+    else if (!showConfig) title = t("agent.model");
+    current = {
+      agent,
+      agentId: pane.agent,
+      showConfig,
+      providers,
+      chosen,
+      configId,
+      configName: chosen ? chosen.name : t("config.own"),
+      modelConfigured,
+      modelOptions: modelChoice.options,
+      modelValue: modelChoice.value,
+      title,
+    };
+    if (!showConfig) previewId = "";
+    else if (menu && previewId && !providers.some((provider) => provider.id === previewId)) previewId = configId;
+    paintTrigger();
+    if (menu) renderMenu();
+  }
+
+  function buildFoot() {
+    const manage = document.createElement("button");
+    manage.type = "button";
+    manage.className = "popover-foot combo-foot";
+    manage.textContent = t("welcome.configure");
+    manage.addEventListener("click", (event) => {
+      event.stopPropagation();
+      close();
+      openSettings();
+      switchSettingsTab("providers");
+    });
+    return manage;
+  }
+
+  function buildConfigColumn(entries) {
+    const d = current;
+    const col = document.createElement("div");
+    col.className = "combo-col combo-col-config";
+    const head = document.createElement("div");
+    head.className = "combo-col-head";
+    head.textContent = t("config.label");
+    col.appendChild(head);
+    // With no compatible provider the menu explains why, so the fix (mark the
+    // gateway as also serving this CLI's dialect) is readable where the user
+    // looked for the switch.
+    if (!d.providers.length && state.providerList.length) {
+      const why = document.createElement("div");
+      why.className = "popover-note";
+      why.textContent = t("config.noCompatible", {
+        label: d.agent?.label || "",
+        formats: (d.agent?.providerFormats || []).join(", "),
+      });
+      col.appendChild(why);
+    }
+    for (const entry of entries) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `popover-item combo-config-item${entry.id === d.configId ? " active" : ""}${
+        entry.id === previewId ? " preview" : ""
+      }`;
+      button.dataset.configId = entry.id;
+      button.setAttribute("role", "option");
+      button.setAttribute("aria-selected", String(entry.id === d.configId));
+      if (entry.id === "") button.title = t("config.ownNote");
+      const label = document.createElement("span");
+      label.className = "popover-label";
+      label.textContent = entry.name;
+      button.appendChild(label);
+      if (entry.id === d.configId) {
+        const check = document.createElement("span");
+        check.className = "version-check";
+        check.innerHTML = ICONS.checkSmall;
+        button.appendChild(check);
+      }
+      button.addEventListener("mouseenter", () => setPreview(entry.id));
+      button.addEventListener("focus", () => setPreview(entry.id));
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        previewId = entry.id;
+        if (entry.id !== d.configId) chooseConfig(entry.id);
+        else setPreview(entry.id);
+      });
+      col.appendChild(button);
+    }
+    return col;
+  }
+
+  function buildFormatRow(entry) {
+    const d = current;
+    const provider = entry.provider;
+    const row = document.createElement("div");
+    row.className = "combo-formats";
+    const label = document.createElement("span");
+    label.className = "combo-formats-label";
+    label.textContent = t("config.formatSwitch");
+    label.title = t("config.formatSwitchHint", { label: d.agent?.label || "" });
+    row.appendChild(label);
+    const active = dialectFor(d.agentId, provider, pane);
+    for (const format of sharedFormats(d.agentId, provider)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `combo-format-option${format === active ? " active" : ""}`;
+      button.setAttribute("aria-pressed", String(format === active));
+      button.textContent = formatLabel(format);
+      button.title = formatLabel(format);
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        previewId = provider.id;
+        chooseFormat(pane, provider.id, format, entry.id === d.configId);
+      });
+      row.appendChild(button);
+    }
+    return row;
+  }
+
+  function buildModelsColumn(entries) {
+    const d = current;
+    const entry = entries.find((item) => item.id === previewId) || entries[0];
+    const col = document.createElement("div");
+    col.className = "combo-col combo-col-models";
+    const head = document.createElement("div");
+    head.className = "combo-col-head";
+    const title = document.createElement("span");
+    title.textContent = t("agent.model");
+    head.appendChild(title);
+    if (d.showConfig && entry) {
+      const meta = document.createElement("span");
+      meta.className = "combo-col-meta";
+      meta.textContent = entry.name;
+      head.appendChild(meta);
+    }
+    col.appendChild(head);
+    if (entry?.provider && formatSelectable(d.agentId, entry.provider)) {
+      col.appendChild(buildFormatRow(entry));
+    }
+    const sameConfig = !entry || entry.id === d.configId;
+    const choices = modelChoicesFor(d.agentId, entry ? entry.id : d.configId, sameConfig ? pane.model : "");
+    const activeValue = sameConfig ? choices.value : null;
+    for (const option of choices.options) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = `popover-item combo-model-item${option.value === activeValue ? " active" : ""}${
+        option.value === MODEL_CUSTOM_VALUE ? " combo-model-custom" : ""
+      }`;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(option.value === activeValue));
+      const label = document.createElement("span");
+      label.className = "popover-label dropdown-option-label";
+      label.textContent = option.text;
+      row.appendChild(label);
+      if (option.value === activeValue) {
+        const check = document.createElement("span");
+        check.className = "version-check";
+        check.innerHTML = ICONS.checkSmall;
+        row.appendChild(check);
+      }
+      row.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const configId = entry ? entry.id : d.configId;
+        const modelValue = option.value;
+        close(true);
+        if (modelValue === MODEL_CUSTOM_VALUE) chooseCustomModel(configId);
+        else applyComboSelection(pane || currentPane(), configId, modelValue);
+      });
+      col.appendChild(row);
+    }
+    return col;
+  }
+
+  function setPreview(id) {
+    if (!menu || previewId === id) return;
+    previewId = id;
+    menu.querySelectorAll(".combo-config-item").forEach((button) => {
+      button.classList.toggle("preview", button.dataset.configId === id);
+    });
+    const old = menu.querySelector(".combo-col-models");
+    if (old) {
+      old.replaceWith(buildModelsColumn(entriesFor(current)));
+      placePopover(menu, trigger);
+    }
+  }
+
+  function onMenuKeydown(event) {
+    if (!menu) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+      return;
+    }
+    const active = document.activeElement;
+    if (!active || !menu.contains(active)) return;
+    const inConfig = Boolean(active.closest(".combo-col-config"));
+    const leftRows = () => [...menu.querySelectorAll(".combo-col-config .combo-config-item")];
+    const rightRows = () => [
+      ...menu.querySelectorAll(".combo-col-models .combo-model-item, .combo-col-models .combo-format-option"),
+    ];
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const list = inConfig ? leftRows() : rightRows();
+      if (!list.length) return;
+      const index = list.indexOf(active);
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const from = index < 0 ? (step > 0 ? -1 : 0) : index;
+      list[(from + step + list.length) % list.length]?.focus();
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      const list = inConfig ? leftRows() : rightRows();
+      list[event.key === "Home" ? 0 : list.length - 1]?.focus();
+    } else if (event.key === "ArrowRight" && inConfig) {
+      event.preventDefault();
+      rightRows()[0]?.focus();
+    } else if (event.key === "ArrowLeft" && !inConfig) {
+      event.preventDefault();
+      const rows = leftRows();
+      const target = rows.find((row) => row.dataset.configId === previewId);
+      (target || rows[0])?.focus();
+    }
+  }
+
+  function renderMenu() {
+    if (!menu || !current) return;
+    const d = current;
+    const entries = entriesFor(d);
+    if (d.showConfig && !entries.some((entry) => entry.id === previewId)) previewId = d.configId;
+    const focusedConfig = document.activeElement?.classList?.contains("combo-config-item")
+      ? document.activeElement.dataset.configId
+      : null;
+    menu.replaceChildren();
+    // Fixed-height columns wrapper: hovering a configuration swaps only the
+    // right column's contents, and the menu keeps its height and position so
+    // the pointer never slips out from under the card.
+    const columns = document.createElement("div");
+    columns.className = "combo-cols";
+    if (d.showConfig) columns.appendChild(buildConfigColumn(entries));
+    columns.appendChild(buildModelsColumn(entries));
+    menu.appendChild(columns);
+    if (d.showConfig) menu.appendChild(buildFoot());
+    placePopover(menu, trigger);
+    if (focusedConfig !== null) {
+      [...menu.querySelectorAll(".combo-config-item")].find((row) => row.dataset.configId === focusedConfig)?.focus();
+    }
+  }
+
+  function open() {
+    if (!current || current.modelConfigured) return;
+    if (openDropdown) openDropdown.close();
+    if (state.agentMenuOpen) closeAgentMenu();
+    close();
+    previewId = current.configId;
+    menu = document.createElement("div");
+    menu.className = "popover-menu row-menu-layer combo-menu";
+    menu.setAttribute("role", "dialog");
+    menu.setAttribute("aria-label", t("config.label"));
+    menu.addEventListener("click", (event) => event.stopPropagation());
+    menu.addEventListener("keydown", onMenuKeydown);
+    document.body.appendChild(menu);
+    trigger.setAttribute("aria-expanded", "true");
+    renderMenu();
+  }
+
+  trigger.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (menu) close();
+    else open();
+  });
+  trigger.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!menu) open();
+      if (!menu) return;
+      const configRows = [...menu.querySelectorAll(".combo-config-item")];
+      const config = configRows.find((row) => row.dataset.configId === previewId) || configRows[0];
+      (config || menu.querySelector(".combo-model-item, .combo-format-option"))?.focus();
+    } else if (event.key === "Escape" && menu) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    }
+  });
+
+  return {
+    el: wrap,
+    trigger,
+    paint,
+    close,
+    isOpen: () => Boolean(menu),
+    owns: (node) => Boolean(menu && menu.contains(node)),
+  };
+}
+
 /** The one dropdown the panel draws itself.
  *
  * A native `<select>` was the last control that ignored the panel's look: the
@@ -4235,6 +4501,7 @@ function createDropdown({ triggerClass = "", id = "" } = {}) {
   function open() {
     if (disabled || !options.length) return;
     if (openDropdown && openDropdown.trigger !== trigger) openDropdown.close();
+    els.comboPicker?.close?.();
     close();
     const element = document.createElement("div");
     element.className = "popover-menu row-menu-layer dropdown-menu";
@@ -4382,12 +4649,16 @@ function agentListSignature() {
     state.locale,
     state.jobAgent,
     state.jobStarting,
+    state.jobKind,
+    state.jobLine,
+    state.refreshAllRunning,
     state.providerList.map((p) => [p.id, p.name, p.enabled, p.apiFormat, (p.extraFormats || []).join(",")]),
     orderedAgents().map((a) => [
       a.id,
       a.installed,
       a.denied,
       a.deniedCapability,
+      a.projectUntrusted,
       a.checking,
       a.version,
       a.modelConfigured,
@@ -4456,18 +4727,26 @@ function renderAgentList(force = false) {
   state.agentsDirty = false;
   if (els.agentListHint) els.agentListHint.textContent = t("agent.versionCached");
   els.agentList.replaceChildren();
-  // Installed agents first with a group heading, the missing ones under a second
-  // heading: one flat list made "already set up" and "not installed yet" look
-  // alike, distinguished only by a badge.
+  const jobLocked = Boolean(state.jobAgent || state.jobStarting);
+  if (els.refreshAll) els.refreshAll.disabled = jobLocked || state.refreshAllRunning;
+  // Installed agents first, then agents whose probe is blocked by an
+  // untrusted project, then the missing ones: one flat list made "already set
+  // up" and "not installed yet" look alike, distinguished only by a badge.
   let group = "";
   for (const agent of orderedAgents()) {
-    const usable = Boolean(agent.installed || (agent.denied && !shellDenied(agent)));
-    const nextGroup = usable ? "installed" : "missing";
+    const usable = Boolean(agent.installed || (agent.denied && !shellDenied(agent) && !projectUntrusted(agent)));
+    const nextGroup = usable ? "installed" : projectUntrusted(agent) ? "untrusted" : "missing";
     if (nextGroup !== group) {
       group = nextGroup;
       const head = document.createElement("div");
       head.className = "setting-group-head";
-      head.textContent = t(usable ? "agent.groupInstalled" : "agent.groupMissing");
+      head.textContent = t(
+        nextGroup === "installed"
+          ? "agent.groupInstalled"
+          : nextGroup === "untrusted"
+            ? "agent.groupUntrusted"
+            : "agent.groupMissing",
+      );
       els.agentList.appendChild(head);
     }
     const card = document.createElement("div");
@@ -4494,11 +4773,13 @@ function renderAgentList(force = false) {
     // heading and the version picker, so they stay quiet.
     const statusText = agent.checking
       ? t("agent.checking")
-      : shellDenied(agent)
-        ? t("agent.permissionNeeded")
-        : agent.denied
-          ? t("agent.needsApproval")
-          : "";
+      : projectUntrusted(agent)
+        ? t("agent.projectNotTrusted")
+        : shellDenied(agent)
+          ? t("agent.permissionNeeded")
+          : agent.denied
+            ? t("agent.needsApproval")
+            : "";
     if (statusText) {
       const badge = document.createElement("span");
       badge.className = "badge";
@@ -4513,6 +4794,13 @@ function renderAgentList(force = false) {
 
     if (agent.checking) {
       // The probe has not reached this agent yet.
+    } else if (projectUntrusted(agent)) {
+      // Restricted Mode refuses every process before checking permissions or
+      // approved executables: point at project trust, not the permission page.
+      const hint = document.createElement("div");
+      hint.className = "agent-warn-hint";
+      hint.textContent = t("agent.projectNotTrustedHint");
+      extras.push(hint);
     } else if (shellDenied(agent)) {
       // Every probe runs through a shell: without a usable shell grant
       // OpenIDEA exposes neither versions nor installs. Point at the shell
@@ -4554,8 +4842,11 @@ function renderAgentList(force = false) {
       : [];
     // A job covers this agent from the click, not from the plugin's first
     // reply: `beginJobUi` sets `jobAgent` before posting, so the controls turn
-    // into a spinner without a beat of lag. Other cards stay usable-looking.
+    // into a spinner without a beat of lag. While any job runs, the other
+    // cards' lifecycle controls are locked and greyed; manual install and the
+    // running job's Cancel stay available.
     const busy = state.jobAgent === agent.id;
+    const locked = jobLocked;
     // A user pick is only a target while it differs from what is installed;
     // once that same version is installed the picker falls back to its default
     // (the installed version when present, the newest release otherwise).
@@ -4564,7 +4855,7 @@ function renderAgentList(force = false) {
     const selected = picked && !(installedCore && versionCore(picked) === installedCore) ? picked : "";
     const latest = versions.length ? versions[0] : "";
 
-    install.appendChild(versionPicker(agent, versions, selected, busy, managed));
+    install.appendChild(versionPicker(agent, versions, selected, locked, managed));
 
     const buttons = document.createElement("div");
     buttons.className = "agent-action-buttons";
@@ -4582,6 +4873,7 @@ function renderAgentList(force = false) {
         const retry = document.createElement("button");
         retry.className = "mini-btn";
         retry.textContent = t("install.retryVersions");
+        retry.disabled = locked;
         retry.addEventListener("click", () => {
           delete state.versionErrors[agent.id];
           delete state.versionLoaded[agent.id];
@@ -4608,11 +4900,18 @@ function renderAgentList(force = false) {
           ? Boolean(installedCore && targetCore && compareVersions(targetCore, installedCore) === 0)
           : !target || !installedCore || !targetCore || compareVersions(targetCore, installedCore) <= 0;
         const downgrade = Boolean(selected && installedCore && targetCore && compareVersions(targetCore, installedCore) < 0);
-        upd.disabled = busy || upToDate;
+        const updating = busy && (state.jobKind === "update" || state.jobKind === "downgrade");
+        upd.disabled = locked || upToDate;
         if (upToDate) upd.title = target ? t("install.sameVersion") : t("install.versionsUnavailable");
         if (downgrade) {
           upd.textContent = t("install.downgrade");
           upd.title = t("install.downgradeHint", { version: target });
+        }
+        if (updating) {
+          markBusyButton(
+            upd,
+            jobButtonLabel(state.jobKind, downgrade ? "install.downgrade" : "install.update"),
+          );
         }
         upd.addEventListener("click", async () => {
           if (!(await confirmCommunityInstall(agent))) return;
@@ -4632,6 +4931,15 @@ function renderAgentList(force = false) {
           }
         });
         buttons.appendChild(upd);
+      } else if (projectUntrusted(agent)) {
+        // Trusting the project happens in OpenIDEA, not in the plugin's
+        // permissions page; offer a re-probe once the user has trusted it.
+        const retry = document.createElement("button");
+        retry.className = "mini-btn primary";
+        retry.textContent = t("agent.refreshDetect");
+        retry.disabled = locked;
+        retry.addEventListener("click", () => refreshAgent(agent));
+        buttons.appendChild(retry);
       } else if (shellDenied(agent)) {
         // The probe could not run any shell at all, so there is nothing to
         // re-approve for this agent: grant the named shell permission (or
@@ -4639,6 +4947,7 @@ function renderAgentList(force = false) {
         const fix = document.createElement("button");
         fix.className = "mini-btn primary";
         fix.textContent = t("agent.openPermissions");
+        fix.disabled = locked;
         fix.addEventListener("click", () => post({ op: "permissions" }));
         buttons.appendChild(fix);
       } else if (agent.denied) {
@@ -4649,6 +4958,7 @@ function renderAgentList(force = false) {
         const fix = document.createElement("button");
         fix.className = "mini-btn primary";
         fix.textContent = t("agent.fixApproval");
+        fix.disabled = locked;
         fix.addEventListener("click", () => {
           // Probe immediately in this window: a host that supports it raises
           // its executable-approval prompt here. When the executable is still
@@ -4665,7 +4975,8 @@ function renderAgentList(force = false) {
         const ins = document.createElement("button");
         ins.className = "mini-btn primary";
         ins.textContent = t("install.install");
-        ins.disabled = busy;
+        ins.disabled = locked;
+        if (busy && state.jobKind === "install") markBusyButton(ins, jobButtonLabel("install", "install.install"));
         ins.addEventListener("click", async () => {
           if (!(await confirmCommunityInstall(agent))) return;
           const version = await installVersion(agent);
@@ -4678,7 +4989,7 @@ function renderAgentList(force = false) {
       // Manual install: the same setup command the plugin would run, shown in
       // a dialog for someone who prefers to run it (or lacks npm grants)
       // themselves. It sits beside Install rather than replacing it.
-      if (!agent.checking && !agent.installed && !agent.denied) {
+      if (!agent.checking && !agent.installed && !agent.denied && !projectUntrusted(agent)) {
         const manual = document.createElement("button");
         manual.type = "button";
         manual.className = "mini-btn manual-install-btn";
@@ -4694,7 +5005,10 @@ function renderAgentList(force = false) {
         const uninstall = document.createElement("button");
         uninstall.className = "mini-btn danger";
         uninstall.textContent = t("install.uninstall");
-        uninstall.disabled = busy;
+        uninstall.disabled = locked;
+        if (busy && state.jobKind === "uninstall") {
+          markBusyButton(uninstall, jobButtonLabel("uninstall", "install.uninstall"));
+        }
         uninstall.addEventListener("click", () => {
           const question = t("install.uninstallConfirm", { label: agent.label });
           void confirmDialog({
@@ -4737,6 +5051,35 @@ function renderAgentList(force = false) {
   // still call handlers for rows that no longer exist.
   if (versionMenu) closeVersionMenu();
   closeOpenDropdown();
+}
+
+/** A button that shows a spinning glyph while its operation is the one in
+ * flight. The button stays disabled so the only live control on the card is
+ * Cancel, but it no longer reads as a plain greyed button. */
+function markBusyButton(button, label) {
+  button.classList.add("busy");
+  button.setAttribute("aria-busy", "true");
+  const spin = document.createElement("span");
+  spin.className = "btn-spinner";
+  spin.innerHTML = ICONS.spinner;
+  spin.setAttribute("aria-hidden", "true");
+  button.replaceChildren(spin, document.createTextNode(label));
+}
+
+/** The label of the operation in flight, for its own button. */
+function jobButtonLabel(kind, fallback) {
+  switch (kind) {
+    case "update":
+      return t("install.updating");
+    case "downgrade":
+      return t("install.downgrading");
+    case "uninstall":
+      return t("install.removing");
+    case "install":
+      return t("install.running");
+    default:
+      return t(fallback);
+  }
 }
 
 /** The in-card progress block for a running job: a spinner that says which
@@ -4830,6 +5173,18 @@ function beginJobUi(agentId, kind) {
   state.jobLine = "";
   state.jobStarting = true;
   state.jobStartedAt = Date.now();
+  const startedStamp = state.jobStartedAt;
+  // If the plugin refused the job (for example another job is still running),
+  // no job message follows; release the lock instead of stranding the page.
+  setTimeout(() => {
+    if (!state.jobStarting || state.jobStartedAt !== startedStamp) return;
+    state.jobStarting = false;
+    state.jobAgent = null;
+    state.jobKind = null;
+    state.jobLine = "";
+    state.jobStartedAt = 0;
+    renderAgentList();
+  }, 15000);
   startJobClock();
   renderAgentList();
 }
@@ -8301,6 +8656,8 @@ function closePages() {
 
 function openAgentMenu() {
   state.agentMenuOpen = true;
+  els.comboPicker?.close?.();
+  closeOpenDropdown();
   renderAgentMenu();
   // Pick up an agent installed after the panel opened.
   probeAgentsSilently();
@@ -8562,6 +8919,8 @@ $("settings-btn").addEventListener("click", () => openPage("settings"));
 // re-fetches every published version list in one click.
 els.refreshAll?.addEventListener("click", () => {
   const button = els.refreshAll;
+  if (state.jobAgent || state.jobStarting || state.refreshAllRunning) return;
+  state.refreshAllRunning = true;
   button.disabled = true;
   post({ op: "refresh-agents" });
   for (const agent of state.agents) {
@@ -8581,7 +8940,10 @@ els.refreshAll?.addEventListener("click", () => {
   }
   // The spinner on the header button ends when the last list answers.
   if (state.agents.some((agent) => agent.managed !== false)) watchAllRefreshes(button);
-  else button.disabled = false;
+  else {
+    state.refreshAllRunning = false;
+    button.disabled = Boolean(state.jobAgent || state.jobStarting);
+  }
 });
 
 /** Re-enables the header's refresh button once every version list has
@@ -8593,7 +8955,8 @@ function watchAllRefreshes(button) {
     const done = stillRunning === 0 || Date.now() - started > 20000;
     if (!done) return;
     clearInterval(timer);
-    button.disabled = false;
+    state.refreshAllRunning = false;
+    button.disabled = Boolean(state.jobAgent || state.jobStarting);
   }, 400);
 }
 // The history page repeats the panel's "new chat" action in its own toolbar,
@@ -8695,7 +9058,9 @@ els.agentBtn.addEventListener("keydown", (event) => {
 });
 document.addEventListener("click", (event) => {
   if (state.agentMenuOpen && !els.agentPicker.contains(event.target)) closeAgentMenu();
-  if (state.configMenuOpen && !els.configPicker.contains(event.target)) closeConfigMenu();
+  if (els.comboPicker?.isOpen?.() && !els.comboPicker.el.contains(event.target) && !els.comboPicker.owns(event.target)) {
+    els.comboPicker.close();
+  }
   if (rowMenu && !event.target.closest(".row-more") && !rowMenu.element.contains(event.target)) closeRowMenu();
   if (versionMenu && !versionMenu.trigger.contains(event.target) && !versionMenu.element.contains(event.target)) {
     closeVersionMenu();
@@ -8720,24 +9085,10 @@ els.usagePill.addEventListener("click", (event) => {
 });
 els.usageClose.addEventListener("click", () => toggleUsagePanel(false));
 
-els.configBtn.addEventListener("click", (event) => {
-  event.stopPropagation();
-  if (state.configMenuOpen) closeConfigMenu();
-  else openConfigMenu();
-});
-els.configBtn.addEventListener("keydown", (event) => {
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-    event.preventDefault();
-    openConfigMenu();
-    els.configMenu.querySelector(".popover-item")?.focus();
-  } else if (event.key === "Escape") {
-    closeConfigMenu();
-  }
-});
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (state.agentMenuOpen) closeAgentMenu();
-  if (state.configMenuOpen) closeConfigMenu();
+  if (els.comboPicker?.isOpen?.()) els.comboPicker.close(true);
   if (rowMenu) closeRowMenu();
   if (versionMenu) closeVersionMenu();
   if (openDropdown) closeOpenDropdown();
@@ -8785,16 +9136,18 @@ function selectAgent(id) {
   }
 }
 
-// The composer's three value pickers share one dropdown implementation (the
-// settings page's, so every list in the panel looks and behaves the same).
-// They are built once at startup and repainted from syncControls, which is
-// what a tab switch does to the composer's picks.
+// The composer's remaining value pickers share one dropdown implementation
+// (the settings page's, so every list in the panel looks and behaves the
+// same). The configuration + model picker has its own two-column menu and is
+// built beside them. All are built once at startup and repainted from
+// syncControls, which is what a tab switch does to the composer's picks.
 const pickers = {
-  model: createDropdown({ id: "model", triggerClass: "dropdown-wide" }),
   permission: createDropdown({ id: "permission" }),
   thinking: createDropdown({ id: "thinking" }),
 };
-els.modelPicker.replaceWith(pickers.model.el);
+const comboPicker = createComboPicker();
+els.comboPicker.replaceWith(comboPicker.el);
+els.comboPicker = comboPicker;
 els.permissionPicker.replaceWith(pickers.permission.el);
 els.thinkingPicker.replaceWith(pickers.thinking.el);
 // The provider form's API-format picker, built once with the others so the
@@ -8834,35 +9187,8 @@ commitModelPicker.onChange = (next) => {
 };
 // `syncControls` paints the composer from these, so the element refs become
 // the live handles rather than the placeholder divs the markup carried.
-els.modelPicker = pickers.model;
 els.permissionPicker = pickers.permission;
 els.thinkingPicker = pickers.thinking;
-pickers.model.onChange = async (next) => {
-  const pane = currentPane();
-  if (!pane) return;
-  // "Custom model…" opens a prompt instead of selecting a fixed value; the
-  // typed id (or cancelling) is what gets remembered.
-  if (next === MODEL_CUSTOM_VALUE) {
-    const value = await promptDialog({
-      title: t("agent.modelCustom"),
-      body: t("agent.customModelPrompt"),
-      value: pane.model,
-      confirm: t("agent.modelCustom"),
-    });
-    if (value === null) {
-      // Cancelled: put the picker back on the remembered model.
-      syncControls(pane);
-      return;
-    }
-    pane.model = value.trim();
-  } else {
-    pane.model = next;
-  }
-  state.model = pane.model;
-  state.models[pane.agent] = pane.model;
-  post({ op: "prefs", agent: pane.agent, model: pane.model });
-  syncControls(pane);
-};
 pickers.permission.onChange = async (next) => {
   const pane = currentPane();
   if (!pane) return;
@@ -9175,11 +9501,28 @@ if (window.openidea) {
       case "models-fetched": {
         // A reply for a form that has since been closed (or handed to another
         // provider) is dropped: merging it would pollute the list now on screen
-        // with names from an endpoint the user already left.
-        if (state.fetchModelsToken !== state.providerFormToken) break;
+        // with names from an endpoint the user already left. A request resumed
+        // A resumed request reports its outcome by toast when its provider
+        // form is no longer open.
         const requestId = message.requestId;
-        const pending = !!requestId && requestId === state.fetchModelsPending;
-        if (requestId && requestId !== state.fetchModelsRequest && !pending) break;
+        const resumed = message.resumed === true;
+        const formMatches = state.fetchModelsToken === state.providerFormToken;
+        const pending = formMatches && !!requestId && requestId === state.fetchModelsPending;
+        const requestMatches =
+          formMatches && (!requestId || requestId === state.fetchModelsRequest || pending);
+        if (!requestMatches) {
+          if (resumed) {
+            if (message.error) {
+              const text = message.permissionDenied
+                ? t("provider.fetchHostDenied", { url: message.url || "" })
+                : message.error;
+              toast("warning", text);
+            } else {
+              toast("info", t("provider.fetchResumedDone", { count: (message.models || []).length }));
+            }
+          }
+          break;
+        }
         if (pending) state.fetchModelsPending = 0;
         if (state.fetchModelsTimer) {
           clearTimeout(state.fetchModelsTimer);
@@ -9193,9 +9536,9 @@ if (window.openidea) {
         }
         if (message.error) {
           if (message.permission && requestId) {
-            // The host only asks about an API host from a command: the plugin
-            // shows a notification whose button runs it, and the answer comes
-            // back under this request id.
+            // The host only asks about an API host from a user-invoked call:
+            // the plugin's permission dialog closes into one and then raises
+            // OpenIDEA's own host dialog; the answer comes back under this id.
             state.fetchModelsPending = requestId;
             showProviderFetchError(
               t(message.netAskGranted ? "provider.fetchAskHost" : "provider.fetchAllowNetAsk", {

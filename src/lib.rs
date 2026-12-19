@@ -25,7 +25,7 @@ use openidea_plugin::host::{self, Command};
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     CommitChange, Error, HttpRequest, Invocation, LogLevel, NotificationAction,
-    NotificationLevel, Plugin, register_plugin,
+    NotificationLevel, Plugin, StatusItem, register_plugin,
 };
 use parsers::Event as AgentEvent;
 use serde_json::{Value, json};
@@ -36,6 +36,15 @@ const POLL_TIMER: &str = "agent-gui-poll";
 const JOB_TIMER: &str = "agent-gui-job";
 const PROBE_TIMER: &str = "agent-gui-probe";
 const VERSION_TIMER: &str = "agent-gui-versions";
+/// Window status bar item shown while an API host awaits authorization; its
+/// command is the same user-invoked `allow-api-host` the notification button
+/// runs. Removed when the request is resumed.
+const HOST_REQUEST_STATUS_ID: &str = "api-host";
+/// Modal dialog (`[[contributes.dialogs]]`) opened when a network request
+/// needs the host's `net:ask` approval. The page's Allow button records the
+/// choice and closes the dialog; the resulting `closed` view event lets the
+/// plugin retry the request as a user-invoked call.
+const AUTH_DIALOG: &str = "host-permission";
 const POLL_MS: u32 = 250;
 const MAX_POLL_BYTES: u32 = 64 << 10;
 const MAX_POLLS_PER_WAKE: usize = 8;
@@ -62,6 +71,14 @@ const TOOL_LINE_TEXT_MIN: usize = 24;
 const VERSION_TIMEOUT_TICKS: u32 = 100;
 /// Version information is refreshed in the background at most once a day.
 const VERSION_CACHE_TTL: u64 = 24 * 60 * 60;
+/// How many agent probes run concurrently. The host allows eight processes per
+/// plugin; leaving headroom for a turn or a version listing keeps opening the
+/// panel during detection from failing to start a chat.
+const MAX_PARALLEL_PROBES: usize = 4;
+/// Probe timer ticks (at 250 ms) one probe process may take before it is
+/// killed and treated as a failed launcher. A CLI that starts slowly on a cold
+/// cache still finishes well inside this, while a hung one frees its slot.
+const PROBE_TIMEOUT_TICKS: u32 = 40;
 
 struct Run {
     project: String,
@@ -201,10 +218,13 @@ pub struct AgentGui {
     files: Option<Vec<String>>,
     /// Installed agents and their versions, from the persisted cache.
     detected: Option<Vec<Detected>>,
-    /// Agents waiting for a synchronous `--version` probe. One is probed per
-    /// timer tick, so a full sweep stays a series of short host calls instead
-    /// of one long one.
+    /// Agents waiting to be probed. Several probes run at once (up to
+    /// [`MAX_PARALLEL_PROBES`]) as child processes started on one timer tick
+    /// and polled together, so a fresh install's first sweep finishes in
+    /// parallel instead of one `--version` per tick.
     probe_queue: std::collections::VecDeque<&'static str>,
+    /// Probes whose child process is currently running, keyed by agent id.
+    probes: std::collections::BTreeMap<&'static str, ProbeTask>,
     /// True while the queue is a silent daily sweep (keeps the cached value
     /// visible and stamps the cache time when it finishes).
     probe_sweep: bool,
@@ -215,6 +235,9 @@ pub struct AgentGui {
     recheck_denied: Option<&'static str>,
     /// The running install/update/uninstall job, and progress for the page.
     job: Option<install::InstallJob>,
+    /// npm prefix resolution for the job in `job`, run as a non-blocking child
+    /// process so a slow `npm ls` never stalls the plugin actor.
+    job_prep: Option<NpmPrep>,
     /// Published-version listings run in their own queue so an install or a
     /// probe never blocks them (and they never block an install).
     version_queue: std::collections::VecDeque<&'static str>,
@@ -224,6 +247,9 @@ pub struct AgentGui {
     /// An auxiliary model request naming a fresh conversation from its first
     /// question. Failure applies the deterministic fallback title.
     title_fetch: Option<TitleFetch>,
+    /// Additional title requests merged for the same API host, started one
+    /// after another as the single title fetch completes.
+    deferred_title_jobs: std::collections::VecDeque<PendingHostJob>,
     /// A one-shot CLI agent run writing the title when the turn runs on the
     /// CLI's own login (no shared API provider to call directly).
     title_cli: Option<TitleCliRun>,
@@ -273,14 +299,100 @@ pub struct AgentGui {
     /// Those tokens in insertion order, so the bound evicts the oldest parked
     /// request instead of the lexicographically smallest token.
     pending_host_order: std::collections::VecDeque<String>,
+    /// The authorization dialog currently open to request access to the API
+    /// hosts an imported configuration introduced.
+    auth_dialog: Option<AuthDialogState>,
 }
 
-/// A network request that needs the host's `net:ask` approval. The panel's
-/// page cannot raise the host's dialog (web-view messages are unattended), so
-/// the request is parked here until the user clicks the notification action,
-/// which runs the plugin's `allow-api-host` command with the map key as its
-/// argument.
-enum PendingHostRequest {
+/// New API hosts an imported configuration introduced. The authorization
+/// dialog lists them with checkboxes so the user can pick which ones to
+/// request; closing the dialog as a user-invoked call lets the plugin raise
+/// OpenIDEA's `net:ask` prompt for each selected host.
+struct AuthDialogState {
+    hosts: Vec<HostAccessRequest>,
+    choice: Option<AuthDialogChoice>,
+    /// When set, this dialog re-authorizes one parked request: closing it as
+    /// Allow resumes that request (the `closed` event is user-invoked, so the
+    /// retry may raise OpenIDEA's `net:ask` prompt); Cancel drops it.
+    resume_token: Option<String>,
+    /// What the parked request is for, so the dialog can label its button.
+    purpose: HostRequestKind,
+    /// True when opened from the permissions page: the resumed request's
+    /// outcome gets a toast even if no provider form is waiting for it.
+    from_permissions: bool,
+}
+
+/// One host an import added and the details shown beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostAccessRequest {
+    host: String,
+    /// A base URL on that host, reused for a harmless request that makes the
+    /// host check its permission and raise `net:ask` when needed.
+    url: String,
+    /// The imported providers that use the host, joined for display.
+    detail: String,
+}
+
+/// The dialog page's answer: whether to apply, and which hosts it left ticked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AuthDialogChoice {
+    allow: bool,
+    hosts: Vec<String>,
+}
+
+/// Network requests that need the host's `net:ask` approval, grouped by API
+/// host. `net:ask` asks once per exact host, so every parked request for the
+/// same host shares one entry, one permission prompt and one Allowed/Cancel
+/// action in Settings › Permissions.
+struct PendingHostRequest {
+    host: String,
+    /// A URL on that host, shown in Permissions and used for the retry probe.
+    url: String,
+    /// The requests waiting for this host's approval. A host usually has one,
+    /// but a model-list fetch and a conversation-title request can land on it
+    /// together.
+    jobs: Vec<PendingHostJob>,
+}
+
+impl PendingHostRequest {
+    /// The notice wording for the entry's button (models wins when merged).
+    fn request_kind(&self) -> HostRequestKind {
+        if self
+            .jobs
+            .iter()
+            .any(|job| matches!(job, PendingHostJob::Models { .. }))
+        {
+            HostRequestKind::Models
+        } else {
+            HostRequestKind::Title
+        }
+    }
+
+    /// Adds `job` to this host's entry, replacing an earlier request of the same
+    /// kind that can no longer be answered (a newer model-list fetch from the
+    /// same form, or a title request for the same chat).
+    fn merge(&mut self, job: PendingHostJob) {
+        match &job {
+            PendingHostJob::Models { .. } => {
+                self.jobs
+                    .retain(|existing| !matches!(existing, PendingHostJob::Models { .. }));
+            }
+            PendingHostJob::Title { chat_id, .. } => {
+                self.jobs.retain(|existing| {
+                    !matches!(
+                        existing,
+                        PendingHostJob::Title { chat_id: id, .. } if id == chat_id
+                    )
+                });
+            }
+        }
+        self.url = job.url().to_owned();
+        self.jobs.push(job);
+    }
+}
+
+/// One parked network request inside a host entry.
+enum PendingHostJob {
     /// A model-list fetch for the provider form; the result goes back to the
     /// page under `request_id`.
     Models {
@@ -303,7 +415,14 @@ enum PendingHostRequest {
     },
 }
 
-impl PendingHostRequest {
+impl PendingHostJob {
+    fn url(&self) -> &str {
+        match self {
+            Self::Models { url, .. } => url,
+            Self::Title { request, .. } => request.url.as_str(),
+        }
+    }
+
     fn token_base(&self) -> String {
         match self {
             Self::Models { id, request_id, .. } => request_id
@@ -382,6 +501,46 @@ struct Detected {
     /// of the shell capabilities), so the panel can point at the actual
     /// permission instead of the agent's executable.
     denied_capability: Option<String>,
+    /// The host refused every process because the project is in Restricted
+    /// Mode (untrusted). No capability grant or executable re-approval fixes
+    /// this; the project has to be trusted first.
+    project_untrusted: bool,
+}
+
+/// One background probe in progress: a `--version` (or, for an installed CLI
+/// that ships known models, `--help`) child started without blocking, polled
+/// alongside the other agents' probes on the probe timer.
+struct ProbeTask {
+    platform: shell::Platform,
+    /// Launchers to try in order (the remembered one, else the registry's
+    /// program and npm-bin alias).
+    candidates: Vec<String>,
+    /// Index of the next candidate to start.
+    next_candidate: usize,
+    /// The running child for the current phase, if it started.
+    child: Option<host::Child>,
+    /// Which check is running.
+    phase: ProbePhase,
+    /// The launcher that answered `--version`, kept for `--help` and for the
+    /// final probe result.
+    program: Option<String>,
+    /// The version parsed from `--version`.
+    version: Option<String>,
+    /// Output accumulated across polls for the current phase.
+    stdout: String,
+    stderr: String,
+    /// Probe timer ticks the current phase has spent waiting.
+    ticks: u32,
+    /// A refused spawn recorded while trying candidates.
+    denied: Option<String>,
+    denied_capability: Option<String>,
+    project_untrusted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbePhase {
+    Version,
+    Help,
 }
 
 /// One published-version listing in flight (`npm view` or `git ls-remote`).
@@ -401,6 +560,9 @@ struct ModelFetch {
     stream: openidea_plugin::host::ResponseStream,
     body: Vec<u8>,
     ticks: u32,
+    /// True when resumed from Settings › Permissions, where no provider form
+    /// may be waiting for the reply: the page then reports the outcome by toast.
+    notify: bool,
 }
 
 /// One auxiliary title request in flight: the chat it names, the title the
@@ -417,6 +579,37 @@ struct TitleFetch {
     stream: openidea_plugin::host::ResponseStream,
     body: Vec<u8>,
     ticks: u32,
+}
+
+/// How long one npm-prefix lookup child may run (at 300 ms per job tick).
+const PREP_TIMEOUT_TICKS: u32 = 100;
+
+/// Which lookup stage the job's npm-prefix resolution is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NpmPrepStage {
+    /// `npm ls -g --json` against npm's default global prefix.
+    Default,
+    /// `where` / PATH lookup of the detected CLI's launcher paths.
+    Locate,
+    /// `npm ls -g --json --prefix=<candidate>` for one derived prefix.
+    Prefix,
+}
+
+/// Asynchronous npm-prefix resolution for update/downgrade/uninstall jobs.
+/// Each external lookup runs as a polled child on the job timer, like an
+/// install step, so the plugin actor keeps handling streams and timers.
+struct NpmPrep {
+    program: String,
+    package: String,
+    platform: shell::Platform,
+    stage: NpmPrepStage,
+    prefixes: std::collections::VecDeque<String>,
+    current_prefix: Option<String>,
+    child: Option<host::Child>,
+    stdout: String,
+    stderr: String,
+    ticks: u32,
+    saw_unknown: bool,
 }
 
 /// One-shot agent CLI output being drained: used for the auxiliary title run
@@ -596,6 +789,7 @@ impl AgentGui {
                         refreshing: false,
                         denied: hit.and_then(|p| p.denied.clone()),
                         denied_capability: hit.and_then(|p| p.denied_capability.clone()),
+                        project_untrusted: hit.is_some_and(|p| p.project_untrusted),
                     }
                 })
                 .collect(),
@@ -604,9 +798,9 @@ impl AgentGui {
 
     /// Queues a silent sweep when the cache is a day old, and also when the
     /// registry has agents the cache does not mention (a CLI added since the
-    /// last sweep). The probe is a quick synchronous `--version` per agent,
-    /// one per timer tick, so it costs several short calls instead of a slow
-    /// polled crawl.
+    /// last sweep). Probes start as parallel child processes and are polled
+    /// together, so a fresh install's first sweep finishes several times
+    /// faster than one blocking `--version` per tick.
     ///
     /// Without the second case a newly registered agent (Pi, ZCode) stayed
     /// `installed: None` — "checking…" — for the rest of the day: the fresh
@@ -633,7 +827,7 @@ impl AgentGui {
             self.probe_sweep = true;
         }
         for id in ids {
-            if !self.probe_queue.contains(&id) {
+            if !self.probe_queue.contains(&id) && !self.probes.contains_key(id) {
                 self.probe_queue.push_back(id);
             }
         }
@@ -665,7 +859,7 @@ impl AgentGui {
             }
         }
         for id in ids {
-            if self.probe_queue.contains(&id) {
+            if self.probe_queue.contains(&id) || self.probes.contains_key(&id) {
                 continue;
             }
             // A clicked refresh jumps ahead of a silent daily sweep.
@@ -680,35 +874,254 @@ impl AgentGui {
     }
 
     fn probe_busy(&self) -> bool {
-        self.probe_sweep || !self.probe_queue.is_empty()
+        self.probe_sweep || !self.probe_queue.is_empty() || !self.probes.is_empty()
     }
 
-    /// One tick of the probe queue: probes the next queued agent synchronously
-    /// (a single short `--version`), then keeps the timer going while work
-    /// remains. Running one agent per tick keeps every host call well under the
-    /// actor's budget even when a CLI is slow to start.
+    /// One tick of the parallel probe queue: poll every running probe, start
+    /// more queued ones up to [`MAX_PARALLEL_PROBES`], and keep the timer going
+    /// while work remains. Child processes run concurrently, so the agents'
+    /// versions are checked in parallel instead of one per tick.
     fn pump_probe_tick(&mut self) {
-        // Never compete with a reply or an install: check back a bit later
-        // rather than on every short tick.
+        // Never compete with a reply or an install: stop in-flight probes and
+        // put them back in the queue, then check back a bit later.
         if !self.runs.is_empty() || self.job.is_some() {
-            if !self.probe_queue.is_empty() || self.probe_sweep {
+            self.pause_probes();
+            if self.probe_busy() {
                 schedule_probe_later();
             }
             return;
         }
-        let Some(id) = self.probe_queue.pop_front() else {
-            if self.probe_sweep {
-                self.probe_sweep = false;
-                self.save_detection_cache(true);
+        let running: Vec<&'static str> = self.probes.keys().copied().collect();
+        for id in running {
+            self.pump_one_probe(id);
+        }
+        while self.probes.len() < MAX_PARALLEL_PROBES {
+            let Some(id) = self.probe_queue.pop_front() else {
+                break;
+            };
+            if self.probes.contains_key(id) {
+                continue;
             }
-            return;
-        };
-        self.probe_agent(id);
-        if !self.probe_queue.is_empty() {
+            self.start_parallel_probe(id);
+        }
+        if !self.probes.is_empty() || !self.probe_queue.is_empty() {
             schedule_probe();
-        } else if self.probe_sweep {
+            return;
+        }
+        if self.probe_sweep {
             self.probe_sweep = false;
             self.save_detection_cache(true);
+            self.push_agents(false);
+        }
+    }
+
+    /// Stops in-flight probe children and returns them to the front of the
+    /// queue, preserving their place for when the reply or install finishes.
+    fn pause_probes(&mut self) {
+        if self.probes.is_empty() {
+            return;
+        }
+        let running: Vec<(&'static str, ProbeTask)> =
+            std::mem::take(&mut self.probes).into_iter().collect();
+        for (id, task) in running.into_iter().rev() {
+            if let Some(child) = task.child.as_ref() {
+                let _ = child.kill();
+            }
+            if !self.probe_queue.contains(&id) {
+                self.probe_queue.push_front(id);
+            }
+        }
+    }
+
+    /// Starts one agent's probe as a non-blocking child process.
+    fn start_parallel_probe(&mut self, id: &'static str) {
+        let Some(agent) = agents::spec(id) else {
+            return;
+        };
+        let previous = self
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == id))
+            .and_then(|d| d.program.clone());
+        let candidates = probe_candidates(&agent, previous);
+        let mut task = ProbeTask {
+            platform: shell::platform(self.project.as_deref()),
+            candidates,
+            next_candidate: 0,
+            child: None,
+            phase: ProbePhase::Version,
+            program: None,
+            version: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            ticks: 0,
+            denied: None,
+            denied_capability: None,
+            project_untrusted: false,
+        };
+        if task.launch_next(&agent) {
+            self.probes.insert(id, task);
+        } else {
+            self.finish_probe(
+                id,
+                false,
+                None,
+                Vec::new(),
+                None,
+                task.denied,
+                task.denied_capability,
+                task.project_untrusted,
+            );
+        }
+    }
+
+    /// Advances one running probe by a tick: drains its output, and when the
+    /// phase ends either starts the next candidate or `--help` phase, or
+    /// records the final result.
+    fn pump_one_probe(&mut self, id: &'static str) {
+        let Some(mut task) = self.probes.remove(id) else {
+            return;
+        };
+        if !self.advance_probe(id, &mut task) {
+            self.probes.insert(id, task);
+        }
+    }
+
+    /// Returns `true` once the probe has finished (and was recorded).
+    fn advance_probe(&mut self, id: &'static str, task: &mut ProbeTask) -> bool {
+        let Some(agent) = agents::spec(id) else {
+            return true;
+        };
+        if task.child.is_none() {
+            if task.launch_next(&agent) {
+                return false;
+            }
+            self.finish_probe(
+                id,
+                false,
+                None,
+                Vec::new(),
+                None,
+                task.denied.clone(),
+                task.denied_capability.clone(),
+                task.project_untrusted,
+            );
+            return true;
+        }
+        task.ticks += 1;
+        let mut ended = false;
+        let mut status: Option<i32> = None;
+        for _ in 0..4 {
+            let Some(child) = task.child.as_ref() else {
+                break;
+            };
+            match child.poll(64 << 10) {
+                Ok(chunk) => {
+                    task.stdout.push_str(&chunk.stdout);
+                    task.stderr.push_str(&chunk.stderr);
+                    if let Some(code) = chunk.status {
+                        status = Some(code);
+                        ended = true;
+                        break;
+                    }
+                    if chunk.stdout.is_empty() && chunk.stderr.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if !ended && task.ticks > PROBE_TIMEOUT_TICKS {
+            if let Some(child) = task.child.as_ref() {
+                let _ = child.kill();
+            }
+            ended = true;
+            status = None;
+        }
+        if !ended {
+            return false;
+        }
+        task.child = None;
+        match task.phase {
+            ProbePhase::Version => {
+                if status == Some(0) {
+                    // Most CLIs print the version on stdout; one that announces
+                    // it on stderr is still the installed launcher.
+                    let version = first_line(&task.stdout);
+                    let version = if version.is_empty() {
+                        first_line(&task.stderr)
+                    } else {
+                        version
+                    };
+                    if !version.is_empty() {
+                        task.version = Some(version.clone());
+                        // A CLI that ships known models refines its list from
+                        // `--help`; a failure there keeps the ones it had.
+                        if !agent.known_models.is_empty() {
+                            task.phase = ProbePhase::Help;
+                            task.candidates = task
+                                .program
+                                .clone()
+                                .map(|program| vec![program])
+                                .unwrap_or_default();
+                            task.next_candidate = 0;
+                            if task.launch_next(&agent) {
+                                return false;
+                            }
+                        }
+                        self.finish_probe(
+                            id,
+                            true,
+                            Some(version),
+                            Vec::new(),
+                            task.program.clone(),
+                            None,
+                            None,
+                            false,
+                        );
+                        return true;
+                    }
+                }
+                // This launcher did not answer with a version: try the next.
+                task.stdout.clear();
+                task.stderr.clear();
+                task.ticks = 0;
+                if task.launch_next(&agent) {
+                    return false;
+                }
+                self.finish_probe(
+                    id,
+                    false,
+                    None,
+                    Vec::new(),
+                    None,
+                    task.denied.clone(),
+                    task.denied_capability.clone(),
+                    task.project_untrusted,
+                );
+                true
+            }
+            ProbePhase::Help => {
+                let models = if status == Some(0) {
+                    merge_models(Vec::new(), &task.stdout)
+                } else {
+                    Vec::new()
+                };
+                self.finish_probe(
+                    id,
+                    true,
+                    task.version.clone(),
+                    models,
+                    task.program.clone(),
+                    None,
+                    None,
+                    false,
+                );
+                true
+            }
         }
     }
 
@@ -720,15 +1133,23 @@ impl AgentGui {
         );
     }
 
-    /// Probes one agent synchronously with `--version`. A program that answers
-    /// with a version is installed; a program that cannot be spawned (not on
-    /// PATH, or the process grant was not allowed) or that answers with no
-    /// version is treated as not installed. This is the quick "run the command
-    /// and read the version" check, done in one short host call.
+    /// Probes one agent synchronously with `--version`. Used where the caller
+    /// must get the answer inside its own invocation (install completion, or
+    /// the user's explicit re-approval, which may raise the host's executable
+    /// prompt). Background detection uses the parallel [`ProbeTask`] path.
+    /// A program that answers with a version is installed; a program that
+    /// cannot be spawned (not on PATH, or the process grant was not allowed)
+    /// or that answers with no version is treated as not installed.
     fn probe_agent(&mut self, id: &'static str) {
         let Some(agent) = agents::spec(id) else {
             return;
         };
+        self.probe_queue.retain(|queued| *queued != id);
+        if let Some(task) = self.probes.remove(id) {
+            if let Some(child) = task.child.as_ref() {
+                let _ = child.kill();
+            }
+        }
         // Try the remembered launcher first, then the registry's program and
         // its npm-bin alias. The launcher that answers is kept for later runs.
         let previous = self
@@ -736,28 +1157,15 @@ impl AgentGui {
             .as_ref()
             .and_then(|list| list.iter().find(|d| d.id == id))
             .and_then(|d| d.program.clone());
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(program) = previous {
-            candidates.push(program);
-        } else {
-            candidates.push(agent.program.to_owned());
-            if let Some(alt) = agent.alt_program {
-                candidates.push(alt.to_owned());
-            }
-        }
+        let candidates = probe_candidates(&agent, previous);
         let args: Vec<String> = agent
             .version_args
             .iter()
             .map(|a| (*a).to_string())
             .collect();
-        // A refused spawn is a permission problem, not absence: remember it and
-        // report it instead of claiming the CLI is not installed. The host uses
-        // two shapes for it: `Denied` when the capability was never granted, and
-        // `Failed` naming the grant when it was confirmed while the program was
-        // absent (nothing pinned) or when the pinned file has since been
-        // replaced. Both are fixed in Settings › Plugins, never by reinstalling.
         let mut denied: Option<String> = None;
         let mut denied_capability: Option<String> = None;
+        let mut project_untrusted = false;
         let platform = shell::platform(self.project.as_deref());
         for program in &candidates {
             // A spawn error (missing from PATH, or a withheld shell grant) or
@@ -765,32 +1173,16 @@ impl AgentGui {
             let out = match shell::run_process(platform, program, &args, None) {
                 Ok(out) => out,
                 Err(error) => {
-                    if grant_refusal(&error) {
-                        // The shell grant is the gate for every launcher now.
-                        // When the refusal names a shell capability, whether the
-                        // agent CLI itself is installed is unknown: report the
-                        // shell permission problem instead of guessing.
-                        let capability = shell::named_capability(&error);
-                        let shell_refusal = capability
-                            .as_deref()
-                            .is_some_and(shell::is_shell_capability);
-                        // Two refusals mean the launcher file itself is gone,
-                        // not merely replaced: the grant was confirmed while
-                        // the CLI was absent (nothing pinned), or the pinned
-                        // file was removed by an uninstall. In that case the
-                        // npm package decides whether this is a CLI awaiting
-                        // re-approval (installed, needs approval) or simply an
-                        // uninstalled agent back in the missing list. A pin
-                        // whose file still exists changed content (a reinstall
-                        // replaced it), so it always needs re-approval.
-                        let gone = grant_missing_pin(&error) || pinned_file_missing(&error);
-                        let present = shell_refusal
-                            || !gone
-                            || agent_installed_via_npm(&agent, platform);
-                        if present && denied.is_none() {
-                            denied_capability = capability;
-                            denied = Some(grant_refusal_probe(&agent, program, &error));
-                        }
+                    if note_probe_refusal(
+                        &agent,
+                        platform,
+                        program,
+                        &error,
+                        &mut denied,
+                        &mut denied_capability,
+                        &mut project_untrusted,
+                    ) {
+                        break;
                     }
                     continue;
                 }
@@ -821,7 +1213,7 @@ impl AgentGui {
             {
                 models = merge_models(Vec::new(), &help.stdout);
             }
-            self.finish_probe(id, true, Some(version), models, Some(program.clone()), None, None);
+            self.finish_probe(id, true, Some(version), models, Some(program.clone()), None, None, false);
             return;
         }
         // No launcher answered with a version: a denied grant is reported as
@@ -834,6 +1226,7 @@ impl AgentGui {
             None,
             denied,
             denied_capability,
+            project_untrusted,
         );
     }
 
@@ -847,6 +1240,7 @@ impl AgentGui {
         program: Option<String>,
         denied: Option<String>,
         denied_capability: Option<String>,
+        project_untrusted: bool,
     ) {
         let fallback = agents::spec(id)
             .map(|a| {
@@ -893,6 +1287,7 @@ impl AgentGui {
             entry.refreshing = false;
             entry.denied = if installed { None } else { denied };
             entry.denied_capability = if installed { None } else { denied_capability };
+            entry.project_untrusted = if installed { false } else { project_untrusted };
         }
         if installed && self.recheck_denied == Some(id) {
             self.recheck_denied = None;
@@ -927,6 +1322,7 @@ impl AgentGui {
                     program: d.program.clone(),
                     denied: d.denied.clone(),
                     denied_capability: d.denied_capability.clone(),
+                    project_untrusted: d.project_untrusted,
                 })
             })
             .collect();
@@ -1224,6 +1620,19 @@ impl AgentGui {
             let state = self.ensure_state(project);
             let id = state.active.clone();
             self.chat = id.and_then(|id| store::load_chat(project, &id));
+            // A chat read back from storage has no live turn unless this
+            // instance is still pumping it: a streaming reply and a subagent
+            // row left "running" by a reclaimed plugin are settled here, before
+            // the first snapshot can show them spinning. This also covers the
+            // very first snapshot after a restart, when `self.chat` was still
+            // None and the settle pass in the message handler had nothing to
+            // look at.
+            if let Some(chat) = self.chat.as_mut()
+                && !self.runs.contains_key(&chat.id)
+                && settle_idle_chat(chat)
+            {
+                let _ = store::save_chat(project, chat);
+            }
         }
         if self.chat.is_none() {
             let state = self.ensure_state(project);
@@ -1361,6 +1770,7 @@ impl AgentGui {
                         // instead of offering an install.
                         "denied": probe.and_then(|p| p.denied.clone()),
                         "deniedCapability": probe.and_then(|p| p.denied_capability.clone()),
+                        "projectUntrusted": probe.is_some_and(|p| p.project_untrusted),
                         "version": probe.and_then(|p| p.version.clone()),
                         "models": probe.map(|p| p.models.clone()).unwrap_or_default(),
                         "modelConfigured": a.model_flag == agents::ModelFlag::Configured,
@@ -2537,6 +2947,7 @@ impl AgentGui {
         let mut session = run.session.clone();
         let mut error: Option<String> = None;
         let mut final_text: Option<String> = None;
+        let mut done_seen = false;
         let mut delta_events = Vec::new();
         let mut tool_events = Vec::new();
         let mut change_events = Vec::new();
@@ -2974,6 +3385,7 @@ impl AgentGui {
                     usage_touched = true;
                 }
                 AgentEvent::Done { final_text: text } => {
+                    done_seen = true;
                     if let Some(text) = text {
                         final_text = Some(text);
                     }
@@ -3058,6 +3470,21 @@ impl AgentGui {
                 delta_events.push(json!({ "kind": "text", "text": chunk }));
                 run.note_output(poll_at);
             }
+        }
+        // Claude Code's stream-json process stays alive after the main turn's
+        // `result` while background work continues: an async Agent still
+        // running, or a Bash command that timed out and was moved to the
+        // background. This plugin runs one turn per process, so that work
+        // cannot report into a later turn; waiting for the process to exit left
+        // the main turn streaming and its `local_bash`/subagent row spinning
+        // until the task's own timeout. The main result is the end of the turn:
+        // stop the child and settle whatever it left behind (finish_run closes
+        // the running rows).
+        if result_ends_turn_with_background(done_seen, error.is_some(), run.dialect, &subagents)
+            && !ended
+        {
+            let _ = run.child.kill();
+            ended = true;
         }
         if ended || error.is_some() {
             // The model is done generating: close the last decode window.
@@ -3756,6 +4183,42 @@ impl AgentGui {
     }
 
     /// Records a failed launch on the turn's message and tells the page.
+    /// Native confirmation popup for a missing capability that can only be
+    /// granted on the plugin's permissions page; OK opens that page. Web-view
+    /// messages cannot raise `net:ask`, but a confirmation prompt is allowed
+    /// from any interactive call, so permission problems that have no direct
+    /// host prompt still ask the user in a dialog before sending them to
+    /// Settings.
+    fn prompt_open_permissions(&self) {
+        let zh = detect_locale() == "zh";
+        let (title, body, action) = if zh {
+            (
+                "Agent GUI 需要权限",
+                "OpenIDEA 尚未允许此操作所需的程序，或已批准的可执行文件需要重新确认。点击下方按钮打开 设置 › 插件 › Agent GUI › 权限，完成授权后重试。",
+                "打开权限设置",
+            )
+        } else {
+            (
+                "Agent GUI needs permission",
+                "OpenIDEA has not allowed the program this action needs, or its approved executable must be confirmed again. Click the button below to open Settings › Plugins › Agent GUI › Permissions, grant it there, and try again.",
+                "Open permissions",
+            )
+        };
+        let actions = [NotificationAction::new(action, "open-permissions")];
+        if let Err(error) = host::notify_with_actions(
+            NotificationLevel::Warning,
+            title,
+            body,
+            &actions,
+        ) {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot show the permissions notification: {error}"),
+            );
+            host::notify(NotificationLevel::Warning, title, body);
+        }
+    }
+
     fn fail_turn(
         &mut self,
         agent: &agents::AgentSpec,
@@ -3766,6 +4229,9 @@ impl AgentGui {
         permission: Permission,
         error: &Error,
     ) -> Result<(), Error> {
+        if grant_refusal(error) {
+            self.prompt_open_permissions();
+        }
         let message = explain_spawn_error(agent, error);
         if let Some(assistant) = chat.messages.iter_mut().find(|m| m.id == assistant_id) {
             assistant.status = "error".into();
@@ -4047,6 +4513,7 @@ impl AgentGui {
                     stream,
                     body: Vec::new(),
                     ticks: 0,
+                    notify: false,
                 });
                 schedule_job();
             }
@@ -4064,17 +4531,21 @@ impl AgentGui {
             Err(Error::Denied(_)) => {
                 // Two different reasons share this denial: the host refuses
                 // web-view messages the right to ask for a new API host (they
-                // are unattended), or `net:ask` is not granted at all. Either
-                // way a notification button runs our command, which is
-                // user-invoked and can raise the host's dialog.
-                let token = self.queue_host_request(PendingHostRequest::Models {
+                // are unattended), or `net:ask` is not granted at all. Park the
+                // request and open the same permission dialog import uses: its
+                // user-invoked `closed` event is what lets the host raise its
+                // own `net:ask` prompt.
+                let (token, _) = self.queue_host_request(PendingHostJob::Models {
                     id: id.clone(),
                     request_id: request_id.clone(),
                     url: url.clone(),
                     api_format: api_format.clone(),
                     api_key: key.clone(),
                 });
-                self.show_host_permission_notice(HostRequestKind::Models, &url, &token);
+                self.mark_host_request_pending(HostRequestKind::Models, &url);
+                if !self.open_reauth_dialog(&token, &url, HostRequestKind::Models, false) {
+                    self.notify_host_permission(HostRequestKind::Models, &url, &token);
+                }
                 self.send_to_page(&json!({
                     "op": "models-fetched",
                     "id": id,
@@ -4098,9 +4569,25 @@ impl AgentGui {
 
     /// Parks a network request whose approval the host would not let a
     /// web-view message ask for, returning the token its notification action
-    /// passes to the `allow-api-host` command.
-    fn queue_host_request(&mut self, request: PendingHostRequest) -> String {
-        let base = request.token_base();
+    /// passes to the `allow-api-host` command and whether a new host entry was
+    /// created. Requests to the same API host share one entry: OpenIDEA's
+    /// `net:ask` asks and remembers access per exact host, so more entries
+    /// would only duplicate the prompt and the pending row in Permissions.
+    fn queue_host_request(&mut self, job: PendingHostJob) -> (String, bool) {
+        let url = job.url().to_owned();
+        let host = url_network_host(&url).unwrap_or_else(|| url.clone());
+        if let Some(token) = self
+            .pending_host_request
+            .iter()
+            .find(|(_, pending)| pending.host == host)
+            .map(|(token, _)| token.clone())
+        {
+            if let Some(pending) = self.pending_host_request.get_mut(&token) {
+                pending.merge(job);
+            }
+            return (token, false);
+        }
+        let base = job.token_base();
         let mut token = base.clone();
         let mut n = 1;
         while self.pending_host_request.contains_key(&token) {
@@ -4117,127 +4604,596 @@ impl AgentGui {
             }
         }
         self.pending_host_order.push_back(token.clone());
-        self.pending_host_request.insert(token.clone(), request);
-        token
+        self.pending_host_request.insert(
+            token.clone(),
+            PendingHostRequest {
+                host,
+                url,
+                jobs: vec![job],
+            },
+        );
+        (token, true)
     }
 
-    /// Tells the user why a network request needs approval and gives them a
-    /// button that runs our `allow-api-host` command (web-view messages cannot
-    /// raise the host's `net:ask` dialog; commands can).
-    fn show_host_permission_notice(&self, kind: HostRequestKind, url: &str, token: &str) {
+    /// Marks an API host as awaiting authorization in the status bar and on the
+    /// tool window badge; these stay visible even when notification balloons
+    /// are off or the permission dialog is dismissed.
+    fn mark_host_request_pending(&self, kind: HostRequestKind, url: &str) {
+        let status = host_permission_status(kind, url);
+        if let Err(error) = host::set_window_status_item(HOST_REQUEST_STATUS_ID, &status) {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot show the host-permission status item: {error}"),
+            );
+        }
+        if let Err(error) = host::set_view_badge(VIEW, Some("!")) {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot set the host-permission view badge: {error}"),
+            );
+        }
+    }
+
+    /// Tells the user why a network request needs approval: one notification
+    /// whose button runs our `allow-api-host` command, which is user-invoked
+    /// so the host raises its own `net:ask` dialog directly, plus the status
+    /// bar item and view badge as persistent fallbacks.
+    fn show_host_permission_notice(&mut self, kind: HostRequestKind, url: &str, token: &str) {
+        self.mark_host_request_pending(kind, url);
+        self.notify_host_permission(kind, url, token);
+    }
+
+    /// Sends the imported hosts' title, message, labels and checkbox list to
+    /// the authorization dialog page (in reply to its `ready`, and when it is
+    /// already open for an earlier import).
+    fn post_auth_dialog_content(&self) {
+        let Some(dialog) = self.auth_dialog.as_ref() else {
+            return;
+        };
+        let content = if dialog.resume_token.is_some() {
+            reauth_auth_dialog_content(dialog.hosts.first(), self.net_ask_granted, dialog.purpose)
+        } else {
+            import_auth_dialog_content(&dialog.hosts, self.net_ask_granted)
+        };
+        let _ = host::post_view_message(AUTH_DIALOG, &content.to_string());
+    }
+
+    /// Opens the modal dialog to re-authorize one parked request. Returns
+    /// `false` when another dialog is open or the host refuses to open this
+    /// dialog view, so the caller can fall back to the notification/status-bar
+    /// command flow.
+    fn open_reauth_dialog(
+        &mut self,
+        token: &str,
+        url: &str,
+        purpose: HostRequestKind,
+        from_permissions: bool,
+    ) -> bool {
+        if self.auth_dialog.is_some() {
+            return false;
+        }
+        let host = url_network_host(url)
+            .or_else(|| url_scheme_host(url).map(|(_, host)| host))
+            .unwrap_or_else(|| url.to_owned());
+        self.auth_dialog = Some(AuthDialogState {
+            hosts: vec![HostAccessRequest {
+                host,
+                url: url.to_owned(),
+                detail: String::new(),
+            }],
+            choice: None,
+            resume_token: Some(token.to_owned()),
+            purpose,
+            from_permissions,
+        });
+        match host::reveal_view(AUTH_DIALOG) {
+            Ok(()) => {
+                self.post_auth_dialog_content();
+                true
+            }
+            Err(error) => {
+                host::log(
+                    LogLevel::Warn,
+                    &format!("agent-gui: cannot open the host-permission dialog: {error}"),
+                );
+                self.auth_dialog = None;
+                false
+            }
+        }
+    }
+
+    /// Opens the modal dialog listing hosts an imported configuration added,
+    /// with a checkbox per host so the user can pick which access requests to
+    /// make. When the dialog closes its `closed` event is user-invoked, which
+    /// lets the plugin raise OpenIDEA's `net:ask` prompt for each selected host.
+    fn open_import_host_dialog(&mut self, hosts: Vec<HostAccessRequest>) {
+        self.auth_dialog = Some(AuthDialogState {
+            hosts,
+            choice: None,
+            resume_token: None,
+            purpose: HostRequestKind::Models,
+            from_permissions: false,
+        });
+        match host::reveal_view(AUTH_DIALOG) {
+            Ok(()) => self.post_auth_dialog_content(),
+            Err(error) => {
+                host::log(
+                    LogLevel::Warn,
+                    &format!("agent-gui: cannot open the host-permission dialog: {error}"),
+                );
+                let dialog = self.auth_dialog.take();
+                if let Some(dialog) = dialog {
+                    let names: Vec<&str> = dialog.hosts.iter().map(|h| h.host.as_str()).collect();
+                    let (title, body) = if detect_locale() == "zh" {
+                        (
+                            "Agent GUI — API 主机权限",
+                            format!(
+                                "导入的配置包含新的 API 主机：{}。请打开 设置 › 插件 › Agent GUI › 权限 查看或允许 `net:ask`，并在首次使用时为这些主机授权。",
+                                names.join("、")
+                            ),
+                        )
+                    } else {
+                        (
+                            "Agent GUI — API host permission",
+                            format!(
+                                "The imported configuration uses new API hosts: {}. Open Settings › Plugins › Agent GUI › Permissions to check `net:ask`, and approve each host when it is first used.",
+                                names.join(", ")
+                            ),
+                        )
+                    };
+                    host::notify(NotificationLevel::Warning, title, &body);
+                }
+            }
+        }
+    }
+
+    /// The notification offering the command button that asks OpenIDEA for a
+    /// single parked host request.
+    fn notify_host_permission(&self, kind: HostRequestKind, url: &str, token: &str) {
+        let status = host_permission_status(kind, url);
         let (title, body, action) =
             host_permission_notice(kind, url, self.net_ask_granted);
-        let _ = host::notify_with_actions(
+        let actions = [NotificationAction::new(action, "allow-api-host").argument(token)];
+        if let Err(error) = host::notify_with_actions(
             NotificationLevel::Warning,
             title,
             &body,
-            &[NotificationAction::new(action, "allow-api-host").argument(token)],
-        );
+            &actions,
+        ) {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot show the host-permission notification: {error}"),
+            );
+            // Without the action button the balloon cannot authorize the
+            // host; say where the clickable control is instead.
+            let hint = if detect_locale() == "zh" {
+                format!(
+                    "请在底部状态栏点击“{}”向 OpenIDEA 申请授权。",
+                    status.text
+                )
+            } else {
+                format!(
+                    "Click “{}” in the status bar to ask OpenIDEA for access.",
+                    status.text
+                )
+            };
+            host::notify(
+                NotificationLevel::Warning,
+                title,
+                &format!("{body}\n\n{hint}"),
+            );
+        }
     }
 
-    /// Runs the parked request from the notification's command. This call is
-    /// user-invoked, so `host::fetch_stream` may raise the host's `net:ask`
-    /// dialog for the API host. Without `net:ask` nothing can be asked yet:
-    /// open Settings › Plugins › Permissions for the user instead.
-    fn resume_host_request(&mut self, arg: Option<&str>) -> Result<(), Error> {
-        let Some(token) = arg.filter(|arg| !arg.is_empty()) else {
-            return Err(Error::Invalid(
-                "Open Settings › API & models in the Agent GUI panel, edit a provider and click Fetch models to allow its host."
-                    .into(),
-            ));
+    /// Handles the import-permission dialog's page: ready requests the content,
+    /// a choice is recorded and acknowledged so the page closes only after the
+    /// backend knows it, and the close event requests each selected host as a
+    /// user-invoked call, raising OpenIDEA's `net:ask` dialog as needed.
+    fn handle_auth_dialog(&mut self, event: ViewEvent) -> Result<(), Error> {
+        match event {
+            ViewEvent::Message(text) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                    return Ok(());
+                };
+                match msg.get("op").and_then(Value::as_str) {
+                    Some("auth-dialog-ready") => self.post_auth_dialog_content(),
+                    Some("auth-dialog-choice") => {
+                        let allow = msg
+                            .get("allow")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let hosts = msg
+                            .get("hosts")
+                            .and_then(Value::as_array)
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        if let Some(dialog) = self.auth_dialog.as_mut() {
+                            dialog.choice = Some(AuthDialogChoice { allow, hosts });
+                        }
+                        let _ = host::post_view_message(
+                            AUTH_DIALOG,
+                            &json!({ "op": "auth-dialog-ack" }).to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            ViewEvent::Other { kind, .. } if kind == "closed" => {
+                let Some(dialog) = self.auth_dialog.take() else {
+                    return Ok(());
+                };
+                let Some(choice) = dialog.choice else {
+                    // Dismissed with the window close button or Escape: no
+                    // permission request is made.
+                    return Ok(());
+                };
+                if let Some(token) = dialog.resume_token.as_deref() {
+                    // Re-authorizing one parked request from Settings ›
+                    // Permissions. Cancel drops it; Allow retries the request
+                    // inside this user-invoked `closed` event so OpenIDEA can
+                    // raise its own `net:ask` dialog (or opens the permissions
+                    // page when `net:ask` is not granted).
+                    if !choice.allow {
+                        self.cancel_host_request(token);
+                        if self.project.is_some() {
+                            self.snapshot(json!({}));
+                        }
+                        return Ok(());
+                    }
+                    if let Err(error) =
+                        self.resume_host_request(Some(token), dialog.from_permissions)
+                    {
+                        host::log(
+                            LogLevel::Warn,
+                            &format!(
+                                "agent-gui: cannot resume the host permission request: {error}"
+                            ),
+                        );
+                        self.send_to_page(&json!({
+                            "op": "toast",
+                            "level": "warning",
+                            "text": error.to_string(),
+                        }));
+                    }
+                    return Ok(());
+                }
+                if !choice.allow {
+                    return Ok(());
+                }
+                if !self.net_ask_granted {
+                    let _ = host::open_permissions();
+                    return Ok(());
+                }
+                self.request_import_host_permissions(&dialog.hosts, &choice.hosts);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Raises OpenIDEA's `net:ask` dialog for each selected host, in list
+    /// order. A `HEAD` request to the host's base URL only exists to run the
+    /// host's permission gate; its response is closed and ignored. After a
+    /// refusal the remaining hosts would be silently throttled by the host,
+    /// so the loop stops there.
+    fn request_import_host_permissions(
+        &mut self,
+        hosts: &[HostAccessRequest],
+        selected: &[String],
+    ) {
+        if selected.is_empty() {
+            return;
+        }
+        let mut requested = 0usize;
+        let mut denied = false;
+        for entry in hosts {
+            if !selected.iter().any(|host| host == &entry.host) {
+                continue;
+            }
+            let request = HttpRequest {
+                method: "HEAD".into(),
+                url: host_permission_probe_url(entry),
+                headers: Vec::new(),
+                body: None,
+                timeout_ms: Some(300),
+            };
+            match host::fetch_stream(&request) {
+                Ok(stream) => {
+                    stream.close();
+                    requested += 1;
+                }
+                Err(Error::Denied(_)) => {
+                    denied = true;
+                    break;
+                }
+                Err(Error::Invalid(_)) => {
+                    // The URL was rejected before the permission gate ran, so
+                    // this host was not requested and must not be counted.
+                }
+                Err(_) => requested += 1,
+            }
+        }
+        let zh = detect_locale() == "zh";
+        let (level, text) = if denied {
+            (
+                "warning",
+                if zh {
+                    format!(
+                        "已提交 {requested} 个 API 主机的访问权限申请；其余主机的申请已取消，可再次导入或在首次使用时重新申请。"
+                    )
+                } else {
+                    format!(
+                        "Requested access for {requested} API host(s). Remaining hosts were skipped after access was declined; import again or request them when first used."
+                    )
+                },
+            )
+        } else {
+            (
+                "info",
+                if zh {
+                    format!("已提交 {requested} 个 API 主机的访问权限申请。")
+                } else {
+                    format!("Requested access for {requested} API host(s).")
+                },
+            )
         };
-        let Some(pending) = self.pending_host_request.remove(token) else {
+        self.send_to_page(&json!({ "op": "toast", "level": level, "text": text }));
+    }
+
+    /// Drops a parked host request the user cancelled in Settings › Permissions
+    /// or in the permission dialog, telling an open provider form its fetch
+    /// will not continue.
+    fn cancel_host_request(&mut self, token: &str) {
+        let removed = self.pending_host_request.remove(token);
+        self.pending_host_order.retain(|entry| entry != token);
+        if self.pending_host_request.is_empty() {
+            self.clear_host_request_status();
+        } else {
+            self.refresh_host_request_status();
+        }
+        if let Some(pending) = removed {
+            for job in &pending.jobs {
+                if let PendingHostJob::Models { id, request_id, url, .. } = job {
+                    self.send_to_page(&json!({
+                        "op": "models-fetched",
+                        "id": id,
+                        "requestId": request_id,
+                        "permissionDenied": true,
+                        "url": url,
+                        "error": host_denied_message(url),
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Clears the pending-request status item and view badge once no parked
+    /// request is left.
+    fn clear_host_request_status(&self) {
+        let _ = host::remove_window_status_item(HOST_REQUEST_STATUS_ID);
+        let _ = host::set_view_badge(VIEW, None);
+    }
+
+    /// Points the status item at the newest parked request (when several
+    /// requests are waiting, its tooltip should name the one a click takes).
+    fn refresh_host_request_status(&self) {
+        let latest = self
+            .pending_host_order
+            .iter()
+            .rev()
+            .find_map(|token| self.pending_host_request.get(token));
+        let Some(pending) = latest else {
+            self.clear_host_request_status();
+            return;
+        };
+        let kind = pending.request_kind();
+        let url = pending.url.as_str();
+        if let Err(error) =
+            host::set_window_status_item(HOST_REQUEST_STATUS_ID, &host_permission_status(kind, url))
+        {
+            host::log(
+                LogLevel::Warn,
+                &format!("agent-gui: cannot update the host-permission status item: {error}"),
+            );
+        }
+        let _ = host::set_view_badge(VIEW, Some("!"));
+    }
+
+    /// Runs the parked request from the notification or status bar command.
+    /// This call is user-invoked, so `host::fetch_stream` may raise the host's
+    /// `net:ask` dialog for the API host. Without `net:ask` nothing can be
+    /// asked yet: open Settings › Plugins › Permissions for the user instead.
+    /// Without an argument the newest parked request is used (the status bar
+    /// item and the command palette click carry no token). All requests parked
+    /// for the same host resume together.
+    fn resume_host_request(
+        &mut self,
+        arg: Option<&str>,
+        from_permissions: bool,
+    ) -> Result<(), Error> {
+        let result = self.resume_host_request_inner(arg, from_permissions);
+        if self.project.is_some() {
+            self.snapshot(json!({}));
+        }
+        result
+    }
+
+    fn resume_host_request_inner(
+        &mut self,
+        arg: Option<&str>,
+        from_permissions: bool,
+    ) -> Result<(), Error> {
+        let token = match arg.map(str::trim).filter(|arg| !arg.is_empty()) {
+            Some(token) => token.to_owned(),
+            None => self
+                .pending_host_order
+                .iter()
+                .rev()
+                .find(|token| self.pending_host_request.contains_key(*token))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Invalid(
+                        "There is no pending API host request. Open Settings › API & models in the Agent GUI panel, edit a provider and click Fetch models to start one."
+                            .into(),
+                    )
+                })?,
+        };
+        let Some(pending) = self.pending_host_request.remove(&token) else {
             return Err(Error::NotFound(
                 "that network permission request has expired; start the action again"
                     .into(),
             ));
         };
-        self.pending_host_order.retain(|entry| entry != token);
+        self.pending_host_order.retain(|entry| entry != &token);
+        if self.pending_host_request.is_empty() {
+            self.clear_host_request_status();
+        } else {
+            self.refresh_host_request_status();
+        }
         if !self.net_ask_granted {
             let _ = host::open_permissions();
-            if let PendingHostRequest::Models { id, request_id, url, .. } = pending {
-                self.send_to_page(&json!({
-                    "op": "models-fetched",
-                    "id": id,
-                    "requestId": request_id,
-                    "error": net_ask_missing_message(&url),
-                }));
-            }
-            return Ok(());
-        }
-        match pending {
-            PendingHostRequest::Models { id, request_id, url, api_format, api_key } => {
-                if self.model_fetch.is_some() {
+            let resumed = if from_permissions { json!(true) } else { Value::Null };
+            for job in &pending.jobs {
+                if let PendingHostJob::Models { id, request_id, url, .. } = job {
                     self.send_to_page(&json!({
                         "op": "models-fetched",
                         "id": id,
                         "requestId": request_id,
-                        "error": "another model list is still loading",
+                        "resumed": resumed,
+                        "error": net_ask_missing_message(url),
                     }));
-                    return Ok(());
-                }
-                let request = models_request(&url, &api_format, &api_key);
-                match host::fetch_stream(&request) {
-                    Ok(stream) => {
-                        let status = stream.status();
-                        self.model_fetch = Some(ModelFetch {
-                            id,
-                            request_id,
-                            status,
-                            stream,
-                            body: Vec::new(),
-                            ticks: 0,
-                        });
-                        schedule_job();
-                        Ok(())
-                    }
-                    Err(Error::Denied(_)) => {
-                        self.send_to_page(&json!({
-                            "op": "models-fetched",
-                            "id": id,
-                            "requestId": request_id,
-                            "permissionDenied": true,
-                            "url": url,
-                            "error": host_denied_message(&url),
-                        }));
-                        Ok(())
-                    }
-                    Err(error) => {
-                        self.send_to_page(&json!({
-                            "op": "models-fetched",
-                            "id": id,
-                            "requestId": request_id,
-                            "error": error.to_string(),
-                        }));
-                        Ok(())
-                    }
                 }
             }
-            PendingHostRequest::Title { project, chat_id, expected, fallback, dialect, request, .. } => {
-                if self.title_fetch.is_some() {
-                    return Ok(());
+            return Ok(());
+        }
+        let resumed = if from_permissions { json!(true) } else { Value::Null };
+        let mut title_blocked = false;
+        for job in pending.jobs {
+            match job {
+                PendingHostJob::Models { id, request_id, url, api_format, api_key } => {
+                    if self.model_fetch.is_some() {
+                        self.send_to_page(&json!({
+                            "op": "models-fetched",
+                            "id": id,
+                            "requestId": request_id,
+                            "resumed": resumed,
+                            "error": "another model list is still loading",
+                        }));
+                        continue;
+                    }
+                    let request = models_request(&url, &api_format, &api_key);
+                    match host::fetch_stream(&request) {
+                        Ok(stream) => {
+                            let status = stream.status();
+                            self.model_fetch = Some(ModelFetch {
+                                id,
+                                request_id,
+                                status,
+                                stream,
+                                body: Vec::new(),
+                                ticks: 0,
+                                notify: from_permissions,
+                            });
+                            schedule_job();
+                        }
+                        Err(Error::Denied(_)) => {
+                            self.send_to_page(&json!({
+                                "op": "models-fetched",
+                                "id": id,
+                                "requestId": request_id,
+                                "permissionDenied": true,
+                                "resumed": resumed,
+                                "url": url,
+                                "error": host_denied_message(&url),
+                            }));
+                        }
+                        Err(error) => {
+                            self.send_to_page(&json!({
+                                "op": "models-fetched",
+                                "id": id,
+                                "requestId": request_id,
+                                "resumed": resumed,
+                                "error": error.to_string(),
+                            }));
+                        }
+                    }
                 }
-                match host::fetch_stream(&request) {
-                    Ok(stream) => {
-                        let status = stream.status();
-                        self.title_fetch = Some(TitleFetch {
+                PendingHostJob::Title { project, chat_id, expected, fallback, dialect, request } => {
+                    if title_blocked {
+                        continue;
+                    }
+                    if self.title_fetch.is_some() || !self.deferred_title_jobs.is_empty() {
+                        self.deferred_title_jobs.push_back(PendingHostJob::Title {
                             project,
                             chat_id,
                             expected,
                             fallback,
                             dialect,
-                            status,
-                            stream,
-                            body: Vec::new(),
-                            ticks: 0,
+                            request,
                         });
-                        schedule_job();
+                        continue;
                     }
-                    // The user refused the host (or the prompt could not be
-                    // shown): the deterministic fallback title already stays.
-                    Err(_) => {}
+                    if !self.start_title_job(project, chat_id, expected, fallback, dialect, request) {
+                        // Same host: a failed request means the remaining
+                        // requested titles on it would fail the same way; the
+                        // deterministic fallbacks stay.
+                        title_blocked = true;
+                    }
                 }
-                Ok(())
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts one parked title request. Returns `false` when the host refused
+    /// it or the request could not be opened; the fallback title stays.
+    fn start_title_job(
+        &mut self,
+        project: String,
+        chat_id: String,
+        expected: String,
+        fallback: String,
+        dialect: String,
+        request: HttpRequest,
+    ) -> bool {
+        match host::fetch_stream(&request) {
+            Ok(stream) => {
+                let status = stream.status();
+                self.title_fetch = Some(TitleFetch {
+                    project,
+                    chat_id,
+                    expected,
+                    fallback,
+                    dialect,
+                    status,
+                    stream,
+                    body: Vec::new(),
+                    ticks: 0,
+                });
+                schedule_job();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Starts the next deferred title request, if the single title-fetch slot
+    /// is free. A failed attempt moves on to the next queued request.
+    fn start_next_deferred_title_job(&mut self) {
+        if self.title_fetch.is_some() {
+            return;
+        }
+        while let Some(job) = self.deferred_title_jobs.pop_front() {
+            if let PendingHostJob::Title { project, chat_id, expected, fallback, dialect, request } =
+                job
+                && self.start_title_job(project, chat_id, expected, fallback, dialect, request)
+            {
+                return;
             }
         }
     }
@@ -4258,11 +5214,13 @@ impl AgentGui {
             Err(error) => {
                 let id = fetch.id.clone();
                 let request_id = fetch.request_id.clone();
+                let resumed = if fetch.notify { json!(true) } else { Value::Null };
                 self.model_fetch = None;
                 self.send_to_page(&json!({
                     "op": "models-fetched",
                     "id": id,
                     "requestId": request_id,
+                    "resumed": resumed,
                     "error": error.to_string(),
                 }));
                 return;
@@ -4273,12 +5231,14 @@ impl AgentGui {
             return;
         }
         let fetch = self.model_fetch.take().expect("fetch just checked");
+        let resumed = if fetch.notify { json!(true) } else { Value::Null };
         let body = String::from_utf8_lossy(&fetch.body);
         if !(200..300).contains(&fetch.status) {
             self.send_to_page(&json!({
                 "op": "models-fetched",
                 "id": fetch.id,
                 "requestId": fetch.request_id,
+                "resumed": resumed,
                 "error": format!(
                     "HTTP {}: {}",
                     fetch.status,
@@ -4299,6 +5259,7 @@ impl AgentGui {
                     "op": "models-fetched",
                     "id": fetch.id,
                     "requestId": fetch.request_id,
+                    "resumed": resumed,
                     "models": merged,
                     "error": null,
                 }));
@@ -4308,6 +5269,7 @@ impl AgentGui {
                     "op": "models-fetched",
                     "id": fetch.id,
                     "requestId": fetch.request_id,
+                    "resumed": resumed,
                     "error": error,
                 }));
             }
@@ -4567,7 +5529,7 @@ impl AgentGui {
                 // notification's command, and let the CLI title fallback run
                 // meanwhile (the generated title only replaces the fallback
                 // while the chat still carries it).
-                let token = self.queue_host_request(PendingHostRequest::Title {
+                let (token, created) = self.queue_host_request(PendingHostJob::Title {
                     project: project.to_owned(),
                     chat_id: chat_id.to_owned(),
                     expected: expected.to_owned(),
@@ -4575,9 +5537,16 @@ impl AgentGui {
                     dialect: route.dialect.clone(),
                     request,
                 });
-                self.show_host_permission_notice(HostRequestKind::Title, &url, &token);
+                if created {
+                    self.show_host_permission_notice(HostRequestKind::Title, &url, &token);
+                } else {
+                    self.refresh_host_request_status();
+                }
                 return false;
             }
+            // A failure other than a permission denial passed the gate: the
+            // connection failed rather than the permission request, so keep
+            // the deterministic fallback title.
             Err(_) => return false,
         };
         let status = stream.status();
@@ -4634,6 +5603,7 @@ impl AgentGui {
         if !title.is_empty() {
             self.apply_generated_title(&fetch.project, &fetch.chat_id, &fetch.expected, &title);
         }
+        self.start_next_deferred_title_job();
     }
 
     /// Runs the turn's agent CLI once to write the conversation title when the
@@ -5071,13 +6041,26 @@ impl AgentGui {
     /// and two builds would write the same checkout. Version listings and
     /// probes are separate queues, so they never wait on an install and an
     /// install never waits on them.
+    /// Reports a job refusal to the page as a finished job, so the page's
+    /// optimistic spinner is cleared immediately instead of waiting for its
+    /// safety timeout.
+    fn reject_job(&self, agent: &str, kind: &str, detail: &str) {
+        self.send_to_page(&json!({
+            "op": "job",
+            "agent": agent,
+            "kind": kind,
+            "status": "error",
+            "line": detail,
+        }));
+    }
+
     fn start_job(&mut self, agent_id: &str, kind: &str, version: &str) {
-        if self.job.is_some() {
-            self.send_to_page(&json!({ "op": "toast", "level": "warning", "text": t_job("busy") }));
+        if self.job.is_some() || self.job_prep.is_some() {
+            self.reject_job(agent_id, kind, t_job("busy"));
             return;
         }
         let Some(agent) = agents::spec(agent_id) else {
-            self.send_to_page(&json!({ "op": "toast", "level": "error", "text": format!("unknown agent {agent_id}") }));
+            self.reject_job(agent_id, kind, &format!("unknown agent {agent_id}"));
             return;
         };
         // Updating means "move to the chosen version": the pick is compared
@@ -5092,11 +6075,7 @@ impl AgentGui {
         }
         let version = version.trim().to_owned();
         if !version.is_empty() && !install::is_safe_version(&version) {
-            self.send_to_page(&json!({
-                "op": "toast",
-                "level": "error",
-                "text": format!("invalid version {version:?}"),
-            }));
+            self.reject_job(agent.id, kind, &format!("invalid version {version:?}"));
             return;
         }
         if matches!(kind, "update" | "downgrade") && !version.is_empty() {
@@ -5110,11 +6089,7 @@ impl AgentGui {
             if let (Some(current), Some(chosen)) = (current, chosen) {
                 match install::compare_versions(&chosen, &current) {
                     std::cmp::Ordering::Equal => {
-                        self.send_to_page(&json!({
-                            "op": "toast",
-                            "level": "info",
-                            "text": t_job("same-version"),
-                        }));
+                        self.reject_job(agent.id, kind, t_job("same-version"));
                         return;
                     }
                     std::cmp::Ordering::Greater => kind = "update",
@@ -5123,16 +6098,33 @@ impl AgentGui {
             }
         }
         let Some(package) = install::package(agent) else {
-            self.send_to_page(
-                &json!({ "op": "toast", "level": "error", "text": t_job("no-package") }),
-            );
+            self.reject_job(agent.id, kind, t_job("no-package"));
             return;
         };
+        // Inspect the detected installation before touching it. An agent that
+        // is on PATH but whose npm package is not in any npm global root we can
+        // find (an official build, another package manager, or a different
+        // Node/nvm global directory) cannot be updated or removed by the
+        // default npm: resolve the owning prefix asynchronously (so the actor
+        // keeps serving streams/timers), then target it or explain why not.
+        let detected_probe = self
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == agent.id));
+        let detected_program = detected_probe
+            .and_then(|d| d.program.clone())
+            .unwrap_or_else(|| agent.program.to_owned());
+        let detected_installed = detected_probe
+            .is_some_and(|d| d.installed == Some(true) || d.denied.is_some());
+        let npm_prep = (detected_installed
+            && matches!(kind, "uninstall" | "update" | "downgrade"))
+            .then(|| (detected_program, package.to_owned()));
         let steps = install::npm_steps(kind, package, &version);
-        self.begin_job(agent.id, kind, steps, false, version);
+        self.begin_job(agent.id, kind, steps, false, version, npm_prep);
     }
 
-    /// Queues a fresh job and starts its first step.
+    /// Queues a fresh job and starts its first step (or its async npm-prefix
+    /// lookup when `npm_prep` names one).
     fn begin_job(
         &mut self,
         agent: &'static str,
@@ -5140,6 +6132,7 @@ impl AgentGui {
         steps: Vec<install::Step>,
         resolving: bool,
         version: String,
+        npm_prep: Option<(String, String)>,
     ) {
         let job = install::InstallJob::new(
             new_id("job"),
@@ -5150,6 +6143,7 @@ impl AgentGui {
             version,
         );
         let id = job.id.clone();
+        let checking = npm_prep.is_some();
         self.job = Some(job);
         self.send_to_page(&json!({
             "op": "job",
@@ -5157,9 +6151,236 @@ impl AgentGui {
             "agent": agent,
             "kind": kind,
             "status": "running",
-            "line": t_job("starting"),
+            "line": t_job(if checking { "checking-npm" } else { "starting" }),
         }));
-        self.spawn_job_step();
+        if let Some((program, package)) = npm_prep {
+            self.start_npm_prep(program, package);
+        } else {
+            self.spawn_job_step();
+        }
+    }
+
+    /// Starts the asynchronous npm-prefix lookup for the current job.
+    fn start_npm_prep(&mut self, program: String, package: String) {
+        let platform = shell::platform(self.project.as_deref());
+        self.job_prep = Some(NpmPrep {
+            program,
+            package,
+            platform,
+            stage: NpmPrepStage::Default,
+            prefixes: std::collections::VecDeque::new(),
+            current_prefix: None,
+            child: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            ticks: 0,
+            saw_unknown: false,
+        });
+        self.launch_npm_prep_stage();
+    }
+
+    /// Starts the child process for the current prep stage, or finishes the
+    /// lookup as `Unknown` when the shell refuses to start it.
+    fn launch_npm_prep_stage(&mut self) {
+        let Some(prep) = self.job_prep.as_ref() else {
+            return;
+        };
+        let target = match prep.stage {
+            NpmPrepStage::Default => {
+                Command::new("npm").args(npm_ls_args(None))
+            }
+            NpmPrepStage::Locate => shell::locate_command(prep.platform, &prep.program),
+            NpmPrepStage::Prefix => {
+                let prefix = prep.current_prefix.clone().unwrap_or_default();
+                Command::new("npm").args(npm_ls_args(Some(&prefix)))
+            }
+        };
+        match shell::start(prep.platform, &target, None) {
+            Ok(child) => {
+                if let Some(prep) = self.job_prep.as_mut() {
+                    prep.child = Some(child);
+                    prep.stdout.clear();
+                    prep.stderr.clear();
+                    prep.ticks = 0;
+                }
+                schedule_job();
+            }
+            Err(error) => {
+                host::log(
+                    LogLevel::Warn,
+                    &format!("agent-gui: cannot look up the npm prefix: {error}"),
+                );
+                self.finish_npm_prep(NpmLocation::Unknown);
+            }
+        }
+    }
+
+    /// Advances the npm-prefix resolution in flight, if any. Runs on the job
+    /// timer so every lookup child is polled without blocking a message/event.
+    fn pump_job_prep(&mut self) {
+        let Some(mut prep) = self.job_prep.take() else {
+            return;
+        };
+        let mut ended = false;
+        let mut out = String::new();
+        let mut err = String::new();
+        if let Some(child) = prep.child.as_ref() {
+            prep.ticks = prep.ticks.saturating_add(1);
+            let mut chunks = 0u8;
+            loop {
+                match child.poll(32 << 10) {
+                    Ok(chunk) => {
+                        out.push_str(&chunk.stdout);
+                        err.push_str(&chunk.stderr);
+                        if chunk.status.is_some() {
+                            ended = true;
+                            break;
+                        }
+                        if chunk.stdout.is_empty() && chunk.stderr.is_empty() {
+                            break;
+                        }
+                        chunks += 1;
+                        if chunks >= 8 {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        err.push_str(&error.to_string());
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            if !ended && prep.ticks > PREP_TIMEOUT_TICKS {
+                let _ = child.kill();
+                ended = true;
+            }
+        } else {
+            ended = true;
+        }
+        prep.stdout.push_str(&out);
+        prep.stderr.push_str(&err);
+        if !ended {
+            self.job_prep = Some(prep);
+            schedule_job();
+            return;
+        }
+        prep.child = None;
+
+        let next_location = match prep.stage {
+            NpmPrepStage::Default => {
+                // Parse the listing even on a non-zero exit: npm ls exits 1 for
+                // an unrelated tree problem while still printing the packages.
+                match npm_list_json_package(&prep.stdout, &prep.package) {
+                    Some(true) => Some(NpmLocation::Default),
+                    Some(false) => None,
+                    None => {
+                        prep.saw_unknown = true;
+                        None
+                    }
+                }
+            }
+            NpmPrepStage::Locate => {
+                let paths = shell::parse_located_paths(&prep.stdout);
+                let prefixes = npm_prefix_candidates(&paths, prep.platform);
+                if prefixes.is_empty() {
+                    if prep.saw_unknown {
+                        Some(NpmLocation::Unknown)
+                    } else {
+                        Some(NpmLocation::Missing)
+                    }
+                } else {
+                    prep.prefixes = prefixes.into();
+                    prep.current_prefix = prep.prefixes.pop_front();
+                    prep.stage = NpmPrepStage::Prefix;
+                    prep.stdout.clear();
+                    prep.stderr.clear();
+                    prep.ticks = 0;
+                    prep.child = None;
+                    self.job_prep = Some(prep);
+                    self.launch_npm_prep_stage();
+                    return;
+                }
+            }
+            NpmPrepStage::Prefix => {
+                let current = prep.current_prefix.clone().unwrap_or_default();
+                match npm_list_json_package(&prep.stdout, &prep.package) {
+                    Some(true) => Some(NpmLocation::Prefix(current)),
+                    Some(false) => None,
+                    None => {
+                        prep.saw_unknown = true;
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(location) = next_location {
+            self.finish_npm_prep(location);
+            return;
+        }
+
+        // This stage did not settle the prefix. Move on to the next stage or
+        // prefix, or settle as Missing/Unknown at the end of the chain.
+        if prep.stage == NpmPrepStage::Default {
+            prep.stage = NpmPrepStage::Locate;
+            prep.stdout.clear();
+            prep.stderr.clear();
+            prep.ticks = 0;
+            self.job_prep = Some(prep);
+            self.launch_npm_prep_stage();
+            return;
+        }
+        if prep.stage == NpmPrepStage::Prefix {
+            if let Some(prefix) = prep.prefixes.pop_front() {
+                prep.current_prefix = Some(prefix);
+                prep.stdout.clear();
+                prep.stderr.clear();
+                prep.ticks = 0;
+                self.job_prep = Some(prep);
+                self.launch_npm_prep_stage();
+                return;
+            }
+        }
+        let location = if prep.saw_unknown {
+            NpmLocation::Unknown
+        } else {
+            NpmLocation::Missing
+        };
+        self.finish_npm_prep(location);
+    }
+
+    /// Applies the resolved npm prefix to the current job and starts its first
+    /// step, or reports a package that no npm prefix on PATH owns.
+    fn finish_npm_prep(&mut self, location: NpmLocation) {
+        let prep = self.job_prep.take();
+        let (program, package) = prep
+            .as_ref()
+            .map(|prep| (prep.program.as_str(), prep.package.as_str()))
+            .unwrap_or(("", ""));
+        match location {
+            NpmLocation::Prefix(prefix) => {
+                if let Some(job) = self.job.as_mut() {
+                    job.npm_prefix = Some(prefix);
+                }
+                self.spawn_job_step();
+            }
+            NpmLocation::Default | NpmLocation::Unknown => {
+                if let Some(job) = self.job.as_mut() {
+                    job.npm_prefix = None;
+                }
+                self.spawn_job_step();
+            }
+            NpmLocation::Missing => {
+                let Some(job) = self.job.as_ref() else { return };
+                let agent = job.agent;
+                let kind = job.kind.clone();
+                let label = agents::spec(agent).map(|spec| spec.label).unwrap_or(agent);
+                let detail = npm_prefix_missing_message(label, program, package);
+                self.job_prep = None;
+                self.fail_job(agent, &kind, &detail);
+            }
+        }
     }
 
     /// Starts the job's current step, reporting the step label first.
@@ -5184,9 +6405,15 @@ impl AgentGui {
     }
 
     /// Starts one step's child and arms the job's poll timer.
-    fn run_job_step(&mut self, label: String, program: &str, args: Vec<String>) {
+    fn run_job_step(&mut self, label: String, program: &str, mut args: Vec<String>) {
         let Some(job) = self.job.as_ref() else { return };
         let identity = (job.id.clone(), job.agent, job.kind.clone());
+        if program == "npm"
+            && let Some(prefix) = job.npm_prefix.as_ref()
+            && !args.iter().any(|arg| arg.starts_with("--prefix"))
+        {
+            args.push(format!("--prefix={prefix}"));
+        }
         self.send_to_page(&json!({
             "op": "job",
             "id": identity.0,
@@ -5238,6 +6465,7 @@ impl AgentGui {
     /// Reports a failed job and clears it.
     fn fail_job(&mut self, agent: &str, kind: &str, detail: &str) {
         self.job = None;
+        self.job_prep = None;
         self.send_to_page(&json!({
             "op": "job",
             "agent": agent,
@@ -5255,6 +6483,14 @@ impl AgentGui {
     /// progress leaves a partial checkout behind; the next install of that
     /// version removes it first.
     fn cancel_job(&mut self) {
+        if self.job.is_none() && self.job_prep.is_none() {
+            return;
+        }
+        if let Some(prep) = self.job_prep.take()
+            && let Some(child) = prep.child.as_ref()
+        {
+            let _ = child.kill();
+        }
         let Some(job) = self.job.as_mut() else { return };
         if let Some(child) = &job.child {
             let _ = child.kill();
@@ -5276,6 +6512,10 @@ impl AgentGui {
     /// One wake of the install job: drain the current step, then move on,
     /// stop with its error, or report the job done.
     fn pump_job(&mut self) {
+        if self.job_prep.is_some() {
+            self.pump_job_prep();
+            return;
+        }
         let mut fresh: Vec<String> = Vec::new();
         let mut step_done = false;
         {
@@ -5602,29 +6842,102 @@ impl AgentGui {
         step.registry_retry.clone()
     }
 
-    /// The last step succeeded: record the result and tell the page.
+    /// The last step succeeded: verify the result, record it and tell the page.
     fn complete_job(&mut self) {
+        self.job_prep = None;
         let Some(job) = self.job.take() else { return };
-        // The launcher was checked (and retried upstream if needed) before this;
-        // reaching here means it answers `--version`.
-        self.send_to_page(&json!({
-            "op": "job",
-            "agent": job.agent,
-            "kind": job.kind,
-            "status": "done",
-            "line": "",
-        }));
-        // The install changed this agent's version: probe it now, before the
-        // snapshot, so the list moves it out of "not installed" in the same
-        // update. A launcher the host has not approved yet triggers the
-        // host's confirmation prompt here, and succeeds once the user allows it.
-        // The published list is unchanged, so it stays cached.
+        // The launcher was checked (and retried upstream if needed) before
+        // this; now probe once more so the result reflects what is actually on
+        // PATH. A successful npm command that changed nothing (for example
+        // when another `zcode` installed from another package or manager
+        // shadows the npm package) is reported as an error instead of a
+        // misleading "Done".
         self.ensure_detection();
         self.probe_agent(job.agent);
+        if let Some(detail) = self.job_completion_problem(&job) {
+            self.send_to_page(&json!({
+                "op": "job",
+                "agent": job.agent,
+                "kind": job.kind,
+                "status": "error",
+                "line": detail,
+            }));
+        } else {
+            self.send_to_page(&json!({
+                "op": "job",
+                "agent": job.agent,
+                "kind": job.kind,
+                "status": "done",
+                "line": "",
+            }));
+        }
         if !self.version_queue.is_empty() {
             schedule_version_fetch();
         }
         self.snapshot(json!({}));
+    }
+
+    /// Whether a job reported as successful actually took effect. Uninstall
+    /// must leave no launcher behind; an install/update pinned to a version
+    /// must make the detected launcher report that version.
+    fn job_completion_problem(&self, job: &install::InstallJob) -> Option<String> {
+        let entry = self
+            .detected
+            .as_ref()?
+            .iter()
+            .find(|d| d.id == job.agent)?;
+        let spec = agents::spec(job.agent)?;
+        let package = install::package(spec).unwrap_or("");
+        let zh = detect_locale() == "zh";
+        if job.kind == "uninstall" {
+            if entry.installed == Some(true) || entry.denied.is_some() {
+                let version = entry
+                    .version
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .map(|text| {
+                        if zh {
+                            format!("（版本 {text}）")
+                        } else {
+                            format!(" (version {text})")
+                        }
+                    })
+                    .unwrap_or_default();
+                return Some(if zh {
+                    format!(
+                        "npm 包 `{package}` 已卸载，但 PATH 上仍存在 `{}`{version}。可能是另一处安装优先生效；请用安装它的工具移除。",
+                        spec.program
+                    )
+                } else {
+                    format!(
+                        "The npm package `{package}` was removed, but `{}` is still present{version}. Another installation on PATH is probably taking precedence; remove it with the tool that installed it.",
+                        spec.program
+                    )
+                });
+            }
+            return None;
+        }
+        // A host refusal (the approved executable changed or was replaced) is
+        // shown on the card as "needs approval"; it is not a failed job.
+        if entry.denied.is_some() || entry.installed != Some(true) {
+            return None;
+        }
+        let target = install::version_core(&job.version)?;
+        let actual = entry.version.as_deref().and_then(install::version_core)?;
+        if install::compare_versions(&actual, &target) == std::cmp::Ordering::Equal {
+            return None;
+        }
+        Some(if zh {
+            format!(
+                "已安装 npm 包 `{package}@{}`，但 PATH 上的 `{}` 仍报告版本 {actual}。可能是另一处安装优先生效，更新尚未生效；请移除该安装或调整 PATH。",
+                job.version, spec.program
+            )
+        } else {
+            format!(
+                "The npm package `{package}@{}` was installed, but `{}` on PATH still reports {actual}. Another installation is taking precedence, so the update has not taken effect; remove it or adjust PATH.",
+                job.version, spec.program
+            )
+        })
     }
 
     /// Re-probes the installed agents. Only a button click reaches this; the
@@ -5655,6 +6968,11 @@ impl AgentGui {
         let Some(agent) = agents::spec(id) else { return };
         self.ensure_detection();
         self.probe_queue.retain(|queued| *queued != agent.id);
+        if let Some(task) = self.probes.remove(agent.id) {
+            if let Some(child) = task.child.as_ref() {
+                let _ = child.kill();
+            }
+        }
         // An explicit re-approval is not held back by a running turn or an
         // install: waiting for every chat to finish made the click look dead.
         self.probe_agent(agent.id);
@@ -5664,11 +6982,20 @@ impl AgentGui {
             .and_then(|list| list.iter().find(|d| d.id == agent.id))
             .is_some_and(|d| d.denied.is_some());
         if still_denied {
+            let untrusted = self
+                .detected
+                .as_ref()
+                .and_then(|list| list.iter().find(|d| d.id == agent.id))
+                .is_some_and(|d| d.project_untrusted);
             // The user may confirm the executable on the Settings page that
             // opens; when they return, the next silent probe must re-check
             // this agent (denied agents are otherwise skipped).
             self.recheck_denied = Some(agent.id);
-            let _ = host::open_permissions();
+            // A Restricted Mode project refuses every process before the
+            // permission gate: opening Permissions would only mislead.
+            if !untrusted {
+                let _ = host::open_permissions();
+            }
         }
     }
 
@@ -5704,7 +7031,7 @@ impl AgentGui {
             self.recheck_denied = None;
         }
         for id in stale {
-            if !self.probe_queue.contains(&id) {
+            if !self.probe_queue.contains(&id) && !self.probes.contains_key(id) {
                 self.probe_queue.push_back(id);
             }
         }
@@ -5983,16 +7310,23 @@ impl AgentGui {
             }),
             "import-config" => self.ensure_project(ctx).map(|_| {
                 let data = msg.get("data").and_then(Value::as_str).unwrap_or_default();
+                let old_hosts = provider_network_hosts(&store::load_providers());
                 match store::import_config_text(data) {
                     Ok(result) => {
+                        let providers = store::load_providers();
+                        let new_hosts = if result.providers > 0 {
+                            new_import_hosts(&old_hosts, &providers)
+                        } else {
+                            Vec::new()
+                        };
                         // A provider the old configuration selected may not
                         // exist anymore: drop that pick for the open project so
                         // the agent falls back cleanly instead of holding a
                         // dangling id. Other projects settle the same way when
                         // they are next opened.
-                        let known: std::collections::HashSet<String> = store::load_providers()
-                            .into_iter()
-                            .map(|provider| provider.id)
+                        let known: std::collections::HashSet<String> = providers
+                            .iter()
+                            .map(|provider| provider.id.clone())
                             .collect();
                         if let Some(project) = self.project.clone() {
                             if let Some(state) = self.states.get_mut(&project) {
@@ -6001,12 +7335,18 @@ impl AgentGui {
                             self.save_state(&project);
                             self.snapshot(json!({}));
                         }
+                        let host_names: Vec<String> =
+                            new_hosts.iter().map(|entry| entry.host.clone()).collect();
                         self.send_to_page(&json!({
                             "op": "config-imported",
                             "providers": result.providers,
                             "models": result.models,
                             "commit": result.commit,
+                            "networkHosts": host_names,
                         }));
+                        if !new_hosts.is_empty() {
+                            self.open_import_host_dialog(new_hosts);
+                        }
                     }
                     Err(error) => {
                         self.send_to_page(&json!({
@@ -6240,7 +7580,11 @@ impl Plugin for AgentGui {
             // The notification action for a network request whose API host
             // needs approval (the page's message cannot ask for it).
             "allow-api-host" => {
-                self.resume_host_request(arg)?;
+                self.resume_host_request(arg, false)?;
+                Ok(None)
+            }
+            "open-permissions" => {
+                host::open_permissions()?;
                 Ok(None)
             }
             _ => Err(Error::NotFound(format!("command {id}"))),
@@ -6291,6 +7635,9 @@ impl Views for AgentGui {
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view == AUTH_DIALOG {
+            return self.handle_auth_dialog(event);
+        }
         if view != VIEW {
             return Err(Error::NotFound(view.into()));
         }
@@ -6492,6 +7839,14 @@ fn verify_launcher(agent: &agents::AgentSpec, platform: shell::Platform) -> Resu
     let mut failure: Option<LauncherFailure> = None;
     for program in names {
         match shell::run_process(platform, program, &args, None) {
+            // Restricted Mode refuses every process at the host gate: no grant
+            // or reinstall fixes it, and retrying upstream is meaningless.
+            Err(error) if untrusted_project_denial(&error) => {
+                failure.get_or_insert_with(|| {
+                    LauncherFailure::refused(untrusted_project_message())
+                });
+                continue;
+            }
             // The host refused to start it. Two different causes share this
             // shape, and neither means "not usable": the grant was never given,
             // or it was given while the program was still absent (a plugin
@@ -6532,6 +7887,115 @@ fn verify_launcher(agent: &agents::AgentSpec, platform: shell::Platform) -> Resu
     Err(failure.unwrap_or_else(|| {
         LauncherFailure::broken(format!("`{}` was installed but is not usable.", agent.program))
     }))
+}
+
+impl ProbeTask {
+    /// Starts the next launcher candidate (or the `--help` run) as a child
+    /// process. Returns `true` when a process was started, `false` when no
+    /// candidate could be started (a refusal may have been recorded in
+    /// `denied`).
+    fn launch_next(&mut self, agent: &agents::AgentSpec) -> bool {
+        let args: Vec<String> = match self.phase {
+            ProbePhase::Version => agent
+                .version_args
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect(),
+            ProbePhase::Help => vec!["--help".to_owned()],
+        };
+        while self.next_candidate < self.candidates.len() {
+            let program = self.candidates[self.next_candidate].clone();
+            self.next_candidate += 1;
+            let command = Command::new(&program).args(args.clone());
+            match shell::start(self.platform, &command, None) {
+                Ok(child) => {
+                    self.child = Some(child);
+                    self.program = Some(program);
+                    self.stdout.clear();
+                    self.stderr.clear();
+                    self.ticks = 0;
+                    return true;
+                }
+                Err(error) => {
+                    if note_probe_refusal(
+                        agent,
+                        self.platform,
+                        &program,
+                        &error,
+                        &mut self.denied,
+                        &mut self.denied_capability,
+                        &mut self.project_untrusted,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The launchers a probe tries, in order: the remembered one, else the
+/// registry's program and its npm-bin alias.
+fn probe_candidates(agent: &agents::AgentSpec, previous: Option<String>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(program) = previous {
+        candidates.push(program);
+    } else {
+        candidates.push(agent.program.to_owned());
+        if let Some(alt) = agent.alt_program {
+            candidates.push(alt.to_owned());
+        }
+    }
+    candidates
+}
+
+/// Classifies a refused spawn while probing. A refused spawn is a permission
+/// problem, not absence: remember it and report it instead of claiming the CLI
+/// is not installed. The host uses two shapes for it: `Denied` when the
+/// capability was never granted, and `Failed` naming the grant when it was
+/// confirmed while the program was absent (nothing pinned) or when the pinned
+/// file has since been replaced. Both are fixed in Settings › Plugins, never by
+/// reinstalling. Returns `true` when every candidate must stop (the project is
+/// in Restricted Mode).
+fn note_probe_refusal(
+    agent: &agents::AgentSpec,
+    platform: shell::Platform,
+    program: &str,
+    error: &Error,
+    denied: &mut Option<String>,
+    denied_capability: &mut Option<String>,
+    project_untrusted: &mut bool,
+) -> bool {
+    // A Restricted Mode project refuses every process at the host gate, before
+    // any capability is checked. It is not a missing grant or a stale
+    // executable: report the trust problem instead of sending the user to
+    // Permissions.
+    if untrusted_project_denial(error) {
+        *project_untrusted = true;
+        *denied = Some(untrusted_project_message());
+        return true;
+    }
+    if grant_refusal(error) {
+        let capability = shell::named_capability(error);
+        let shell_refusal = capability
+            .as_deref()
+            .is_some_and(shell::is_shell_capability);
+        // Two refusals mean the launcher file itself is gone, not merely
+        // replaced: the grant was confirmed while the CLI was absent (nothing
+        // pinned), or the pinned file was removed by an uninstall. In that
+        // case the npm package decides whether this is a CLI awaiting
+        // re-approval (installed, needs approval) or simply an uninstalled
+        // agent back in the missing list. A pin whose file still exists changed
+        // content (a reinstall replaced it), so it always needs re-approval.
+        let gone = grant_missing_pin(error) || pinned_file_missing(error);
+        let present = shell_refusal || !gone || agent_installed_via_npm(agent, platform);
+        if present && denied.is_none() {
+            *denied_capability = capability;
+            *denied = Some(grant_refusal_probe(agent, program, error));
+        }
+    }
+    false
 }
 
 /// The one-line reason a probe records when the host refused to run an agent's
@@ -6576,6 +8040,103 @@ fn grant_missing_pin(error: &Error) -> bool {
         .contains("was not found on path when this permission was allowed")
 }
 
+/// Where the installed launcher's npm package lives, from the plugin's point
+/// of view. `Unknown` means npm itself could not be queried (for example its
+/// shell grant is missing), so the caller proceeds and lets the job surface
+/// npm's own error.
+#[derive(Debug, PartialEq, Eq)]
+enum NpmLocation {
+    Default,
+    Prefix(String),
+    Missing,
+    Unknown,
+}
+
+/// The argument list for `npm ls -g --depth=0 --json` (optionally for one
+/// `--prefix`), used by both the async prefix lookup and tests.
+fn npm_ls_args(prefix: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["ls", "-g", "--depth=0", "--json"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    if let Some(prefix) = prefix {
+        args.push(format!("--prefix={prefix}"));
+    }
+    args
+}
+
+/// The reason update/uninstall is refused when no npm prefix on PATH owns the
+/// package. Localized from the IDE language.
+fn npm_prefix_missing_message(label: &str, program: &str, package: &str) -> String {
+    if detect_locale() == "zh" {
+        format!(
+            "{label}（`{program}`）不是由当前 npm 的 `{package}` 包安装的——它可能是官方构建、其他包或另一套 Node/npm 安装——因此面板无法更新或卸载它。请使用安装它的工具进行更新或卸载。"
+        )
+    } else {
+        format!(
+            "{label} (`{program}`) was not installed by the npm package `{package}` from the current npm — it may be an official build, another package, or another Node/npm installation — so the panel cannot update or remove it. Update or remove it with the tool that installed it."
+        )
+    }
+}
+
+/// Reads `npm ls --json` output: `Some(true/false)` for a valid listing,
+/// `None` when npm printed something else (for example its own fatal error).
+fn npm_list_json_package(json: &str, package: &str) -> Option<bool> {
+    let parsed = serde_json::from_str::<Value>(json.trim()).ok()?;
+    if parsed.get("error").is_some() {
+        return None;
+    }
+    // An empty global prefix prints `{ "name": ... }` without `dependencies`;
+    // `npm_package_present` treats that as absent, which is what we want.
+    Some(npm_package_present(json, package))
+}
+
+/// Candidate npm global prefixes implied by the resolved launcher paths. On
+/// Windows npm puts its shims directly in the prefix directory; on Unix they
+/// live in `<prefix>/bin`. Parsed by hand rather than `std::path` because the
+/// plugin compiles for WASI, whose path rules are POSIX even while it inspects
+/// Windows paths.
+fn npm_prefix_candidates(paths: &[String], platform: shell::Platform) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let Some(parent) = path_parent(path) else { continue };
+        let candidate = match platform {
+            shell::Platform::Unix if path_name(&parent) == "bin" => {
+                path_parent(&parent).unwrap_or(parent)
+            }
+            _ => parent,
+        };
+        if !candidate.is_empty() && !out.iter().any(|seen| seen == &candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn path_parent(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_matches('"').trim_end_matches(['/', '\\']);
+    let index = trimmed.rfind(['/', '\\'])?;
+    if index == 0 {
+        return Some("/".to_owned());
+    }
+    // Keep a Windows drive root intact ("C:\x" -> "C:\").
+    if index == 2
+        && trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Some(trimmed[..3].to_owned());
+    }
+    Some(trimmed[..index].to_owned())
+}
+
+fn path_name(path: &str) -> &str {
+    let trimmed = path.trim().trim_matches('"').trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(index) => &trimmed[index + 1..],
+        None => trimmed,
+    }
+}
+
 /// Whether npm's global list reports `package` with a real installed version.
 /// Every agent the panel manages is an npm package; an entry without a version
 /// (or no entry at all) is a missing or half-installed CLI, not an install
@@ -6605,8 +8166,11 @@ fn agent_installed_via_npm(agent: &agents::AgentSpec, platform: shell::Platform)
         .map(|arg| (*arg).to_string())
         .collect();
     match shell::run_process(platform, "npm", &args, None) {
-        Ok(out) if out.status == Some(0) => npm_package_present(&out.stdout, package),
-        _ => false,
+        // Parse the JSON even on a non-zero exit: npm ls exits 1 when the
+        // global tree has an unrelated extraneous/missing problem but still
+        // prints the installed packages.
+        Ok(out) => npm_package_present(&out.stdout, package),
+        Err(_) => false,
     }
 }
 
@@ -6630,7 +8194,34 @@ fn program_not_on_path(text: &str) -> bool {
         && !lower.contains("when this permission was allowed")
 }
 
+/// Whether the host refused a process because the project is in Restricted
+/// Mode (untrusted). OpenIDEA checks trust before the capability/pin gate and
+/// uses this wording; it is not fixed by granting a capability or re-approving
+/// an executable, so it must not be reported as a permission problem.
+fn untrusted_project_denial(error: &Error) -> bool {
+    let text = match error {
+        Error::Denied(text) | Error::Failed(text) => text,
+        _ => return false,
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("project is not trusted")
+        || lower.contains("not trusted for process execution")
+        || lower.contains("restricted mode")
+}
+
+/// What to tell the user when process execution is blocked by project trust.
+fn untrusted_project_message() -> String {
+    if detect_locale() == "zh" {
+        "OpenIDEA 不允许插件在未受信任的项目（受限模式）中启动进程。请先在 OpenIDEA 中信任该项目（在项目提示中点击信任，或使用当前窗口的「信任项目」操作），然后重新发送消息。".into()
+    } else {
+        "OpenIDEA does not allow plugins to start processes in this project because the project is not trusted (Restricted Mode). Trust the project in OpenIDEA (accept the Trust Project prompt or use the Trust Project action for this window), then send the message again.".into()
+    }
+}
+
 fn grant_refusal(error: &Error) -> bool {
+    if untrusted_project_denial(error) {
+        return false;
+    }
     match error {
         Error::Denied(text) => !program_not_on_path(text),
         Error::Failed(text) => {
@@ -6664,33 +8255,54 @@ fn grant_refusal_message(agent: &agents::AgentSpec, program: &str, error: &Error
 
 /// Short status strings for the install UI (the panel translates its own).
 fn t_job(key: &str) -> &'static str {
-    match key {
-        "busy" => "An install is already running. Wait for it to finish.",
-        "no-package" => "This agent has no npm package; install it by hand.",
-        "starting" => "Starting…",
-        "denied" => {
-            "The plugin is not allowed to run this program. Allow its permissions and try again"
+    if detect_locale() == "zh" {
+        match key {
+            "busy" => "已有安装任务正在运行，请等待其完成。",
+            "no-package" => "该智能体没有 npm 包，请手动安装。",
+            "starting" => "正在启动…",
+            "checking-npm" => "正在检查 npm 安装位置…",
+            "denied" => "插件无权运行该程序，请允许对应权限后重试",
+            "start-failed" => "无法启动程序",
+            "step-failed" => "步骤执行失败",
+            "public-registry" => "当前 registry 缺少本次安装所需的包，正在改用 registry.npmjs.org 重试…",
+            "scripts-allow" => "部分依赖的安装脚本被阻止，正在放行后重试…",
+            "cleanup-skipped" => "未找到旧版本可卸载，正在安装所选版本。",
+            "same-version" => "所选版本已经安装。",
+            "step-stalled" => "程序长时间无响应（数分钟无输出），已停止。请检查网络后重试。",
+            "step-timeout" => "步骤运行时间过长，已停止。请检查网络后重试。",
+            "cancelled" => "已取消。",
+            _ => "",
         }
-        "start-failed" => "Could not start the program",
-        "step-failed" => "The step failed",
-        "public-registry" => {
-            "The configured registry does not have a package this install needs; retrying against registry.npmjs.org…"
+    } else {
+        match key {
+            "busy" => "An install is already running. Wait for it to finish.",
+            "no-package" => "This agent has no npm package; install it by hand.",
+            "starting" => "Starting…",
+            "checking-npm" => "Checking the npm installation…",
+            "denied" => {
+                "The plugin is not allowed to run this program. Allow its permissions and try again"
+            }
+            "start-failed" => "Could not start the program",
+            "step-failed" => "The step failed",
+            "public-registry" => {
+                "The configured registry does not have a package this install needs; retrying against registry.npmjs.org…"
+            }
+            "scripts-allow" => {
+                "Some dependency install scripts were blocked; retrying with them allowed…"
+            }
+            "cleanup-skipped" => {
+                "No previous installation was found to remove; installing the requested version."
+            }
+            "same-version" => "The selected version is already installed.",
+            "step-stalled" => {
+                "The program stopped responding (no output for several minutes); it was stopped. Check your network and try again."
+            }
+            "step-timeout" => {
+                "The step ran too long and was stopped. Check your network and try again."
+            }
+            "cancelled" => "Cancelled.",
+            _ => "",
         }
-        "scripts-allow" => {
-            "Some dependency install scripts were blocked; retrying with them allowed…"
-        }
-        "cleanup-skipped" => {
-            "No previous installation was found to remove; installing the requested version."
-        }
-        "same-version" => "The selected version is already installed.",
-        "step-stalled" => {
-            "The program stopped responding (no output for several minutes); it was stopped. Check your network and try again."
-        }
-        "step-timeout" => {
-            "The step ran too long and was stopped. Check your network and try again."
-        }
-        "cancelled" => "Cancelled.",
-        _ => "",
     }
 }
 
@@ -7020,6 +8632,32 @@ fn file_name_of(path: &str) -> String {
     path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path).to_owned()
 }
 
+/// The scheme and host of a configured API URL, lowercased, for network
+/// permission checks. Parsing only what the provider form accepts keeps this
+/// independent of the full URL helpers (which add paths and queries).
+fn url_scheme_host(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host.to_ascii_lowercase()))
+}
+
 /// A model-list request: the endpoint plus its auth headers. Built here and
 /// rebuilt from a parked request so the first (unattended) attempt and the
 /// command the notification button runs send exactly the same request.
@@ -7160,6 +8798,251 @@ fn host_permission_notice(
             ),
         }
     }
+}
+
+/// The status bar item that offers the `allow-api-host` command while a host
+/// approval request is parked. Clicking it runs the command with no argument,
+/// which resumes the newest pending request as a user-invoked call so the
+/// host's `net:ask` dialog can appear even when notification balloons are off.
+fn host_permission_status(kind: HostRequestKind, url: &str) -> StatusItem {
+    let (text, tooltip) = if detect_locale() == "zh" {
+        let action = match kind {
+            HostRequestKind::Models => "允许并获取",
+            HostRequestKind::Title => "允许并生成标题",
+        };
+        (
+            "Agent GUI：授权 API".to_owned(),
+            format!("点击向 OpenIDEA 申请访问 {url} 的权限（{action}）"),
+        )
+    } else {
+        let action = match kind {
+            HostRequestKind::Models => "Allow and fetch",
+            HostRequestKind::Title => "Allow and generate title",
+        };
+        (
+            "Agent GUI: Allow API".to_owned(),
+            format!("Click to ask OpenIDEA for access to {url} ({action})"),
+        )
+    };
+    StatusItem {
+        text,
+        tooltip: Some(tooltip),
+        command: Some("allow-api-host".into()),
+    }
+}
+
+/// The content the authorization dialog page shows after an import added new
+/// API hosts: a checkbox per host, ticked by default, so the user can choose
+/// which access requests to submit. The page knows nothing until this arrives
+/// in reply to its `auth-dialog-ready`.
+fn import_auth_dialog_content(hosts: &[HostAccessRequest], net_ask_granted: bool) -> Value {
+    let zh = detect_locale() == "zh";
+    let (title, message, allow, cancel, hint, select_all) = match (net_ask_granted, zh) {
+        (true, true) => (
+            "申请 API 主机访问权限",
+            "导入的配置包含以下新的 API 主机。请勾选需要授权的主机，然后点击“一键申请”；OpenIDEA 会为每个选中的主机弹出授权确认框。",
+            "一键申请",
+            "取消",
+            "请选择“始终允许该主机”以便 OpenIDEA 记住该主机的授权；“仅允许本次”只对本次检查生效，之后访问仍会再次询问。",
+            "全选",
+        ),
+        (true, false) => (
+            "Request API host access",
+            "The imported configuration uses the following new API hosts. Tick the hosts you want to request, then click “Request selected”; OpenIDEA asks for each selected host in turn.",
+            "Request selected",
+            "Cancel",
+            "Choose “Always allow this host” so OpenIDEA remembers it; “Allow once” only covers this check and later requests ask again.",
+            "Select all",
+        ),
+        (false, true) => (
+            "申请 API 主机访问权限",
+            "导入的配置包含以下新的 API 主机，但插件尚未获得 `net:ask` 能力。点击“打开权限设置”允许 `net:ask` 后，再次导入或发起请求即可申请这些主机。",
+            "打开权限设置",
+            "取消",
+            "允许 `net:ask` 后，在首次使用这些主机时也会弹出授权确认框。",
+            "全选",
+        ),
+        (false, false) => (
+            "Request API host access",
+            "The imported configuration uses the following new API hosts, but the plugin does not have the `net:ask` capability yet. Click “Open permissions” to allow `net:ask`; then import again or start a request to ask for these hosts.",
+            "Open permissions",
+            "Cancel",
+            "Once `net:ask` is allowed, these hosts are also asked for when first used.",
+            "Select all",
+        ),
+    };
+    let list: Vec<Value> = hosts
+        .iter()
+        .map(|entry| json!({ "host": entry.host, "detail": entry.detail }))
+        .collect();
+    json!({
+        "op": "auth-dialog-content",
+        "mode": "hosts",
+        "title": title,
+        "message": message,
+        "allow": allow,
+        "cancel": cancel,
+        "hint": hint,
+        "selectAll": select_all,
+        "hosts": list,
+        "netAskGranted": net_ask_granted,
+    })
+}
+
+/// The content for the permission dialog opened for one parked request (a
+/// model-list fetch or a title request): one host, no checkbox list, and a
+/// single Allow button that retries the parked request from the dialog's
+/// user-invoked `closed` event.
+fn reauth_auth_dialog_content(
+    host: Option<&HostAccessRequest>,
+    net_ask_granted: bool,
+    purpose: HostRequestKind,
+) -> Value {
+    let zh = detect_locale() == "zh";
+    let name = host.map(|entry| entry.host.as_str()).unwrap_or("");
+    let (zh_reason, en_reason, zh_allow, en_allow) = match purpose {
+        HostRequestKind::Models => (
+            "获取模型列表",
+            "fetch the model list",
+            "允许并获取",
+            "Allow and fetch",
+        ),
+        HostRequestKind::Title => (
+            "生成对话标题",
+            "write a conversation title",
+            "允许并生成标题",
+            "Allow and generate title",
+        ),
+    };
+    let (title, message, allow, cancel, hint) = match (net_ask_granted, zh) {
+        (true, true) => (
+            "Agent GUI — API 主机权限",
+            format!(
+                "需要访问 {name} 的权限以{zh_reason}。点击“{zh_allow}”后 OpenIDEA 会弹出主机授权确认框；可以选择仅允许本次或始终允许该主机。"
+            ),
+            zh_allow,
+            "取消",
+            "取消后会丢弃这条待处理请求；之后仍可在通知或状态栏重新发起。",
+        ),
+        (true, false) => (
+            "Agent GUI — API host permission",
+            format!(
+                "Agent GUI needs permission to reach {name} to {en_reason}. Click “{en_allow}” and OpenIDEA asks for the host; you can allow this request once or always allow the host."
+            ),
+            en_allow,
+            "Cancel",
+            "Cancelling drops this pending request; you can start it again from the notification or status bar.",
+        ),
+        (false, true) => (
+            "Agent GUI — API 主机权限",
+            format!(
+                "插件尚未获得 `net:ask` 能力，暂时无法为 {name} 申请访问权限。点击“打开权限设置”在 设置 › 插件 › Agent GUI › 权限 中允许它。"
+            ),
+            "打开权限设置",
+            "取消",
+            "允许 `net:ask` 后回到本页重新授权即可。",
+        ),
+        (false, false) => (
+            "Agent GUI — API host permission",
+            format!(
+                "The plugin does not have the `net:ask` capability yet, so it cannot request access to {name}. Click “Open permissions” to allow it in Settings › Plugins › Agent GUI › Permissions."
+            ),
+            "Open permissions",
+            "Cancel",
+            "After allowing `net:ask`, return here and re-authorize.",
+        ),
+    };
+    json!({
+        "op": "auth-dialog-content",
+        "mode": "reauth",
+        "title": title,
+        "message": message,
+        "allow": allow,
+        "cancel": cancel,
+        "hint": hint,
+        "selectAll": "",
+        "hosts": [],
+        "netAskGranted": net_ask_granted,
+    })
+}
+
+/// A URL on the entry's host that cannot reach a real API endpoint: the host
+/// only needs to see the request to run its `net:ask` gate, and the closed
+/// port makes an already-allowed host fail fast instead of fetching anything.
+fn host_permission_probe_url(entry: &HostAccessRequest) -> String {
+    let scheme = url_scheme_host(&entry.url)
+        .map(|(scheme, _)| scheme)
+        .unwrap_or_else(|| "https".to_owned());
+    let authority = if entry.host.contains(':') {
+        format!("[{}]", entry.host)
+    } else {
+        entry.host.clone()
+    };
+    format!("{scheme}://{authority}:1/")
+}
+
+/// The normalized host of an `http://` or `https://` URL, matching what the
+/// host uses as a `net:<host>` capability. `None` for anything else.
+fn url_network_host(url: &str) -> Option<String> {
+    let (_, host) = url_scheme_host(url)?;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('*') {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// The normalized API hosts of the given providers, for comparing what an
+/// import adds against the configuration that was there before it.
+fn provider_network_hosts(providers: &[store::Provider]) -> std::collections::HashSet<String> {
+    providers
+        .iter()
+        .filter_map(|provider| url_network_host(&provider.base_url))
+        .collect()
+}
+
+/// The API hosts an import introduced that `net:ask` can request: enabled
+/// providers' HTTPS (or loopback HTTP) hosts not present in the configuration
+/// the import replaced. Plain HTTP on a non-loopback host is skipped because
+/// `net:ask` cannot cover it.
+fn new_import_hosts(
+    old_hosts: &std::collections::HashSet<String>,
+    providers: &[store::Provider],
+) -> Vec<HostAccessRequest> {
+    let mut hosts: Vec<HostAccessRequest> = Vec::new();
+    for provider in providers {
+        if !provider.enabled {
+            continue;
+        }
+        let Some(host) = url_network_host(&provider.base_url) else {
+            continue;
+        };
+        if old_hosts.contains(&host) || unaskable_http_host(&provider.base_url).is_some() {
+            continue;
+        }
+        let label = {
+            let name = provider.name.trim();
+            if name.is_empty() {
+                provider.id.as_str()
+            } else {
+                name
+            }
+        };
+        if let Some(entry) = hosts.iter_mut().find(|entry| entry.host == host) {
+            if !entry.detail.split(", ").any(|name| name == label) {
+                entry.detail.push_str(", ");
+                entry.detail.push_str(label);
+            }
+        } else {
+            hosts.push(HostAccessRequest {
+                host,
+                url: provider.base_url.clone(),
+                detail: label.to_owned(),
+            });
+        }
+    }
+    hosts
 }
 
 /// Why the command behind the notification could not fetch anything yet.
@@ -7342,6 +9225,9 @@ fn with_chat_instruction(agent_id: &str, permission: Permission, prompt: String)
 }
 
 fn explain_spawn_error(agent: &agents::AgentSpec, error: &Error) -> String {
+    if untrusted_project_denial(error) {
+        return untrusted_project_message();
+    }
     // Both a `Denied` and a `Failed` naming the grant mean "OpenIDEA will not
     // run an approved program": either the grant was never given, it was given
     // while the program was absent (so nothing was pinned), or the pinned file
@@ -8139,6 +10025,29 @@ fn settle_interrupted(message: &mut store::Message, detail: &str) {
     }
 }
 
+/// Whether the main turn's result should end a still-running one-shot CLI now
+/// instead of waiting for the process to exit with background work attached.
+/// A CLI that emitted its result already finished the conversation's turn;
+/// anything still marked running at that point (Claude Code's background
+/// Agent subagent, or a Bash call moved to the background after its timeout)
+/// keeps the CLI process alive outside the turn, and this plugin's one turn
+/// per process can never consume it later. Ending here lets `finish_run` kill
+/// the process and settle those rows instead of leaving them spinning.
+/// Limited to the dialects known to keep living after their result (Claude
+/// Code stream-json and Codex collab): ZCode can print a trailing `result`
+/// summary after `turn.completed`, which must still be read.
+fn result_ends_turn_with_background(
+    done_seen: bool,
+    has_error: bool,
+    dialect: agents::Dialect,
+    subagents: &[store::Subagent],
+) -> bool {
+    done_seen
+        && !has_error
+        && matches!(dialect, agents::Dialect::Claude | agents::Dialect::Codex)
+        && subagents.iter().any(|row| row.status == "running")
+}
+
 /// Settles a chat that has no live turn: a message a closed panel left
 /// streaming, and subagent rows a CLI never settled before the process ended
 /// (or the plugin was reclaimed). Without the second part a conversation whose
@@ -8214,6 +10123,45 @@ fn accumulate_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers the import-permission dialog the way its page does: asks for
+    /// the content, records the choice (with the hosts left ticked), then
+    /// closes (the host treats `closed` as a user-invoked call, which the real
+    /// host uses to raise `net:ask`).
+    pub(crate) fn answer_auth_dialog(
+        gui: &mut AgentGui,
+        mock: &openidea_plugin::mock::MockHost,
+        allow: bool,
+        hosts: &[&str],
+    ) {
+        use openidea_plugin::views::{ViewEvent, Views};
+        let ctx = mock.invocation();
+        Views::handle(
+            gui,
+            AUTH_DIALOG,
+            ViewEvent::Message(r#"{"op":"auth-dialog-ready"}"#.into()),
+            &ctx,
+        )
+        .unwrap();
+        let mut choice = json!({ "op": "auth-dialog-choice", "allow": allow });
+        if !hosts.is_empty() {
+            choice["hosts"] = json!(hosts);
+        }
+        Views::handle(
+            gui,
+            AUTH_DIALOG,
+            ViewEvent::Message(choice.to_string()),
+            &ctx,
+        )
+        .unwrap();
+        Views::handle(
+            gui,
+            AUTH_DIALOG,
+            ViewEvent::Other { kind: "closed".into(), data: "{}".into() },
+            &ctx,
+        )
+        .unwrap();
+    }
 
     #[test]
     fn segments_keep_each_round_in_order() {
@@ -9321,6 +11269,134 @@ mod tests {
     }
 
     #[test]
+    fn npm_global_listing_distinguishes_absent_from_unparseable() {
+        assert_eq!(
+            npm_list_json_package(r#"{"dependencies":{"zcode-app-cli":{"version":"4.2.1-55"}}}"#, "zcode-app-cli"),
+            Some(true)
+        );
+        // An empty global prefix has no `dependencies` key at all.
+        assert_eq!(npm_list_json_package(r#"{"name":"emptyprefix"}"#, "zcode-app-cli"), Some(false));
+        // npm's own fatal error JSON is not a valid listing.
+        assert_eq!(
+            npm_list_json_package(r#"{"error":{"code":"ENOENT","summary":"not found"}}"#, "zcode-app-cli"),
+            None
+        );
+        assert_eq!(npm_list_json_package("", "zcode-app-cli"), None);
+    }
+
+    #[test]
+    fn npm_prefixes_are_derived_from_the_resolved_launcher() {
+        use shell::Platform;
+        let windows = vec![
+            r"C:\Users\me\AppData\Roaming\npm\zcode.cmd".to_owned(),
+            r"C:\Users\me\AppData\Roaming\npm\zcode.ps1".to_owned(),
+            r"D:\tools\node\zcode".to_owned(),
+        ];
+        assert_eq!(
+            npm_prefix_candidates(&windows, Platform::Windows),
+            [
+                r"C:\Users\me\AppData\Roaming\npm".to_owned(),
+                r"D:\tools\node".to_owned()
+            ]
+        );
+        let unix = vec![
+            "/home/me/.nvm/versions/node/v22/bin/zcode".to_owned(),
+            "/opt/zcode/bin/zcode".to_owned(),
+        ];
+        assert_eq!(
+            npm_prefix_candidates(&unix, Platform::Unix),
+            [
+                "/home/me/.nvm/versions/node/v22".to_owned(),
+                "/opt/zcode".to_owned()
+            ]
+        );
+        assert_eq!(path_parent(r"C:\zcode.cmd").as_deref(), Some(r"C:\"));
+        assert_eq!(path_parent("/zcode").as_deref(), Some("/"));
+        assert_eq!(path_name(r"C:\npm\zcode.cmd"), "zcode.cmd");
+    }
+
+    #[test]
+    fn npm_prefix_lookup_starts_asynchronously_and_cancels_cleanly() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&[
+            "storage",
+            "project.read",
+            "process:bash",
+            "process:zsh",
+        ]);
+        let mut gui = AgentGui::default();
+        gui.project = Some("/project".into());
+        gui.detected = Some(vec![Detected {
+            id: "zcode",
+            installed: Some(true),
+            version: Some("4.2.1-55".into()),
+            models: Vec::new(),
+            program: Some("zcode".into()),
+            refreshing: false,
+            denied: None,
+            denied_capability: None,
+            project_untrusted: false,
+        }]);
+        gui.start_job("zcode", "uninstall", "");
+        assert!(gui.job_prep.is_some(), "the lookup starts asynchronously");
+        assert!(gui.job.is_some(), "the job owns the page state meanwhile");
+        assert!(
+            mock.view_messages()
+                .iter()
+                .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+                .any(|value| value["op"] == "job" && value["status"] == "running"),
+            "the page hears that the job is running"
+        );
+        gui.cancel_job();
+        assert!(gui.job_prep.is_none());
+        assert!(gui.job.is_none(), "cancelling clears the lookup too");
+        assert!(
+            mock.view_messages()
+                .iter()
+                .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+                .any(|value| value["op"] == "job" && value["status"] == "cancelled")
+        );
+    }
+
+    #[test]
+    fn a_job_that_did_not_change_the_detected_state_is_reported() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let spec = agents::spec("zcode").unwrap();
+        let mut gui = AgentGui::default();
+        gui.detected = Some(vec![Detected {
+            id: "zcode",
+            installed: Some(true),
+            version: Some("4.2.1-55".into()),
+            models: Vec::new(),
+            program: Some("zcode".into()),
+            refreshing: false,
+            denied: None,
+            denied_capability: None,
+            project_untrusted: false,
+        }]);
+        let mut job = install::InstallJob::new(
+            "job-1".into(),
+            "zcode",
+            "uninstall".into(),
+            install::npm_steps("uninstall", "zcode-app-cli", ""),
+            false,
+            String::new(),
+        );
+        let detail = gui.job_completion_problem(&job).expect("still present is a problem");
+        assert!(detail.contains("still present"), "{detail}");
+        assert!(detail.contains("4.2.1-55"), "{detail}");
+
+        job.kind = "update".into();
+        job.version = "4.2.0-54".into();
+        let detail = gui.job_completion_problem(&job).expect("old version is a problem");
+        assert!(detail.contains("still reports 4.2.1-55"), "{detail}");
+
+        job.version = "4.2.1-55".into();
+        assert_eq!(gui.job_completion_problem(&job), None);
+        assert_eq!(install::package(spec), Some("zcode-app-cli"));
+    }
+
+    #[test]
     fn a_fresh_cache_missing_new_agents_still_probes_them() {
         // The cache was written before Pi and ZCode joined the registry. A
         // fresh `at` used to skip the sweep for a whole day, leaving those two
@@ -9337,6 +11413,7 @@ mod tests {
                 program: None,
                 denied: None,
                 denied_capability: None,
+                project_untrusted: false,
             }],
         });
         let mut gui = AgentGui::default();
@@ -9492,6 +11569,88 @@ mod tests {
     }
 
     #[test]
+    fn a_main_result_with_running_background_work_ends_the_run() {
+        let mut subagents = vec![store::Subagent {
+            status: "running".into(),
+            ..store::Subagent::default()
+        }];
+        assert!(result_ends_turn_with_background(
+            true,
+            false,
+            agents::Dialect::Claude,
+            &subagents
+        ));
+        assert!(!result_ends_turn_with_background(
+            false,
+            false,
+            agents::Dialect::Claude,
+            &subagents
+        ));
+        assert!(!result_ends_turn_with_background(
+            true,
+            true,
+            agents::Dialect::Claude,
+            &subagents
+        ));
+        assert!(!result_ends_turn_with_background(
+            true,
+            false,
+            agents::Dialect::Zcode,
+            &subagents
+        ));
+        subagents[0].status = "completed".into();
+        assert!(!result_ends_turn_with_background(
+            true,
+            false,
+            agents::Dialect::Claude,
+            &subagents
+        ));
+    }
+
+    #[test]
+    fn the_first_snapshot_after_a_restart_settles_lingering_work() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut chat = Chat::new("chat-1".into(), "claude", "full");
+        let mut message = Message::assistant("msg-1".into());
+        message.status = "streaming".into();
+        chat.messages.push(message);
+        chat.subagents.push(store::Subagent {
+            id: "call-1".into(),
+            kind: "local_bash".into(),
+            description: "still running".into(),
+            status: "running".into(),
+            background: true,
+            ..store::Subagent::default()
+        });
+        let mut state = store::ProjectState::default();
+        state.agent = "claude".into();
+        state.touch(&chat);
+        store::save_chat("/project", &mut chat).unwrap();
+        store::save_state("/project", &state).unwrap();
+        let mut gui = AgentGui::default();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .expect("ready");
+        let snapshot: Value = mock
+            .view_messages()
+            .iter()
+            .filter_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .find(|message| message["op"] == "snapshot")
+            .expect("a snapshot answered");
+        assert_eq!(snapshot["chat"]["subagents"][0]["status"], json!("completed"));
+        assert_eq!(snapshot["chat"]["messages"][0]["status"], json!("cancelled"));
+        let saved = store::load_chat("/project", "chat-1").expect("chat stored");
+        assert_eq!(saved.subagents[0].status, "completed");
+    }
+
+    #[test]
     fn a_network_denial_points_to_net_ask() {
         let text = net_denied_message("http://127.0.0.1:11434/v1/models");
         assert!(
@@ -9575,22 +11734,54 @@ mod tests {
         assert_eq!(permission["requestId"], "r1");
         assert_eq!(permission["url"], "https://api.example.com/v1/models");
 
-        let notice = mock
-            .notifications_with_actions()
-            .pop()
-            .expect("a notification offers the command button");
-        assert_eq!(notice.notification.title, "Agent GUI — API host permission");
-        assert_eq!(notice.actions.len(), 1);
-        assert_eq!(notice.actions[0].command, "allow-api-host");
-        assert_eq!(notice.actions[0].label, "Allow and fetch");
-        let action = &notice.actions[0];
-        let token = action.argument.clone().expect("the request token");
+        assert!(
+            mock.revealed_views().iter().any(|view| view == AUTH_DIALOG),
+            "the permission dialog opens immediately for the parked host"
+        );
+        Views::handle(
+            &mut gui,
+            AUTH_DIALOG,
+            ViewEvent::Message(r#"{"op":"auth-dialog-ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let content = mock
+            .view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == AUTH_DIALOG)
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|v| v["op"] == "auth-dialog-content")
+            .expect("the dialog receives its content");
+        assert_eq!(content["mode"], json!("reauth"));
+        assert!(content["message"].as_str().unwrap_or_default().contains("api.example.com"));
+        assert_eq!(content["allow"], json!("Allow and fetch"));
+        assert!(
+            mock.notifications_with_actions().is_empty(),
+            "the dialog replaces the notification when it can open"
+        );
+        let status = mock
+            .status_items()
+            .remove(HOST_REQUEST_STATUS_ID)
+            .expect("a status bar item offers the same command as a fallback");
+        assert_eq!(status.command.as_deref(), Some("allow-api-host"));
+        assert_eq!(
+            mock.view_badges().get(VIEW).map(String::as_str),
+            Some("!"),
+            "the Agent GUI stripe badge marks the pending authorization"
+        );
 
-        // Clicking the notification runs the command, which the host counts
-        // as user-invoked, so the retry can raise the net:ask dialog.
+        // Closing the dialog with Allow runs its user-invoked `closed` event, so
+        // the retry raises OpenIDEA's net:ask dialog directly.
         allowed.store(true, Ordering::SeqCst);
-        Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), Some(&token))
-            .expect("the command runs");
+        answer_auth_dialog(&mut gui, &mock, true, &[]);
+        assert!(
+            !mock.status_items().contains_key(HOST_REQUEST_STATUS_ID),
+            "the status item goes away once the request is resumed"
+        );
+        assert!(
+            !mock.view_badges().contains_key(VIEW),
+            "the stripe badge goes away once the request is resumed"
+        );
         assert!(gui.model_fetch.is_some(), "the stream is open");
         while gui.model_fetch.is_some() {
             gui.pump_model_fetch();
@@ -9647,18 +11838,28 @@ mod tests {
             .expect("the page is told why nothing was fetched");
         assert_eq!(permission["permission"], true);
         assert_eq!(permission["netAskGranted"], false);
+        assert!(
+            mock.revealed_views().iter().any(|view| view == AUTH_DIALOG),
+            "the permission dialog opens and offers the permissions page"
+        );
+        Views::handle(
+            &mut gui,
+            AUTH_DIALOG,
+            ViewEvent::Message(r#"{"op":"auth-dialog-ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let content = mock
+            .view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == AUTH_DIALOG)
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|v| v["op"] == "auth-dialog-content")
+            .expect("the dialog receives its content");
+        assert_eq!(content["netAskGranted"], json!(false));
+        assert_eq!(content["allow"], json!("Open permissions"));
 
-        let notice = mock
-            .notifications_with_actions()
-            .pop()
-            .expect("a notification offers the permission page");
-        assert_eq!(notice.actions[0].command, "allow-api-host");
-        assert_eq!(notice.actions[0].label, "Open permissions");
-        let action = &notice.actions[0];
-        let token = action.argument.clone().expect("the request token");
-
-        Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), Some(&token))
-            .expect("the command opens permissions");
+        answer_auth_dialog(&mut gui, &mock, true, &[]);
         assert_eq!(mock.opened_permissions(), 1);
         assert!(
             mock.requests().is_empty(),
@@ -9676,6 +11877,62 @@ mod tests {
             told["error"].as_str().unwrap_or_default().contains("net:ask"),
             "names the capability to allow: {told}"
         );
+    }
+
+    #[test]
+    fn pending_host_requests_for_the_same_host_merge_into_one_entry() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:ask",
+            "net:api.example.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.on_fetch(|_| Err(Error::Denied("net:api.example.com".into())));
+        let mut gui = AgentGui::default();
+        gui.net_ask_granted = true;
+        for request_id in ["r1", "r2"] {
+            Views::handle(
+                &mut gui,
+                VIEW,
+                ViewEvent::Message(
+                    json!({
+                        "op": "fetch-models",
+                        "id": "p1",
+                        "requestId": request_id,
+                        "baseUrl": "https://api.example.com/v1",
+                        "apiFormat": "openai-chat-completions",
+                        "apiKey": "k",
+                    })
+                    .to_string(),
+                ),
+                &mock.invocation(),
+            )
+            .unwrap();
+            // Close the permission dialog without allowing so the request stays
+            // parked and the next fetch merges into it.
+            if gui.auth_dialog.is_some() {
+                gui.auth_dialog = None;
+                let _ = host::post_view_message(AUTH_DIALOG, "{}");
+            }
+        }
+        assert_eq!(gui.pending_host_request.len(), 1, "one entry per host");
+        {
+            let (_, pending) = gui.pending_host_request.iter().next().expect("pending");
+            assert_eq!(pending.host, "api.example.com");
+            assert_eq!(pending.jobs.len(), 1, "a newer fetch replaces the older one");
+            assert!(
+                matches!(
+                    &pending.jobs[0],
+                    PendingHostJob::Models { request_id: Some(id), .. } if id == "r2"
+                ),
+                "the newest form request is the one kept"
+            );
+        }
+        gui.handle_message(&mock.invocation(), r#"{"op":"ready"}"#);
     }
 
     #[test]
@@ -9727,15 +11984,20 @@ mod tests {
             !started,
             "the blocked title request keeps the fallback until approved"
         );
+        assert!(
+            !mock.revealed_views().iter().any(|view| view == AUTH_DIALOG),
+            "no intermediate plugin dialog is shown"
+        );
         let notice = mock
             .notifications_with_actions()
             .pop()
             .expect("the title request offers an approval button");
         assert_eq!(notice.actions[0].command, "allow-api-host");
         assert_eq!(notice.actions[0].label, "Allow and generate title");
-        let action = &notice.actions[0];
-        let token = action.argument.clone().expect("token");
-
+        let token = notice.actions[0]
+            .argument
+            .clone()
+            .expect("token");
         allowed.store(true, Ordering::SeqCst);
         Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), Some(&token))
             .expect("the notification command runs");
@@ -9743,6 +12005,418 @@ mod tests {
         assert_eq!(
             mock.requests().last().expect("request").url,
             "https://api.example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn importing_new_api_hosts_lists_them_for_selected_permission_requests() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:ask",
+            "net:new.example.com",
+            "net:other.example.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.on_fetch(|_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        });
+        let mut gui = AgentGui::default();
+        gui.net_ask_granted = true;
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let text = json!({
+            "format": "openidea-agent-gui-config",
+            "version": 1,
+            "providers": [
+                {
+                    "id": "p1",
+                    "name": "New",
+                    "baseUrl": "https://new.example.com/v1",
+                    "apiKey": "k1",
+                    "apiFormat": "openai-chat-completions",
+                    "models": ["m1"],
+                    "enabled": true,
+                },
+                {
+                    "id": "p2",
+                    "name": "Other",
+                    "baseUrl": "https://other.example.com/v1",
+                    "apiKey": "k2",
+                    "apiFormat": "openai-chat-completions",
+                    "models": ["m2"],
+                    "enabled": true,
+                },
+            ],
+        })
+        .to_string();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(
+                json!({ "op": "import-config", "data": text }).to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+
+        let imported = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|v| v["op"] == "config-imported")
+            .expect("the page hears the import succeeded");
+        assert_eq!(imported["providers"], 2);
+        assert_eq!(
+            imported["networkHosts"],
+            json!(["new.example.com", "other.example.com"])
+        );
+        assert_eq!(
+            mock.revealed_views().last().map(String::as_str),
+            Some(AUTH_DIALOG),
+            "the permission list dialog opens after the import"
+        );
+
+        Views::handle(
+            &mut gui,
+            AUTH_DIALOG,
+            ViewEvent::Message(r#"{"op":"auth-dialog-ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let content = mock
+            .view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == AUTH_DIALOG)
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .find(|v| v["op"] == "auth-dialog-content")
+            .expect("the dialog receives its host list");
+        assert_eq!(content["mode"], "hosts");
+        assert_eq!(content["allow"], "Request selected");
+        assert_eq!(content["hosts"][0]["host"], "new.example.com");
+        assert_eq!(content["hosts"][0]["detail"], "New");
+        assert_eq!(content["hosts"][1]["host"], "other.example.com");
+
+        // The page acknowledges the choice, then closes: the user ticked only
+        // the first host, so only its permission is requested.
+        Views::handle(
+            &mut gui,
+            AUTH_DIALOG,
+            ViewEvent::Message(
+                json!({
+                    "op": "auth-dialog-choice",
+                    "allow": true,
+                    "hosts": ["new.example.com"],
+                })
+                .to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(
+            mock.view_messages()
+                .iter()
+                .any(|(view, raw)| view == AUTH_DIALOG && raw.contains("auth-dialog-ack")),
+            "the choice is acknowledged before the page closes"
+        );
+        Views::handle(
+            &mut gui,
+            AUTH_DIALOG,
+            ViewEvent::Other { kind: "closed".into(), data: "{}".into() },
+            &mock.invocation(),
+        )
+        .unwrap();
+        let requested: Vec<String> = mock
+            .requests()
+            .into_iter()
+            .map(|request| request.url)
+            .collect();
+        assert_eq!(requested, vec!["https://new.example.com:1/".to_owned()]);
+        assert_eq!(
+            mock.requests()[0].method, "HEAD",
+            "the permission request uses a harmless HEAD to the host"
+        );
+    }
+
+    #[test]
+    fn cancelling_the_import_permission_dialog_makes_no_request() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:ask",
+            "net:new.example.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.on_fetch(|_| panic!("no request may be made after cancelling"));
+        let mut gui = AgentGui::default();
+        gui.net_ask_granted = true;
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        let text = json!({
+            "providers": [{
+                "id": "p1",
+                "name": "New",
+                "baseUrl": "https://new.example.com/v1",
+                "apiFormat": "openai-chat-completions",
+            }],
+        })
+        .to_string();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(
+                json!({ "op": "import-config", "data": text }).to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            mock.revealed_views().last().map(String::as_str),
+            Some(AUTH_DIALOG)
+        );
+        answer_auth_dialog(&mut gui, &mock, false, &[]);
+        assert!(mock.requests().is_empty(), "cancelling authorizes nothing");
+        assert_eq!(mock.opened_permissions(), 0);
+    }
+
+    #[test]
+    fn new_import_hosts_only_lists_enabled_unseen_askable_hosts() {
+        let provider = |id: &str, name: &str, base_url: &str, enabled: bool| store::Provider {
+            id: id.into(),
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key: String::new(),
+            api_format: "openai-chat-completions".into(),
+            extra_formats: Vec::new(),
+            models: Vec::new(),
+            enabled,
+        };
+        let old: std::collections::HashSet<String> =
+            ["seen.example.com".to_owned()].into_iter().collect();
+        let entries = new_import_hosts(
+            &old,
+            &[
+                provider("a", "A", "https://seen.example.com/v1", true),
+                provider("b", "B", "https://fresh.example.com/v1", true),
+                provider("c", "C", "https://fresh.example.com/api", true),
+                provider("d", "D", "https://off.example.com/v1", false),
+                provider("e", "E", "http://192.168.1.9:8080/v1", true),
+                provider("f", "F", "http://127.0.0.1:11434/v1", true),
+            ],
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.host.as_str()).collect::<Vec<_>>(),
+            ["fresh.example.com", "127.0.0.1"]
+        );
+        assert_eq!(entries[0].detail, "B, C");
+        assert_eq!(entries[1].detail, "F");
+    }
+
+    #[test]
+    fn background_detection_runs_a_batch_of_probes_in_one_tick() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert!(gui.probe_busy(), "opening a fresh panel queues the sweep");
+        gui.pump_probe_tick();
+        let detected = gui.detected.as_ref().expect("detection is loaded");
+        assert_eq!(
+            detected.len(),
+            agents::AGENTS.len(),
+            "all agents were processed in the same tick"
+        );
+        for entry in detected {
+            assert_eq!(entry.installed, Some(false), "{} is not installed", entry.id);
+            assert!(
+                entry.denied.is_some(),
+                "{} reports the withheld shell grant",
+                entry.id
+            );
+        }
+        assert!(gui.probes.is_empty());
+        assert!(gui.probe_queue.is_empty());
+        assert!(!gui.probe_busy(), "the sweep completed");
+    }
+
+    #[test]
+    fn background_probes_start_in_parallel_up_to_the_cap() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .unwrap();
+        gui.pump_probe_tick();
+        assert_eq!(
+            gui.probes.len(),
+            MAX_PARALLEL_PROBES,
+            "several agents are checked concurrently instead of one per tick"
+        );
+        assert_eq!(
+            gui.probe_queue.len(),
+            agents::AGENTS.len() - MAX_PARALLEL_PROBES,
+            "the rest wait for a free probe slot"
+        );
+        assert!(gui.probe_busy());
+    }
+
+    #[test]
+    fn the_status_bar_command_resumes_the_latest_pending_request_without_a_token() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "net:ask",
+            "net:api.example.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let allowed = Arc::new(AtomicBool::new(false));
+        let gate = allowed.clone();
+        mock.on_fetch(move |req| {
+            assert_eq!(req.url, "https://api.example.com/v1/models");
+            if !gate.load(Ordering::SeqCst) {
+                return Err(Error::Denied("net:api.example.com".into()));
+            }
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"data":[{"id":"m1"}]}"#.to_vec(),
+            })
+        });
+        let mut gui = AgentGui::default();
+        gui.net_ask_granted = true;
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(
+                json!({
+                    "op": "fetch-models",
+                    "id": "p1",
+                    "requestId": "r1",
+                    "baseUrl": "https://api.example.com/v1",
+                    "apiFormat": "openai-chat-completions",
+                    "apiKey": "k",
+                })
+                .to_string(),
+            ),
+            &mock.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            mock.status_items()[HOST_REQUEST_STATUS_ID].command.as_deref(),
+            Some("allow-api-host")
+        );
+
+        // A click on the status bar item (or the command palette entry) runs
+        // the command with no argument; the newest parked request is used.
+        allowed.store(true, Ordering::SeqCst);
+        Plugin::run_command(&mut gui, "allow-api-host", &mock.invocation(), None)
+            .expect("the status bar command runs");
+        assert!(gui.model_fetch.is_some(), "the approved request is in flight");
+        assert!(!mock.status_items().contains_key(HOST_REQUEST_STATUS_ID));
+        while gui.model_fetch.is_some() {
+            gui.pump_model_fetch();
+        }
+        let fetched = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|v| v["op"] == "models-fetched")
+            .next_back()
+            .expect("the result reaches the page");
+        assert_eq!(fetched["models"][0]["name"], "m1");
+    }
+
+    #[test]
+    fn untrusted_project_denial_is_not_reported_as_a_missing_permission() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:bash",
+            "process:zsh",
+        ]);
+        let denied = Error::Denied("project is not trusted for process execution".into());
+        assert!(untrusted_project_denial(&denied));
+        assert!(
+            !grant_refusal(&denied),
+            "project trust is not a capability/executable grant problem"
+        );
+        let agent = agents::spec("claude").unwrap();
+        let text = explain_spawn_error(agent, &denied);
+        assert!(text.contains("not trusted"), "{text}");
+        assert!(!text.contains("Settings › Plugins"), "{text}");
+        assert!(!text.contains("process:claude"), "{text}");
+
+        mock.set_project_root(Some("/project"));
+        mock.on_process("bash", |_, _| {
+            Err(Error::Denied("project is not trusted for process execution".into()))
+        });
+        mock.on_process("zsh", |_, _| {
+            Err(Error::Denied("project is not trusted for process execution".into()))
+        });
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            let _ = Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation());
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"reapprove","agent":"codex"}"#);
+        let codex = gui
+            .detected
+            .as_ref()
+            .and_then(|list| list.iter().find(|d| d.id == "codex"))
+            .expect("codex is tracked");
+        assert_eq!(codex.installed, Some(false));
+        assert!(codex.project_untrusted, "the trust refusal is reported as such");
+        assert_eq!(codex.denied_capability, None, "no permission is blamed");
+        assert_eq!(
+            mock.opened_permissions(),
+            0,
+            "the permissions page cannot fix an untrusted project"
         );
     }
 
@@ -10542,6 +13216,7 @@ mod provider_tests {
                     program: None,
                     denied: None,
                     denied_capability: None,
+                    project_untrusted: false,
                 })
                 .collect(),
         }

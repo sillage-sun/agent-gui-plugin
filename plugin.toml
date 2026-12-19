@@ -1,10 +1,10 @@
 id = "sillage-sun.agent-gui"
 name = "Agent GUI"
-version = "0.2.1"
+version = "0.2.2"
 description = """A GUI version for terminal coding agents — Claude Code CLI, CodeBuddy CLI, Codex CLI, DeepSeek Harness (`dsh`), OpenCode, Pi CLI and ZCode — inside OpenIDEA: pick an installed agent CLI, type a task, and chat with streamed replies, tool calls, permission modes, resumable per-project sessions and `@file` references. It also manages agent installs and versions, API providers and models, and generates commit messages. ZCode runs the community `zcode-app-cli` package, not the official build."""
 authors = ["Agent GUI contributors"]
 license = "MIT"
-change-notes = """0.2.1 — Republished under the sillage-sun plugin id (previously alice.agent-gui), with the 0.2.0 configuration import & export: one-click export and import of all API & model configuration (providers, API keys, enabled state, API formats and model lists) plus the commit-message settings under Settings › Import & export, with validation before replacing anything."""
+change-notes = """0.2.2 — Adds a modal dialog flow for API host permissions (including selecting hosts added by a configuration import), parallel agent version probing, clearer Restricted Mode guidance, more reliable npm install/update/uninstall handling (asynchronous npm prefix resolution and post-install verification), and assorted UI and localization fixes."""
 categories = ["ai", "tools"]
 icon = "icons/plugin.svg"
 engines.openidea = "^1.21"
@@ -101,6 +101,25 @@ icon = "icons/commit-message.svg"
 id = "allow-api-host"
 title = "Agent GUI: Allow API Host"
 category = "Agent GUI"
+
+# Opens Settings › Plugins at this plugin's permissions page. The notification
+# shown when a turn cannot start for lack of a process/executable grant carries
+# a button that runs this user-invoked command.
+[[contributes.commands]]
+id = "open-permissions"
+title = "Agent GUI: Open Permissions"
+category = "Agent GUI"
+
+# Modal dialog opened after importing a configuration that introduces new API
+# hosts. It lists the hosts with checkboxes; its buttons close the dialog, and
+# the resulting `closed` view event is a user-invoked call, which lets the
+# plugin request access so OpenIDEA shows its own host permission dialog.
+[[contributes.dialogs]]
+id = "host-permission"
+title = "Agent GUI: API Host Permission"
+web = "web/host-permission.html"
+width = 520
+height = 440
 
 [[contributes.menus]]
 menu = "editor.context"

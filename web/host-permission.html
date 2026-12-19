@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent GUI</title>
+<style>
+  :root {
+    --bg: var(--openidea-bg, #ffffff);
+    --fg: var(--openidea-fg, #24272c);
+    --fg-strong: var(--openidea-fg-strong, #15171a);
+    --fg-muted: var(--openidea-fg-muted, #6b7078);
+    --border: var(--openidea-border, #d7dae0);
+    --accent: var(--openidea-accent, #3871e1);
+    --fg-on-accent: var(--openidea-fg-on-accent, #ffffff);
+    --hover: var(--openidea-bg-hover, #f1f2f4);
+    --focus-ring: var(--openidea-focus-ring, var(--accent));
+    --font-ui: var(--openidea-font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
+    --font-size: var(--openidea-font-size, 13px);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+  body {
+    font-family: var(--font-ui);
+    font-size: var(--font-size);
+    line-height: 1.55;
+    display: flex;
+    flex-direction: column;
+  }
+  main { flex: 1; min-height: 0; overflow: auto; padding: 18px 20px 12px; }
+  h1 { margin: 0 0 10px; font-size: 15px; font-weight: 600; color: var(--fg-strong); }
+  p { margin: 0; overflow-wrap: anywhere; }
+  #message { color: var(--fg); }
+  #hint { margin-top: 8px; color: var(--fg-muted); font-size: 12px; }
+  #dialog-hosts { margin-top: 14px; }
+  .host-all {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0 6px;
+    color: var(--fg-muted);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .host-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 220px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .host-list li + li { border-top: 1px solid var(--border); }
+  .host-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 10px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .host-item:hover { background: var(--hover); }
+  .host-item input { margin: 3px 0 0; }
+  .host-text { min-width: 0; }
+  .host-name { display: block; color: var(--fg-strong); font-weight: 600; overflow-wrap: anywhere; }
+  .host-detail { display: block; color: var(--fg-muted); font-size: 12px; overflow-wrap: anywhere; }
+  footer {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 20px 16px;
+    border-top: 1px solid var(--border);
+  }
+  button {
+    min-width: 84px;
+    height: 30px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: var(--hover); }
+  button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+  button.primary {
+    border-color: transparent;
+    background: var(--accent);
+    color: var(--fg-on-accent);
+    font-weight: 600;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button:disabled { opacity: 0.6; cursor: default; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <main>
+    <h1 id="dialog-title"></h1>
+    <p id="dialog-message"></p>
+    <div id="dialog-hosts" hidden>
+      <label class="host-all">
+        <input type="checkbox" id="hosts-all" checked>
+        <span id="hosts-all-label"></span>
+      </label>
+      <ul id="host-list" class="host-list"></ul>
+    </div>
+    <p id="dialog-hint" hidden></p>
+  </main>
+  <footer>
+    <button id="dialog-cancel" type="button"></button>
+    <button id="dialog-allow" type="button" class="primary"></button>
+  </footer>
+<script>
+(function () {
+  var api = window.openidea;
+  if (!api) return;
+  var closed = false;
+  var fallbackTimer = 0;
+  var hostsMode = false;
+  var applyNeedsHost = false;
+
+  function el(id) { return document.getElementById(id); }
+
+  function closeDialog() {
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    fallbackTimer = 0;
+    try {
+      if (api.dialog && typeof api.dialog.close === "function") api.dialog.close();
+    } catch (_error) {}
+  }
+
+  function checkboxes() {
+    return Array.prototype.slice.call(
+      el("host-list").querySelectorAll('input[type="checkbox"]'),
+    );
+  }
+
+  function checkedHosts() {
+    return checkboxes().filter(function (box) { return box.checked; })
+      .map(function (box) { return box.value; });
+  }
+
+  function updateSelection() {
+    var boxes = checkboxes();
+    var checked = boxes.filter(function (box) { return box.checked; }).length;
+    var all = el("hosts-all");
+    if (all) {
+      all.checked = boxes.length > 0 && checked === boxes.length;
+      all.indeterminate = checked > 0 && checked < boxes.length;
+    }
+    if (applyNeedsHost) el("dialog-allow").disabled = checked === 0;
+  }
+
+  function choose(allow) {
+    if (closed) return;
+    var payload = { op: "auth-dialog-choice", allow: !!allow };
+    if (allow && hostsMode) payload.hosts = checkedHosts();
+    closed = true;
+    el("dialog-allow").disabled = true;
+    el("dialog-cancel").disabled = true;
+    api.postMessage(JSON.stringify(payload));
+    // The plugin acknowledges the choice before the dialog closes, so the
+    // choice is recorded before the user-invoked `closed` event arrives.
+    fallbackTimer = setTimeout(closeDialog, 2000);
+  }
+
+  function renderHosts(msg) {
+    var hosts = Array.isArray(msg.hosts) ? msg.hosts : [];
+    hostsMode = hosts.length > 0;
+    applyNeedsHost = hostsMode && msg.netAskGranted !== false;
+    el("dialog-hosts").hidden = !hostsMode;
+    var list = el("host-list");
+    list.textContent = "";
+    if (!hostsMode) return;
+    el("hosts-all-label").textContent = msg.selectAll || "";
+    hosts.forEach(function (entry) {
+      var host = typeof entry === "string" ? entry : String(entry.host || "");
+      var detail = typeof entry === "string" ? "" : String(entry.detail || "");
+      if (!host) return;
+      var item = document.createElement("li");
+      var label = document.createElement("label");
+      label.className = "host-item";
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = host;
+      box.checked = true;
+      box.addEventListener("change", updateSelection);
+      var text = document.createElement("span");
+      text.className = "host-text";
+      var name = document.createElement("span");
+      name.className = "host-name";
+      name.textContent = host;
+      text.appendChild(name);
+      if (detail) {
+        var note = document.createElement("span");
+        note.className = "host-detail";
+        note.textContent = detail;
+        text.appendChild(note);
+      }
+      label.appendChild(box);
+      label.appendChild(text);
+      item.appendChild(label);
+      list.appendChild(item);
+    });
+    el("hosts-all").checked = true;
+    el("hosts-all").indeterminate = false;
+  }
+
+  api.onMessage(function (raw) {
+    var msg;
+    try { msg = JSON.parse(raw); } catch (_error) { return; }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.op === "auth-dialog-content") {
+      closed = false;
+      el("dialog-allow").disabled = false;
+      el("dialog-cancel").disabled = false;
+      el("dialog-title").textContent = msg.title || "";
+      el("dialog-message").textContent = msg.message || "";
+      el("dialog-allow").textContent = msg.allow || "";
+      el("dialog-cancel").textContent = msg.cancel || "";
+      renderHosts(msg);
+      var hint = el("dialog-hint");
+      hint.textContent = msg.hint || "";
+      hint.hidden = !msg.hint;
+      updateSelection();
+    } else if (msg.op === "auth-dialog-ack") {
+      closeDialog();
+    }
+  });
+
+  el("hosts-all").addEventListener("change", function () {
+    var on = el("hosts-all").checked;
+    checkboxes().forEach(function (box) { box.checked = on; });
+    updateSelection();
+  });
+  el("dialog-allow").addEventListener("click", function () {
+    if (el("dialog-allow").disabled) return;
+    choose(true);
+  });
+  el("dialog-cancel").addEventListener("click", function () { choose(false); });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      choose(false);
+    }
+  });
+  el("dialog-allow").focus();
+  api.postMessage(JSON.stringify({ op: "auth-dialog-ready" }));
+})();
+</script>
+</body>
+</html>

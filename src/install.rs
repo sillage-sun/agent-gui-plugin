@@ -84,6 +84,11 @@ pub struct InstallJob {
     /// Ticks the current step has been running, so a slow but chatty step
     /// (npm printing progress every second) is never cut off.
     pub total_ticks: u32,
+    /// The npm global prefix that owns the installed launcher when it is not
+    /// the default one (`nvm`/`fnm`/another Node version): npm runs with
+    /// `--prefix=<this>` so the update or uninstall actually touches the
+    /// package the probe found. Empty means the default npm prefix.
+    pub npm_prefix: Option<String>,
 }
 
 impl InstallJob {
@@ -112,6 +117,7 @@ impl InstallJob {
             public_registry: false,
             idle_ticks: 0,
             total_ticks: 0,
+            npm_prefix: None,
         }
     }
 }

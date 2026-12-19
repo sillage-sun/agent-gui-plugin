@@ -131,23 +131,17 @@
             </button>
             <div id="agent-menu" class="popover-menu" role="listbox" hidden></div>
           </div>
-          <!-- Which configuration answers this agent: the CLI's own login and
-               settings, or one of the shared API providers configured under
-               API & models. A button + menu, because each entry carries the
-               provider's API format as its subtitle. -->
-          <div class="agent-picker" id="config-picker">
-            <button id="config-btn" type="button" class="chip-btn" data-i18n-aria="config.label" aria-haspopup="listbox" hidden>
-              <svg class="chip-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5L13.5 4.25V11.75L8 14.5L2.5 11.75V4.25L8 1.5Z" stroke="currentColor" stroke-linejoin="round" fill="none"/><path d="M2.5 4.25L8 7L13.5 4.25M8 7V14.5" stroke="currentColor" stroke-linejoin="round" fill="none"/></svg>
-              <span id="config-name" class="chip-label"></span>
-              <svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 6.25L8 9.75L4.5 6.25" stroke="currentColor" stroke-linecap="round" fill="none"/></svg>
-            </button>
-            <div id="config-menu" class="popover-menu" role="listbox" hidden></div>
-          </div>
-          <!-- The composer's value pickers are built from the same dropdown as
-               the settings page (a trigger + popover, the version picker's
-               shape), not native selects: an `<option>` cannot carry the row
-               states the panel uses, and the OS list ignored the theme. -->
-          <div id="model-picker" class="dropdown"></div>
+          <!-- Configuration and model share one picker: its menu shows the
+               configurations on the left and the hovered configuration's
+               models on the right. One chip keeps the footer row on a single
+               line in a narrow plugin window, and the route + model are
+               chosen in one place. -->
+          <div id="combo-picker" class="dropdown"></div>
+          <!-- The composer's remaining value pickers are built from the same
+               dropdown as the settings page (a trigger + popover, the version
+               picker's shape), not native selects: an `<option>` cannot carry
+               the row states the panel uses, and the OS list ignored the
+               theme. -->
           <div id="thinking-picker" class="dropdown"></div>
           <div id="permission-picker" class="dropdown"></div>
         </div>

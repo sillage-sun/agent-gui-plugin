@@ -1512,6 +1512,7 @@ mod tests {
                 program: None,
                 denied: Some("permission denied".into()),
                 denied_capability: Some("process:bash".into()),
+                project_untrusted: false,
             }],
         };
         let json = serde_json::to_string(&cache).unwrap();
@@ -2463,6 +2464,11 @@ pub struct AgentProbe {
     /// The `process:<program>` capability named by that refusal.
     #[serde(default)]
     pub denied_capability: Option<String>,
+    /// The project was in Restricted Mode (untrusted), so the host refused
+    /// every process launch before naming a capability. Persisted with the
+    /// same cache so the panel explains the real fix after a reload.
+    #[serde(default)]
+    pub project_untrusted: bool,
 }
 
 /// The detection cache, so opening the panel does not re-run every agent's
