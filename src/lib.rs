@@ -123,6 +123,11 @@ struct Run {
     output_last_at: u64,
     decode_ms: u64,
     ttft_ms: u64,
+    /// Live token/decode accounting of each running subagent, keyed by its
+    /// launch call id, fed from the subagent's own streamed messages so the
+    /// panel can show its consumption and speed before the CLI reports a final
+    /// total.
+    subagent_live: std::collections::HashMap<String, activity::SubagentLive>,
     /// The child reads stream-json user messages on stdin and can receive
     /// `control_response` lines (permission answers) while the turn runs, so
     /// its stdin stays open until the turn's result arrives.
@@ -222,10 +227,6 @@ pub struct AgentGui {
     /// A one-shot CLI agent run writing the title when the turn runs on the
     /// CLI's own login (no shared API provider to call directly).
     title_cli: Option<TitleCliRun>,
-    /// Whether OpenIDEA's built-in agent UI is shown (the host setting
-    /// `agents.showAgentUi`), as last read from or written to the IDE. `None`
-    /// until the host answers, so the panel falls back to the default (shown).
-    system_agent_ui: Option<bool>,
     /// The chats the panel shows in its extra tabs, by chat id. They are chats
     /// like any other — each runs its own turn in `runs` — but none of them is
     /// the panel's `active` chat: a turn in a tab must not move `state.active`,
@@ -1284,7 +1285,6 @@ impl AgentGui {
         // the About section and mirrors them back with `set-notify`.
         object.insert("notifyOnFinish".into(), json!(store::notify_on_finish()));
         object.insert("commitConfig".into(), store::commit_config_json());
-        object.insert("systemAgentUi".into(), json!(self.system_agent_ui.unwrap_or(true)));
         // The version cache is one storage record; reading it once for both
         // fields keeps a snapshot from parsing the same JSON twice.
         let (version_cache, version_errors) = store::version_cache_jsons();
@@ -1317,7 +1317,6 @@ impl AgentGui {
         object.insert("providerList".into(), store::providers_json());
         object.insert("notifyOnFinish".into(), json!(store::notify_on_finish()));
         object.insert("commitConfig".into(), store::commit_config_json());
-        object.insert("systemAgentUi".into(), json!(self.system_agent_ui.unwrap_or(true)));
         let (version_cache, version_errors) = store::version_cache_jsons();
         object.insert("versionCache".into(), version_cache);
         object.insert("versionErrors".into(), version_errors);
@@ -1458,13 +1457,19 @@ impl AgentGui {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        let original_text = text.clone();
         let msg_chat_id = msg
             .get("chatId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
+        let rewrite_from = msg
+            .get("rewriteFrom")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let incoming = incoming_attachments(msg);
-        if text.is_empty() && incoming.is_empty() {
+        if text.is_empty() && incoming.is_empty() && rewrite_from.is_none() {
             self.send_to_page(&json!({
                 "op": "send-rejected",
                 "chatId": msg_chat_id.as_deref().unwrap_or_default(),
@@ -1476,7 +1481,7 @@ impl AgentGui {
         for error in &attachment_errors {
             self.send_to_page(&json!({ "op": "toast", "level": "warning", "text": error }));
         }
-        if text.is_empty() && materialized.is_empty() {
+        if text.is_empty() && materialized.is_empty() && rewrite_from.is_none() {
             self.send_to_page(&json!({
                 "op": "send-rejected",
                 "chatId": msg_chat_id.as_deref().unwrap_or_default(),
@@ -1505,17 +1510,6 @@ impl AgentGui {
             reference_lines.join("\n")
         } else {
             format!("{text}\n\n{}", reference_lines.join("\n"))
-        };
-        let attachment_note = if materialized.is_empty() {
-            String::new()
-        } else {
-            let mut note = String::from(
-                "The user attached the file(s) listed above to this message.",
-            );
-            if !image_paths.is_empty() {
-                note.push_str(" Use the Read tool to view the attached image(s) before answering.");
-            }
-            note
         };
         text = display_text;
         // Which chat this turn belongs to (`chatId`), defaulting to the one on
@@ -1619,18 +1613,31 @@ impl AgentGui {
         // drop the old message and everything after it before appending the
         // edited turn. The native CLI session is dropped too, so a resumable
         // agent answers the kept transcript plus the edited question instead
-        // of the branch it still remembers internally.
-        if let Some(rewrite_from) = msg
-            .get("rewriteFrom")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
+        // of the branch it still remembers internally. The replaced turn's
+        // attachments are carried over so an edited message keeps its files.
+        let mut carried_attachments: Vec<store::MessageAttachment> = Vec::new();
+        if let Some(rewrite_from) = rewrite_from.as_deref() {
             match chat
                 .messages
                 .iter()
                 .position(|m| m.id == rewrite_from && m.role == "user")
             {
                 Some(index) => {
+                    let carried = chat.messages[index].attachments.clone();
+                    if text.is_empty() && materialized.is_empty() && carried.is_empty() {
+                        let id = chat.id.clone();
+                        if self.chat.is_none() {
+                            self.chat = Some(chat);
+                        } else {
+                            self.background.insert(id, chat);
+                        }
+                        self.send_to_page(&json!({
+                            "op": "send-rejected",
+                            "chatId": msg_chat_id.as_deref().unwrap_or_default(),
+                        }));
+                        return Ok(());
+                    }
+                    carried_attachments = carried;
                     chat.messages.truncate(index);
                     chat.native_session = None;
                     chat.todos.clear();
@@ -1649,6 +1656,42 @@ impl AgentGui {
                 }
             }
         }
+        if !carried_attachments.is_empty() {
+            let mut carried_reference_lines = Vec::new();
+            let mut image_index = materialized.iter().filter(|item| item.image).count();
+            for attachment in carried_attachments.iter().filter(|item| item.image) {
+                image_index += 1;
+                carried_reference_lines
+                    .push(format!("[Image #{image_index}: `{}`]", attachment.path));
+            }
+            let mut file_index = materialized.iter().filter(|item| !item.image).count();
+            for attachment in carried_attachments.iter().filter(|item| !item.image) {
+                file_index += 1;
+                carried_reference_lines
+                    .push(format!("[File #{file_index}: `{}`]", attachment.path));
+            }
+            if !carried_reference_lines.is_empty() {
+                if text.is_empty() {
+                    text = carried_reference_lines.join("\n");
+                } else {
+                    text = format!("{text}\n\n{}", carried_reference_lines.join("\n"));
+                }
+            }
+        }
+        let has_attachments = !materialized.is_empty() || !carried_attachments.is_empty();
+        let attachment_note = if !has_attachments {
+            String::new()
+        } else {
+            let mut note = String::from(
+                "The user attached the file(s) listed above to this message.",
+            );
+            if materialized.iter().any(|item| item.image)
+                || carried_attachments.iter().any(|item| item.image)
+            {
+                note.push_str(" Use the Read tool to view the attached image(s) before answering.");
+            }
+            note
+        };
         if !chat.messages.is_empty()
             && (chat.agent != agent.id || chat.native_provider != route_provider)
         {
@@ -1671,13 +1714,34 @@ impl AgentGui {
         // conversation asks for one: once any message exists — or the chat
         // already carries a title (generated or renamed) — a follow-up
         // question must never call the title generator again.
+        // The title describes what the user typed, not the materialised
+        // attachment reference lines appended to `text` (those leak the local
+        // plugin path). An attachment-only first message falls back to "Chat".
+        let title_source = if original_text.is_empty() {
+            "Chat"
+        } else {
+            original_text.as_str()
+        };
         let fresh_title = chat.messages.is_empty() && chat.title == "New chat";
         let title_fallback = if fresh_title {
-            store::fallback_title(&text)
+            store::fallback_title(title_source)
         } else {
             String::new()
         };
-        let user = Message::user(new_id("msg"), text.clone());
+        let mut user = Message::user(new_id("msg"), text.clone());
+        if has_attachments {
+            user.display_text = Some(original_text.clone());
+            user.attachments = materialized
+                .iter()
+                .map(|item| store::MessageAttachment {
+                    name: item.name.clone(),
+                    mime: item.mime.clone(),
+                    path: item.path.clone(),
+                    image: item.image,
+                })
+                .chain(carried_attachments.iter().cloned())
+                .collect();
+        }
         let mut assistant = Message::assistant(new_id("msg"));
         // Stamp the reply with the agent that writes it. The chat's own `agent`
         // is what the *next* turn uses; switching it must not relabel replies
@@ -1891,6 +1955,7 @@ impl AgentGui {
                 output_last_at: 0,
                 decode_ms: 0,
                 ttft_ms: 0,
+                subagent_live: std::collections::HashMap::new(),
                 stream_input,
                 permission,
                 change_observations: std::collections::HashMap::new(),
@@ -1950,7 +2015,7 @@ impl AgentGui {
                             &chat_id,
                             &expected_title,
                             &title_fallback,
-                            &text,
+                            title_source,
                             route,
                             &title_model,
                         );
@@ -1963,7 +2028,7 @@ impl AgentGui {
                         &chat_id,
                         &expected_title,
                         &title_fallback,
-                        &text,
+                        title_source,
                         agent,
                         &program,
                         model.as_deref(),
@@ -2481,6 +2546,7 @@ impl AgentGui {
         let mut todos = chat.todos.clone();
         let mut subagents = chat.subagents.clone();
         let mut activity_changed = activity::Changed::default();
+        let mut subagent_live_changed = false;
 
         let Some(message) = chat.messages.iter_mut().find(|m| m.id == message_id) else {
             self.runs.insert(chat_id.to_owned(), run);
@@ -2859,8 +2925,8 @@ impl AgentGui {
                     description,
                 } => {
                     let update = activity::SubagentUpdate {
-                        id,
-                        agent_id,
+                        id: id.clone(),
+                        agent_id: agent_id.clone(),
                         status,
                         summary,
                         duration_ms,
@@ -2871,6 +2937,35 @@ impl AgentGui {
                     };
                     if activity::on_subagent_update(&mut subagents, &update, epoch_ms()) {
                         activity_changed.subagents = true;
+                    }
+                    if let Some(tokens) = tokens {
+                        let row_id = subagent_live_row_id(&subagents, &id)
+                            .or_else(|| subagent_live_row_id(&subagents, &agent_id));
+                        if let Some(row_id) = row_id {
+                            run.subagent_live.entry(row_id).or_default().report_tokens(tokens);
+                            subagent_live_changed = true;
+                        }
+                    }
+                }
+                AgentEvent::SubagentOutput { id, text } => {
+                    if let Some(row_id) = subagent_live_row_id(&subagents, &id) {
+                        let live = run.subagent_live.entry(row_id).or_default();
+                        live.note_output(poll_at, activity::estimate_output_tokens(&text));
+                        subagent_live_changed = true;
+                    }
+                }
+                AgentEvent::SubagentUsage { id, usage } => {
+                    if let Some(row_id) = subagent_live_row_id(&subagents, &id) {
+                        run.subagent_live.entry(row_id).or_default().note_usage(usage);
+                        subagent_live_changed = true;
+                    }
+                }
+                AgentEvent::SubagentPause { id } => {
+                    if let Some(row_id) = subagent_live_row_id(&subagents, &id)
+                        && let Some(live) = run.subagent_live.get_mut(&row_id)
+                        && live.pause()
+                    {
+                        subagent_live_changed = true;
                     }
                 }
                 AgentEvent::Session(id) => session = Some(id),
@@ -2997,10 +3092,19 @@ impl AgentGui {
             .rewound
             .then(|| json!({ "text": message.text, "thinking": message.thinking, "segments": message.segments }));
         run.rewound = false;
+        // Fold each subagent's live stream accounting into its row so the panel
+        // can show its consumption and speed before the CLI reports a final
+        // total.
+        for row in &mut subagents {
+            if let Some(live) = run.subagent_live.get_mut(&row.id) {
+                subagent_live_changed |= live.apply(row);
+            }
+        }
         if activity_changed.todos {
             chat.todos = todos;
         }
-        if activity_changed.subagents {
+        let subagents_updated = activity_changed.subagents || subagent_live_changed;
+        if subagents_updated {
             chat.subagents = subagents;
         }
         chat.updated = now();
@@ -3018,7 +3122,7 @@ impl AgentGui {
         let due = ended
             || !tool_events.is_empty()
             || activity_changed_any
-            || text_len != run.saved_len
+            || (subagent_live_changed || text_len != run.saved_len)
                 && now_ms.saturating_sub(run.saved_at) >= SAVE_INTERVAL_MS;
         if due {
             run.saved_at = now_ms;
@@ -3037,6 +3141,7 @@ impl AgentGui {
             || !change_events.is_empty()
             || usage_touched
             || activity_changed_any
+            || subagent_live_changed
         {
             let mut payload = json!({
                 "op": "stream",
@@ -3061,7 +3166,7 @@ impl AgentGui {
             if activity_changed.todos {
                 payload["todos"] = json!(&chat.todos);
             }
-            if activity_changed.subagents {
+            if subagents_updated {
                 payload["subagents"] = json!(&chat.subagents);
             }
             self.send_to_page(&payload);
@@ -4207,44 +4312,6 @@ impl AgentGui {
                 }));
             }
         }
-    }
-
-    /// Reads OpenIDEA's built-in agent UI visibility from the host. A host
-    /// without the action (an older IDE) leaves the last value untouched.
-    fn refresh_system_agent_ui(&mut self) {
-        if let Ok(Some(value)) = host::execute_command("agents.getAgentUiVisible", None) {
-            self.system_agent_ui = Some(value.trim() != "false");
-        }
-    }
-
-    /// Answers the panel's System Agent toggle: reads the host's current value,
-    /// or sets it when `show` is present, then replies with the effective one.
-    fn op_system_agent_ui(&mut self, msg: &Value) {
-        if let Some(show) = msg.get("show").and_then(Value::as_bool) {
-            let arg = if show { "true" } else { "false" };
-            match host::execute_command("agents.setAgentUiVisible", Some(arg)) {
-                Ok(_) => self.system_agent_ui = Some(show),
-                Err(error) => {
-                    // An installed IDE built before the `agents.setAgentUiVisible`
-                    // action answers NotFound; say what to update instead of
-                    // showing the raw command id.
-                    let text = match error {
-                        Error::NotFound(_) => "This OpenIDEA build has no agent-UI toggle yet. \
-                            Rebuild or update OpenIDEA from the source that includes the \
-                            `agents.setAgentUiVisible` action, then try again."
-                            .to_owned(),
-                        other => other.to_string(),
-                    };
-                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": text }));
-                }
-            }
-        } else {
-            self.refresh_system_agent_ui();
-        }
-        self.send_to_page(&json!({
-            "op": "system-agent-ui",
-            "visible": self.system_agent_ui.unwrap_or(true),
-        }));
     }
 
     /// Generates a commit message for the pending commit and writes it into the
@@ -5711,7 +5778,6 @@ impl AgentGui {
                     // list refreshed (a background turn finished): it carries no
                     // transcript, so a 300-message chat is not serialized for a
                     // change to the history list.
-                    self.refresh_system_agent_ui();
                     if msg.get("light").and_then(Value::as_bool).unwrap_or(false) {
                         self.state_snapshot();
                     } else {
@@ -5740,6 +5806,23 @@ impl AgentGui {
             "attach-ack" => {
                 if let Some(seq) = msg.get("seq").and_then(Value::as_u64) {
                     self.clear_compose_if(seq);
+                }
+                Ok(())
+            }
+            "attachment-data" => {
+                let path = msg.get("path").and_then(Value::as_str).unwrap_or_default();
+                let mime = msg.get("mime").and_then(Value::as_str).unwrap_or_default();
+                match attachment_data_url(path, mime) {
+                    Ok(data_url) => self.send_to_page(&json!({
+                        "op": "attachment-data",
+                        "path": path,
+                        "dataUrl": data_url,
+                    })),
+                    Err(error) => self.send_to_page(&json!({
+                        "op": "attachment-data",
+                        "path": path,
+                        "error": error,
+                    })),
                 }
                 Ok(())
             }
@@ -5863,13 +5946,6 @@ impl AgentGui {
                     self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
                 }
                 self.snapshot(json!({}));
-                Ok(())
-            }
-            // Show/hide OpenIDEA's built-in agent UI (the right-sidebar
-            // Agents button, its commit-message button, its Send to Agent
-            // context menus and status bar item) through the host setting.
-            "system-agent-ui" => {
-                self.op_system_agent_ui(&msg);
                 Ok(())
             }
             // The Settings › Commit form: the agent/provider/model and extra
@@ -7198,6 +7274,18 @@ fn merge_models(mut known: Vec<String>, help: &str) -> Vec<String> {
 
 /// The prompt for one turn. Resumable agents get the message alone; the rest
 /// get the recent conversation as context.
+/// Resolves a live subagent event id (Claude's parent tool-use id or a runtime
+/// agent id) to the row key shared by `subagents` and `subagent_live`.
+fn subagent_live_row_id(subagents: &[store::Subagent], id: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    subagents
+        .iter()
+        .find(|row| row.id == id || (!row.agent_id.is_empty() && row.agent_id == id))
+        .map(|row| row.id.clone())
+}
+
 fn resolve_prompt(chat: &Chat, assistant_id: &str, native_history: bool) -> String {
     let Some(last_index) = chat
         .messages
@@ -7639,6 +7727,8 @@ struct IncomingAttachment {
 struct MaterializedAttachment {
     path: String,
     image: bool,
+    name: String,
+    mime: String,
 }
 
 const MAX_ATTACHMENT_BYTES: usize = 8 << 20;
@@ -7725,6 +7815,74 @@ fn decode_base64(raw: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Standard padded base64, matching [`decode_base64`] for the attachment-data
+/// reply the page turns into a data URL.
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Read one materialised image from the plugin directory as an image data URL.
+/// Only our own `pasted-*` files directly inside `plugin_dir()` are readable.
+fn attachment_name_in_plugin_dir(path: &str, dir: &str) -> Result<String, String> {
+    // The plugin runs on WASI (where `Path` only splits on `/`), while the host
+    // may be Windows and also treats `\` as a separator. Reject backslashes up
+    // front so `<dir>/pasted-x\..\secret` cannot pass the basename check and
+    // then resolve to a sibling file on the host.
+    if path.contains('\\') || path.contains('\0') {
+        return Err("invalid attachment path".into());
+    }
+    let target = std::path::Path::new(path);
+    if target.parent() != Some(std::path::Path::new(dir)) {
+        return Err("invalid attachment path".into());
+    }
+    let name = target.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || !name.starts_with("pasted-")
+    {
+        return Err("invalid attachment path".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn attachment_data_url(path: &str, mime: &str) -> Result<String, String> {
+    let dir = host::fs::plugin_dir().map_err(|error| error.to_string())?;
+    attachment_name_in_plugin_dir(path, &dir)?;
+    let lowered = mime.trim().to_ascii_lowercase();
+    let subtype = lowered.strip_prefix("image/").unwrap_or_default();
+    if subtype.is_empty()
+        || !subtype
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err("unsupported attachment type".into());
+    }
+    let bytes = host::fs::read_bytes(path).map_err(|error| error.to_string())?;
+    Ok(format!("data:{lowered};base64,{}", encode_base64(&bytes)))
 }
 
 fn extension_for_mime(mime: &str) -> &'static str {
@@ -7818,6 +7976,8 @@ fn materialize_attachments(
         result.push(MaterializedAttachment {
             path,
             image: attachment.mime.trim().to_ascii_lowercase().starts_with("image/"),
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
         });
     }
     result
@@ -9301,6 +9461,9 @@ mod tests {
             started_at: 1,
             duration_ms: 0,
             tokens: 0,
+            output_tokens: 0,
+            decode_ms: 0,
+            live_estimated: false,
             tools: 0,
             background: true,
         });
@@ -9315,6 +9478,9 @@ mod tests {
             started_at: 1,
             duration_ms: 0,
             tokens: 0,
+            output_tokens: 0,
+            decode_ms: 0,
+            live_estimated: false,
             tools: 0,
             background: false,
         });
@@ -10002,6 +10168,9 @@ mod provider_tests {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello".as_slice());
         assert_eq!(decode_base64("data:image/png;base64,aGk=").unwrap(), b"hi".as_slice());
         assert!(decode_base64("not base64!").is_err());
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        assert_eq!(encode_base64(&[0, 255, 128]), "AP+A");
         assert_eq!(safe_attachment_name("../evil shot.png", "image/png", 0), "evil_shot.png");
         assert_eq!(safe_attachment_name("photo", "image/jpeg", 1), "photo.jpg");
         // The incoming JSON shape the page posts is read with either key set.
@@ -10015,6 +10184,103 @@ mod provider_tests {
         assert_eq!(incoming.len(), 2);
         assert_eq!(incoming[0].mime, "image/png");
         assert_eq!(incoming[1].name, "notes.txt");
+    }
+
+    #[test]
+    fn attachment_data_reads_only_materialized_images_in_the_plugin_dir() {
+        use openidea_plugin::mock::MockHost;
+        let _mock = MockHost::install().with_capabilities(&[]);
+        let dir = host::fs::plugin_dir().expect("plugin dir");
+        let path = format!("{dir}/pasted-1-0-shot.png");
+        host::fs::write_bytes(&path, b"hi").expect("write attachment");
+        assert_eq!(
+            attachment_data_url(&path, "image/png").unwrap(),
+            "data:image/png;base64,aGk="
+        );
+        assert!(attachment_data_url("/etc/passwd", "image/png").is_err());
+        assert!(attachment_data_url(&path, "text/plain").is_err());
+        assert!(attachment_data_url(&path, "image/png;evil").is_err());
+        let sibling = format!("{dir}/not-ours.png");
+        assert!(attachment_data_url(&sibling, "image/png").is_err());
+        // A backslash is a separator on a Windows host even though WASI's Path
+        // treats it as an ordinary filename character.
+        assert!(attachment_name_in_plugin_dir(&format!("{dir}/pasted-x\\..\\secret"), &dir).is_err());
+        assert!(attachment_name_in_plugin_dir(&format!("{dir}/pasted-x\\secret.png"), &dir).is_err());
+        assert!(attachment_name_in_plugin_dir(&format!("{dir}/pasted-x/../secret"), &dir).is_err());
+    }
+
+    #[test]
+    fn editing_an_attached_question_keeps_its_attachments() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            let _ = Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation());
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat_id = gui.chat.as_ref().expect("chat").id.clone();
+        let path = "/openidea/plugin-data/mock/files/pasted-1-0-shot.png".to_owned();
+        let user_id = {
+            let chat = gui.chat.as_mut().expect("chat");
+            chat.title = "Existing".into();
+            let mut user = store::Message::user(
+                "user-att".into(),
+                format!("look\n\n[Image #1: `{path}`]"),
+            );
+            user.display_text = Some("look".into());
+            user.attachments = vec![store::MessageAttachment {
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                path: path.clone(),
+                image: true,
+            }];
+            chat.messages.push(user);
+            "user-att"
+        };
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"send","text":"look edited","agent":"opencode","chatId":"{chat_id}","rewriteFrom":"{user_id}"}}"#
+            ),
+        );
+        let chat = gui.chat.as_ref().expect("chat");
+        let user = &chat.messages[0];
+        assert_eq!(user.text, format!("look edited\n\n[Image #1: `{path}`]"));
+        assert_eq!(user.display_text.as_deref(), Some("look edited"));
+        assert_eq!(user.attachments.len(), 1);
+        assert_eq!(user.attachments[0].path, path);
+        let edited_user_id = user.id.clone();
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat_id}"}}"#));
+
+        // An attachment-only rewrite (clearing the caption) is accepted and
+        // keeps the carried attachment reference.
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"send","text":"","agent":"opencode","chatId":"{chat_id}","rewriteFrom":"{edited_user_id}"}}"#
+            ),
+        );
+        let chat = gui.chat.as_ref().expect("chat");
+        let user = &chat.messages[0];
+        assert_eq!(user.text, format!("[Image #1: `{path}`]"));
+        assert_eq!(user.display_text.as_deref(), Some(""));
+        assert_eq!(user.attachments.len(), 1);
+        assert_eq!(user.attachments[0].path, path);
+    }
+
+    #[test]
+    fn subagent_live_ids_match_row_or_agent_ids() {
+        let rows = vec![store::Subagent {
+            id: "call_1".into(),
+            agent_id: "agent_9".into(),
+            ..store::Subagent::default()
+        }];
+        assert_eq!(subagent_live_row_id(&rows, "call_1").as_deref(), Some("call_1"));
+        assert_eq!(subagent_live_row_id(&rows, "agent_9").as_deref(), Some("call_1"));
+        assert_eq!(subagent_live_row_id(&rows, ""), None);
+        assert_eq!(subagent_live_row_id(&rows, "other"), None);
     }
 
     #[test]

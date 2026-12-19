@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 const MAX_CHATS_PER_PROJECT: usize = 40;
 const MAX_MESSAGES: usize = 300;
 const MAX_TOOL_OUTPUT: usize = 16 * 1024;
+const TRUNCATION_SUFFIX: &str = "\n… (truncated)";
 /// Default cap on one reply's text (and thinking), in bytes: the schema's
 /// `maxOutputKb` default of 512 KiB. The live limit is configurable through
 /// `set_max_message_text`.
@@ -351,6 +352,17 @@ pub struct Subagent {
     pub duration_ms: u64,
     #[serde(default)]
     pub tokens: u64,
+    /// Output tokens this subagent produced so far (including any live estimate
+    /// from its streamed text), for the live speed figure.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_tokens: u64,
+    /// Time this subagent spent generating output, tool waits excluded, in ms.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decode_ms: u64,
+    /// True while `tokens`/`output_tokens` include output estimated from
+    /// streamed text rather than only provider-reported counts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub live_estimated: bool,
     #[serde(default)]
     pub tools: u64,
     /// True for background agents whose launch result only acknowledges the
@@ -363,8 +375,28 @@ fn default_subagent_status() -> String {
     "running".into()
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// One file/image attached to a user message. The bytes live in the plugin's
+/// private directory; the page resolves an image's `path` through the
+/// `attachment-data` operation when it needs to draw it after a reload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageAttachment {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub image: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -375,6 +407,13 @@ pub struct Message {
     pub role: String,
     #[serde(default)]
     pub text: String,
+    /// User-facing text for a user message whose `text` carries the generated
+    /// attachment reference lines for the model. Absent on older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    /// Files/images attached to this user message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
     pub thinking: String,
     /// The reply as ordered stretches. `text` and `thinking` above stay the
@@ -412,6 +451,8 @@ impl Message {
             id,
             role: "user".into(),
             text,
+            display_text: None,
+            attachments: Vec::new(),
             thinking: String::new(),
             segments: Vec::new(),
             tools: Vec::new(),
@@ -429,6 +470,8 @@ impl Message {
             id,
             role: "assistant".into(),
             text: String::new(),
+            display_text: None,
+            attachments: Vec::new(),
             thinking: String::new(),
             segments: Vec::new(),
             tools: Vec::new(),
@@ -444,7 +487,30 @@ impl Message {
     /// Keeps one message within its size caps.
     pub fn trim(&mut self) {
         let limit = max_message_text();
-        truncate(&mut self.text, limit);
+        if self.text.len() > limit {
+            // Attachment reference lines live at the tail of a user message's
+            // model-facing text. Keep them when the body is capped so the model
+            // still receives the attached file paths.
+            let (body, references) = split_attachment_references(&self.text);
+            let body = body.to_owned();
+            let references = references.to_owned();
+            if !body.is_empty() && !references.is_empty() {
+                let separator = "\n\n";
+                let fixed = references.len() + separator.len();
+                if fixed + TRUNCATION_SUFFIX.len() < limit {
+                    let mut body = body;
+                    truncate(&mut body, limit - fixed - TRUNCATION_SUFFIX.len());
+                    self.text = format!("{body}{separator}{references}");
+                } else {
+                    truncate(&mut self.text, limit);
+                }
+            } else {
+                truncate(&mut self.text, limit);
+            }
+        }
+        if let Some(display) = self.display_text.as_mut() {
+            truncate(display, limit);
+        }
         truncate(&mut self.thinking, limit);
         trim_segments(&mut self.segments, limit);
         for tool in &mut self.tools {
@@ -1268,7 +1334,7 @@ fn trim_segments(segments: &mut Vec<Segment>, max: usize) {
                 cut -= 1;
             }
             segment.text.truncate(cut);
-            segment.text.push_str("\n… (truncated)");
+            segment.text.push_str(TRUNCATION_SUFFIX);
             used[slot] = max;
         } else {
             used[slot] += segment.text.len();
@@ -1280,6 +1346,47 @@ fn trim_segments(segments: &mut Vec<Segment>, max: usize) {
     *segments = kept;
 }
 
+/// Whether one trailing line is an attachment reference generated for a user
+/// turn: `[Image #N: `path`]` or `[File #N: `path`]`.
+fn is_attachment_reference_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some(rest) = rest
+        .strip_prefix("Image #")
+        .or_else(|| rest.strip_prefix("File #"))
+    else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+    digits > 0 && rest[digits..].starts_with(": `") && rest.ends_with("`]")
+}
+
+/// Splits a message body from the trailing attachment reference lines appended
+/// by `op_send`, so trimming the body never cuts the references off.
+fn split_attachment_references(text: &str) -> (&str, &str) {
+    let mut reference_start = text.len();
+    let mut cursor = text.len();
+    while cursor > 0 {
+        let line_start = text[..cursor].rfind('\n').map(|index| index + 1).unwrap_or(0);
+        let line = text[line_start..cursor].trim_end_matches('\r');
+        if !is_attachment_reference_line(line) {
+            break;
+        }
+        reference_start = line_start;
+        if line_start == 0 {
+            break;
+        }
+        cursor = line_start - 1;
+    }
+    if reference_start >= text.len() {
+        return (text, "");
+    }
+    let references = &text[reference_start..];
+    let body = text[..reference_start].trim_end_matches('\n');
+    (body, references)
+}
+
 fn truncate(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
@@ -1289,7 +1396,7 @@ fn truncate(text: &mut String, max: usize) {
         cut -= 1;
     }
     text.truncate(cut);
-    text.push_str("\n… (truncated)");
+    text.push_str(TRUNCATION_SUFFIX);
 }
 
 fn now() -> u64 {
@@ -1646,6 +1753,27 @@ mod tests {
         .unwrap();
         assert_eq!(tool.group, None);
         assert!(serde_json::to_string(&tool).unwrap().find("group").is_none());
+    }
+
+    #[test]
+    fn trimming_keeps_attachment_references_and_caps_display_text() {
+        let limit = max_message_text();
+        let references = "[Image #1: `/plugin/pasted-1-0-shot.png`]\n[File #2: `/plugin/pasted-1-1-notes.txt`]";
+        let mut message = Message::user(
+            "u1".into(),
+            format!("{}\n\n{references}", "x".repeat(limit + 200)),
+        );
+        message.display_text = Some("y".repeat(limit + 200));
+        message.trim();
+        assert!(message.text.ends_with(references), "references survive trimming");
+        assert!(message.text.len() <= limit, "trimmed text stays within the cap");
+        assert!(message.text.contains("(truncated)"));
+        let display = message.display_text.unwrap();
+        assert!(display.ends_with("(truncated)"));
+        assert!(display.len() <= limit + TRUNCATION_SUFFIX.len());
+        // A plain message without attachment references trims as before.
+        let (body, refs) = split_attachment_references("plain text");
+        assert_eq!((body, refs), ("plain text", ""));
     }
 
     #[test]

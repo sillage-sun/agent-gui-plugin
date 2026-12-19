@@ -120,9 +120,8 @@ OpenIDEA 中的终端编程智能体对话面板，基于 OpenIDEA 的 WebAssemb
 
 ### 设置与界面
 
-- 设置页分为六个分区：**智能体**、**API 与模型**、**提交信息**、**导入与导出**、**系统 Agent**、**关于**。
+- 设置页分为五个分区：**智能体**、**API 与模型**、**提交信息**、**导入与导出**、**关于**。
 - **导入与导出**：一键导出/导入全部 API 与模型配置（含 API Key、启用状态与模型列表）和提交信息配置；导出会把 JSON 复制到剪贴板并显示在弹窗中，可继续复制或使用「保存为文件」导出为 JSON 文件；导入支持粘贴或选择 JSON 文件，替换前由插件校验格式，校验失败不会改动任何配置。
-- **系统 Agent**：一键显示或隐藏 OpenIDEA 内置的 Agent 界面（右侧栏 Agents 按钮、提交信息按钮、“发送到 Agent”菜单与状态栏项），通过宿主 `agents.getAgentUiVisible` / `agents.setAgentUiVisible` 读写（依赖 `ide.commands` 能力）。
 - **关于**：命令与快捷键说明、授权原因说明以及“任务结束发送通知”开关。
 - **主题**：使用主题变量与 expui 图标集，适配浅色、深色与高对比度主题。
 - **双语界面**：界面语言跟随 IDE 设置，提供中文与英文。面板内文案由 `web/i18n.js` 维护；插件清单文本（描述、更新说明、权限原因、设置字段）由 `locales/zh.json` 提供中文翻译。
@@ -188,7 +187,6 @@ openidea-plugin link           # 将当前目录链接到 IDE（开发时免安�
 | `editor.read` | 读取选中代码与右键文件（发送选中内容 / 发送文件路径） |
 | `vcs.read` | 读取待提交变更与 diff，用于生成提交信息 |
 | `vcs.write` | 将生成的提交信息写入提交窗口或对话框 |
-| `ide.commands` | 在 设置 › 系统 Agent 中显示/隐藏 OpenIDEA 内置 Agent 界面 |
 | `events` | 在项目关闭/切换时通知面板，丢弃旧项目的会话与历史并加载新项目的 |
 | `process:zsh`、`process:bash` | 在 macOS/Linux 上通过所选 shell 运行智能体 CLI、npm 与版本检查（优先 bash，回退 zsh） |
 | `process:powershell`、`process:pwsh`、`process:cmd` | 在 Windows 上通过所选 shell 运行上述命令（优先 powershell，其次 pwsh，最后回退 cmd） |
@@ -244,11 +242,11 @@ API 地址由用户自由配置，因此插件不预声明具体主机，也不�
 
 **页面 → 插件（主要操作）**
 
-`ready`、`send`（携带 `chatId`）、`cancel`、`permission-response`、`new-chat`、`open-chat`、`delete-chat`、`delete-chats`、`rename-chat`、`tab-chat`、`tab-focus`、`tab-close`、`files`、`open`、`diff`、`revert`、`revert-many`、`prefs`、`set-notify`、`set-commit-config`、`system-agent-ui`、`refresh-agents`、`install`、`update`、`downgrade`、`uninstall`、`cancel-job`、`versions`、`fetch-models`、`provider-key`、`save-provider`、`delete-provider`、`toggle-provider`、`permissions`、`open-url`、`setup`、`locale` 等。
+`ready`、`send`（携带 `chatId`）、`cancel`、`permission-response`、`new-chat`、`open-chat`、`delete-chat`、`delete-chats`、`rename-chat`、`tab-chat`、`tab-focus`、`tab-close`、`files`、`open`、`diff`、`revert`、`revert-many`、`prefs`、`set-notify`、`set-commit-config`、`refresh-agents`、`install`、`update`、`downgrade`、`uninstall`、`cancel-job`、`versions`、`fetch-models`、`provider-key`、`save-provider`、`delete-provider`、`toggle-provider`、`permissions`、`open-url`、`setup`、`locale` 等。
 
 **插件 → 页面（主要事件）**
 
-`snapshot`、`agents`、`accepted`、`stream`、`tool`、`tool-result`、`done`、`permission-request`、`permission-cancel`、`changes`、`revert`、`reverted`、`files`、`title`、`tab-chat`、`system-agent-ui`、`job`、`versions`、`versions-loading`、`models-fetched`、`provider-key`、`toast`、`insert`、`selection`、`attach`、`focus`、`new-chat`、`locale` 等。
+`snapshot`、`agents`、`accepted`、`stream`、`tool`、`tool-result`、`done`、`permission-request`、`permission-cancel`、`changes`、`revert`、`reverted`、`files`、`title`、`tab-chat`、`job`、`versions`、`versions-loading`、`models-fetched`、`provider-key`、`toast`、`insert`、`selection`、`attach`、`focus`、`new-chat`、`locale` 等。
 
 - 每次宿主调用都有 5 秒上限，插件 actor 按顺序处理消息；耗时操作在定时器上异步进行：智能体进程输出按定时器轮询（默认约 250 ms）、版本探测每个定时器周期只处理一个智能体、模型列表流式读取响应体。
 - 智能体输出按 CLI 方言解析为面板事件；流式期间按间隔节流保存会话，回合结束时强制保存。

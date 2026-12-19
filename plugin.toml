@@ -25,7 +25,6 @@ required = [
   "editor.read",
   "vcs.read",
   "vcs.write",
-  "ide.commands",
   "events",
   "process:zsh",
   "process:bash",
@@ -51,7 +50,6 @@ storage = "Keeps your conversations and the selected agent per project, so reope
 clipboard = "Lets the chat page copy a reply or paste an image into the composer."
 "vcs.read" = "Reads the pending commit's selected changes and diff for Generate Commit Message."
 "vcs.write" = "Writes the generated commit message into the Commit tool window or dialog."
-"ide.commands" = "Shows or hides OpenIDEA's built-in agent UI (the Agents tool window button, its commit-message button and the Send to Agent menus) from Settings › System Agent."
 events = "Tells the chat panel when its project closes, so it drops the old project's conversation and history and loads the newly opened project's."
 "net:ask" = "Asks before connecting to any API host you configure — HTTPS anywhere, or HTTP on this machine — to fetch its model list or send a new chat's first question for title generation. You can allow one request, always allow that host, or deny it."
 

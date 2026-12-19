@@ -142,6 +142,12 @@ const READ_NAMES = new Set([
   "notebookread", "ls", "list_dir",
 ]);
 
+/** Directory-listing tools share the `read` variant but their path argument is
+ * a folder, so it must not become an "open file" link on the row. */
+const DIRECTORY_LIST_NAMES = new Set([
+  "ls", "list_dir", "list_directory", "listdir", "list_files",
+]);
+
 const WRITE_NAMES = new Set(["write", "write_file", "create_file", "save_file"]);
 
 const EDIT_NAMES = new Set([
@@ -929,6 +935,19 @@ export function deriveToolView(tool, t) {
     ? errorSummary
     : summary;
 
+  // File-tool rows make their single-file summary an openable path link
+  // (dsh's ToolRow.filePath). Multi-file patches stay plain comma-joined text.
+  let filePath = "";
+  if (
+    (variant === "read" && !DIRECTORY_LIST_NAMES.has(lower)) ||
+    variant === "write" ||
+    variant === "edit"
+  ) {
+    filePath = (args && pickString(args, ["file_path", "path", "filePath"])) || "";
+    if (!filePath && card.kind === "read") filePath = card.path;
+    if (!filePath && card.kind === "diff" && card.files.length === 1) filePath = card.files[0].path;
+  }
+
   return {
     id: String(tool?.id || ""),
     name,
@@ -938,6 +957,7 @@ export function deriveToolView(tool, t) {
     title: toolTitle(name, t),
     summary: summaryText,
     baseSummary: summary,
+    filePath,
     state,
     errorSummary,
     exitLabel,

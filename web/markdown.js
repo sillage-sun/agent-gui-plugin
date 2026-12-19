@@ -746,11 +746,17 @@ function renderBlock(block, ctx) {
  * Copy and wrap are delegated: the transcript's one click listener answers
  * `[data-copy]`, so a re-render never strands a listener. */
 function renderCodeBlock(block) {
-  const wrap = el("div", { class: "md-code-block", dataset: { lang: block.lang || "", wrap: "0" } });
+  const wrap = el("div", { class: "md-code-block", dataset: { lang: block.lang || "", wrap: "1" } });
   const head = el("div", { class: "md-code-head" });
   head.appendChild(el("span", { class: "md-code-lang", text: block.lang || "text" }));
   const actions = el("span", { class: "md-code-actions" });
-  const wrapBtn = el("button", { type: "button", class: "md-code-btn", title: "Wrap", "aria-label": "Wrap lines" }, "↩");
+  const wrapBtn = el("button", {
+    type: "button",
+    class: "md-code-btn on",
+    title: "Wrap",
+    "aria-label": "Wrap lines",
+    "aria-pressed": "true",
+  }, "↩");
   wrapBtn.dataset.wrapToggle = "";
   const copyBtn = el("button", { type: "button", class: "md-code-btn md-copy", title: "Copy", "aria-label": "Copy code" }, "Copy");
   copyBtn.dataset.copy = "";
@@ -1170,60 +1176,99 @@ function sameReply(previous, next) {
  * long block costs nothing to re-render, and `@starting-style` plays the fade
  * only for elements that are newly mounted (an already-revealed word that is
  * re-rendered during the same batch therefore cannot flash twice).
+ *
+ * Inline code chips fade as one element (so their background does not appear
+ * alone while the surrounding prose is still hidden); only block code and
+ * tables are left out of the word reveal.
  */
 function markNewUnits(node, from, clock) {
   if (from === Infinity) return [];
 
-  /** @type {Text[]} */
+  /** @type {Array<{text: Text, start: number, value: string}>} */
   const texts = [];
+  /** @type {Array<{element: Element, start: number}>} */
+  const inlineCodes = [];
+  const seenCodes = new Set();
+  const animatedCodes = new Set();
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   let offset = 0;
   while (walker.nextNode()) {
     const text = walker.currentNode;
     const value = text.nodeValue || "";
     // `textContent` order is the readable order (this offset accumulates over
-    // every node, skipped or not), so a offset taken from the previous render's
-    // `textContent.length` stays comparable even though code and table text is
-    // skipped for animation.
-    const skip = Boolean(text.parentElement?.closest("pre, code, .md-table"));
-    if (!skip && value.trim()) texts.push({ text, start: offset, value });
+    // every node, skipped or not), so an offset taken from the previous render's
+    // `textContent.length` stays comparable even though block code and table
+    // text is skipped for animation.
+    if (text.parentElement?.closest("pre, .md-table")) {
+      offset += value.length;
+      continue;
+    }
+    const inlineCode = text.parentElement?.closest("code.md-code");
+    if (inlineCode) {
+      if (!seenCodes.has(inlineCode)) {
+        seenCodes.add(inlineCode);
+        // A whole code chip arriving after `from` fades as one element. A chip
+        // already partly revealed (streaming inside an existing span) lets its
+        // new words be wrapped by the normal text path below instead.
+        if (value.trim() && offset >= from) {
+          inlineCodes.push({ element: inlineCode, start: offset });
+          animatedCodes.add(inlineCode);
+          offset += value.length;
+          continue;
+        }
+      } else if (animatedCodes.has(inlineCode)) {
+        offset += value.length;
+        continue;
+      }
+    }
+    if (value.trim()) texts.push({ text, start: offset, value });
     offset += value.length;
   }
 
   const units = [];
+  for (const code of inlineCodes) units.push({ code, at: code.start });
   for (const { text, start, value } of texts) {
     for (const match of value.matchAll(UNIT_RE)) {
       if (!match[0].trim()) continue;
       const at = start + match.index;
       if (at < from) continue;
-      units.push({ text, index: match.index, value: match[0] });
+      units.push({ text, index: match.index, value: match[0], at });
     }
   }
   if (!units.length || units.length > REVEAL_MAX_UNITS) return [];
+  units.sort((a, b) => a.at - b.at);
 
   const { start, interval, now } = clock.plan(units.length);
   const byText = new Map();
-  for (const unit of units) {
-    if (!byText.has(unit.text)) byText.set(unit.text, []);
-    byText.get(unit.text).push(unit);
-  }
-
   const created = [];
   let order = 0;
+  for (const unit of units) {
+    const delay = Math.max(0, start + order * interval - now);
+    order += 1;
+    if (unit.code) {
+      const code = unit.code.element;
+      code.classList.add("md-u");
+      code.dataset.reveal = "new";
+      code.style.setProperty("--reveal-delay", `${delay.toFixed(1)}ms`);
+      created.push(code);
+      continue;
+    }
+    if (!byText.has(unit.text)) byText.set(unit.text, []);
+    byText.get(unit.text).push({ ...unit, delay });
+  }
+
   for (const [text, list] of byText) {
     const value = text.nodeValue || "";
     const fragment = document.createDocumentFragment();
     let cursor = 0;
     for (const unit of list) {
       if (unit.index > cursor) fragment.appendChild(document.createTextNode(value.slice(cursor, unit.index)));
-      const delay = Math.max(0, start + order * interval - now);
-      const span = el("span", { class: "md-u", dataset: { reveal: "new" } });
-      span.style.setProperty("--reveal-delay", `${delay.toFixed(1)}ms`);
+      const span = el("span", { class: "md-u", dataset: { reveal: "new", revealWrap: "1" } });
+      span.style.setProperty("--reveal-delay", `${unit.delay.toFixed(1)}ms`);
       span.textContent = unit.value;
       fragment.appendChild(span);
       created.push(span);
       cursor = unit.index + unit.value.length;
-      order += 1;
     }
     if (cursor < value.length) fragment.appendChild(document.createTextNode(value.slice(cursor)));
     text.parentNode.replaceChild(fragment, text);
@@ -1231,36 +1276,41 @@ function markNewUnits(node, from, clock) {
   return created;
 }
 
+/** Clears one reveal marker: word spans collapse back to plain text, while an
+ * inline code chip keeps its element and only loses the fade class. */
+function clearRevealNode(node) {
+  if (!node?.parentNode) return;
+  if (node.dataset?.revealWrap === "1") {
+    node.replaceWith(document.createTextNode(node.textContent || ""));
+    return;
+  }
+  node.classList.remove("md-u");
+  delete node.dataset.reveal;
+  node.style.removeProperty("--reveal-delay");
+}
+
 /** Replaces each fade span with its text, so a settled reply holds no extra
  * elements. Called when `streaming` turns false and, during a stream, once a
  * batch's transition has played. */
 function unwrapRevealSpans(root) {
-  for (const span of root.querySelectorAll(".md-u")) {
-    if (!span.parentNode) continue;
-    span.replaceWith(document.createTextNode(span.textContent || ""));
-    // Adjacent text nodes are merged by the browser's own normalisation on the
-    // next mutation; nothing here reads them back.
-  }
+  for (const node of root.querySelectorAll(".md-u")) clearRevealNode(node);
 }
 
 /** Unwraps only the spans one batch created, once that batch's fade has
  * played. Unwrapping every span in the reply from an earlier batch's timer
  * dropped the next batch's still-waiting spans to full opacity at once, which
  * made streamed text jump a paragraph at a time. */
-function scheduleRevealCleanup(spans) {
-  if (!spans.length) return;
+function scheduleRevealCleanup(nodes) {
+  if (!nodes.length) return;
   let longest = 0;
-  for (const span of spans) {
+  for (const node of nodes) {
     // The delay was written inline by markNewUnits; reading it from the style
-    // declaration avoids a getComputedStyle style flush for every span.
-    const delay = parseFloat(span.style.getPropertyValue("--reveal-delay")) || 0;
+    // declaration avoids a getComputedStyle style flush for every node.
+    const delay = parseFloat(node.style.getPropertyValue("--reveal-delay")) || 0;
     if (delay > longest) longest = delay;
   }
   setTimeout(() => {
-    for (const span of spans) {
-      if (!span.parentNode) continue;
-      span.replaceWith(document.createTextNode(span.textContent || ""));
-    }
+    for (const node of nodes) clearRevealNode(node);
   }, longest + 220);
 }
 
@@ -1271,9 +1321,11 @@ export function renderMarkdownInto(container, source, options = {}) {
   const text = String(source ?? "").replace(/\r\n?/g, "\n");
   const ctx = { defs: collectDefinitions(text), breaks: options.breaks === true };
   const blocks = parseBlocks(stripDefinitions(text));
-  const fragment = document.createDocumentFragment();
-  for (const block of blocks) fragment.appendChild(renderBlock(block, ctx));
-  container.replaceChildren(fragment);
+  // Keep the same `.md` wrapper MarkdownView uses so the shared `.bubble .md`
+  // block-rhythm rules (margin reset and block gaps) apply to user turns too.
+  const root = el("div", { class: "md" });
+  for (const block of blocks) root.appendChild(renderBlock(block, ctx));
+  container.replaceChildren(root);
   for (const frame of container.querySelectorAll(".md-table")) {
     frame.syncOverflow();
     requestAnimationFrame(frame.syncOverflow);

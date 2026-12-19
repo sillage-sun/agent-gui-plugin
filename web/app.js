@@ -115,18 +115,15 @@ const els = {
   navProviders: $("nav-providers"),
   navCommit: $("nav-commit"),
   navConfig: $("nav-config"),
-  navSystem: $("nav-system"),
   navAbout: $("nav-about"),
   paneAgents: $("pane-agents"),
   paneProviders: $("pane-providers"),
   paneCommit: $("pane-commit"),
   paneConfig: $("pane-config"),
-  paneSystem: $("pane-system"),
   paneAbout: $("pane-about"),
   configExport: $("config-export"),
   configImport: $("config-import"),
   configSummary: $("config-summary"),
-  systemAgentList: $("system-agent-list"),
   commitAgentPicker: $("commit-agent-picker"),
   commitProviderPicker: $("commit-provider-picker"),
   commitModelPicker: $("commit-model-picker"),
@@ -241,8 +238,6 @@ const state = {
   editingModels: [],
   /** Whether a finished turn raises a host notification (Settings › About). */
   notifyOnFinish: true,
-  /** Whether OpenIDEA's built-in agent UI is shown (Settings › System Agent). */
-  systemAgentUi: true,
   /** Commit-message generation settings (Settings › Commit). */
   commitConfig: { agent: "", provider: "", model: "", prompt: "" },
   /** The provider id whose models are being fetched, if any. */
@@ -285,6 +280,118 @@ const state = {
 const post = (message) => {
   if (window.openidea) window.openidea.postMessage(JSON.stringify(message));
 };
+
+/** Image bytes served by the plugin for stored message attachments, keyed by
+ * their plugin-directory path. A failed load is remembered in
+ * `attachmentDataErrors` so the bubble can show an error and retry instead of
+ * requesting it forever in a render loop. */
+const attachmentDataCache = new Map();
+const attachmentDataPending = new Set();
+const attachmentDataErrors = new Map();
+
+/** Normalize a stored or optimistic attachment into the shape the bubble uses. */
+function normalizeMessageAttachments(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object") continue;
+    const mime = typeof raw.mime === "string" ? raw.mime : "";
+    const image = raw.image === true || raw.kind === "image" || mime.toLowerCase().startsWith("image/");
+    const path = typeof raw.path === "string" ? raw.path : "";
+    const name = typeof raw.name === "string" ? raw.name : "";
+    let dataUrl = typeof raw.dataUrl === "string" ? raw.dataUrl : "";
+    if (!dataUrl && path) dataUrl = attachmentDataCache.get(path) || "";
+    if (!name && !path && !dataUrl) continue;
+    const failed = !dataUrl && Boolean(path) && attachmentDataErrors.has(path);
+    out.push({
+      kind: image ? "image" : "file",
+      name,
+      mime,
+      path,
+      dataUrl,
+      failed,
+      error: failed ? attachmentDataErrors.get(path) || "" : "",
+    });
+  }
+  return out;
+}
+
+/** Turn the composer's pending byte attachments into optimistic bubble items. */
+function localMessageAttachments(attachments) {
+  if (!Array.isArray(attachments)) return [];
+  return attachments.map((item) => {
+    const mime = String(item.mime || "application/octet-stream");
+    const image = mime.toLowerCase().startsWith("image/");
+    const data = String(item.data || "");
+    const dataUrl =
+      typeof item.dataUrl === "string" && item.dataUrl
+        ? item.dataUrl
+        : image && data
+          ? `data:${mime};base64,${data}`
+          : "";
+    const path = typeof item.path === "string" ? item.path : "";
+    return {
+      kind: image ? "image" : "file",
+      name: String(item.name || t(image ? "attachments.image" : "attachments.file")),
+      mime,
+      path,
+      dataUrl,
+      failed: item.failed === true,
+      error: typeof item.error === "string" ? item.error : "",
+    };
+  });
+}
+
+/** The text a user bubble shows (never the generated attachment reference lines). */
+function userDisplayText(message) {
+  if (!message) return "";
+  if (typeof message.displayText === "string") return message.displayText;
+  return message.text || "";
+}
+
+/** Ask the plugin to load a stored image attachment's bytes on demand. */
+function ensureAttachmentImage(attachment) {
+  if (!attachment || attachment.kind !== "image" || attachment.dataUrl || attachment.failed) return;
+  const path = attachment.path || "";
+  if (!path) return;
+  if (attachmentDataCache.has(path)) {
+    const cached = attachmentDataCache.get(path);
+    if (cached) attachment.dataUrl = cached;
+    return;
+  }
+  if (attachmentDataPending.has(path)) return;
+  attachmentDataPending.add(path);
+  post({ op: "attachment-data", path, mime: attachment.mime || "" });
+}
+
+/** Marks an image attachment that the browser could not decode as failed, so
+ * the bubble shows its retry placeholder instead of a broken image icon. */
+function failAttachmentImage(node, message, attachment, error) {
+  const path = attachment.path || "";
+  attachment.dataUrl = "";
+  attachment.failed = true;
+  attachment.error = error || "";
+  if (path) {
+    attachmentDataCache.delete(path);
+    attachmentDataErrors.set(path, attachment.error);
+  }
+  node.paintedAttachments = "";
+  renderUserAttachments(node, message);
+}
+
+/** Clears a failed load so the bubble's placeholder can ask the plugin again. */
+function retryAttachmentImage(node, message, attachment) {
+  const path = attachment.path || "";
+  if (!path) return;
+  attachment.failed = false;
+  attachment.error = "";
+  attachmentDataErrors.delete(path);
+  attachmentDataCache.delete(path);
+  attachmentDataPending.delete(path);
+  ensureAttachmentImage(attachment);
+  node.paintedAttachments = "";
+  renderUserAttachments(node, message);
+}
 
 // ------------------------------------------------------------- transcripts
 
@@ -364,6 +471,11 @@ function createPane(id) {
      * Each is `{ id, text, attachments }`, `text` already expanded with the
      * selected code and attachments to materialise. */
     queue: [],
+    /** A queued branch rewrite restored to the composer by `editQueued`:
+     * `{ rewriteFrom, carryAttachments }`. The next send/enqueue consumes it so
+     * editing a queued rewrite still replaces its old branch and keeps its
+     * attachments. */
+    pendingRewrite: null,
     /** A turn typed before this tab got its chat, waiting for that answer. */
     queued: null,
     /** Tool-permission requests from this tab's running CLI, oldest first. */
@@ -442,6 +554,14 @@ const ICONS = {
   refresh: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 9V8C2.5 4.96243 4.96243 2.5 8 2.5C9.10679 2.5 10.1372 2.82692 11 3.38947" stroke="currentColor" stroke-linecap="round"/><path d="M5 12.6105C5.86278 13.1731 6.89321 13.5 8 13.5C11.0376 13.5 13.5 11.0376 13.5 8V7" stroke="currentColor" stroke-linecap="round"/><path d="M0.49997 7.50027L2.5 9.5L4.49998 7.50023" stroke="currentColor" stroke-linecap="round"/><path d="M11.5 8.49982L13.5 6.5L15.5 8.49982" stroke="currentColor" stroke-linecap="round"/></svg>',
   changes: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="5" width="7" height="1" rx="0.5" fill="currentColor"/><rect x="2" y="8" width="5" height="1" rx="0.5" fill="currentColor"/><rect x="2" y="2" width="12" height="1" rx="0.5" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M12.1464 6.14645C12.3417 5.95118 12.6583 5.95118 12.8536 6.14645C13.0488 6.34171 13.0488 6.65829 12.8536 6.85355L11.7071 8H15.5C15.7761 8 16 8.22386 16 8.5C16 8.77614 15.7761 9 15.5 9H11.7071L12.8536 10.1464C13.0488 10.3417 13.0488 10.6583 12.8536 10.8536C12.6583 11.0488 12.3417 11.0488 12.1464 10.8536L10.1464 8.85355L9.79289 8.5L10.1464 8.14645L12.1464 6.14645Z" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M8.85355 10.1464C8.65829 9.95118 8.34171 9.95118 8.14645 10.1464C7.95118 10.3417 7.95118 10.6583 8.14645 10.8536L9.29289 12H5.5C5.22386 12 5 12.2239 5 12.5C5 12.7761 5.22386 13 5.5 13H9.29289L8.14645 14.1464C7.95118 14.3417 7.95118 14.6583 8.14645 14.8536C8.34171 15.0488 8.65829 15.0488 8.85355 14.8536L10.8536 12.8536L11.2071 12.5L10.8536 12.1464L8.85355 10.1464Z" fill="currentColor"/></svg>',
   chevron: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6 11.5L9.5 8L6 4.5" stroke="currentColor" stroke-linecap="round"/></svg>',
+  chevronDown: '<svg viewBox="1 1 14 14" fill="none" aria-hidden="true"><path d="M4 6L7.29289 9.29289C7.68342 9.68342 8.31658 9.68342 8.70711 9.29289L12 6" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  // The process-row glyphs match dsh's activity set: the atom-like "think"
+  // mark, the two-line browse document, the terminal prompt and the sparkle
+  // used for generic tool calls.
+  think: '<svg viewBox=".75 .75 14.5 14.5" fill="none" aria-hidden="true"><path d="M10.2854 5.71481C12.9673 8.39663 14.1182 11.5938 12.8562 12.8559C11.5942 14.1179 8.39706 12.9669 5.71518 10.2851C3.03333 7.60323 1.88236 4.40608 3.14441 3.14403C4.40644 1.882 7.6036 3.03297 10.2854 5.71481Z" stroke="currentColor" stroke-width="1"/><path d="M10.2854 10.2851C7.6036 12.9669 4.40644 14.1179 3.14441 12.8559C1.88236 11.5938 3.03333 8.39663 5.71518 5.71481C8.39706 3.03297 11.5942 1.882 12.8562 3.14403C14.1182 4.40608 12.9673 7.60323 10.2854 10.2851Z" stroke="currentColor" stroke-width="1"/><circle cx="8.00224" cy="8.0002" r=".86" fill="currentColor"/></svg>',
+  browse: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.9375 5.90295H11.0625M4.9375 9.02991H8.27841" stroke="currentColor" stroke-width="1"/><path d="M12.5 1.32617C13.3039 1.32617 14 1.95171 14 2.77637V13.2246C13.9996 14.0489 13.3036 14.6738 12.5 14.6738H3.5C2.69637 14.6738 2.00042 14.0489 2 13.2246V2.77637C2 1.95171 2.69613 1.32617 3.5 1.32617H12.5ZM3.5 2.32617C3.1993 2.32617 3 2.55186 3 2.77637V13.2246C3.00044 13.4489 3.19963 13.6738 3.5 13.6738H12.5C12.8004 13.6738 12.9996 13.4489 13 13.2246V2.77637C13 2.55186 12.8007 2.32617 12.5 2.32617H3.5Z" fill="currentColor"/></svg>',
+  command: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 3L7 8L2 13M9 13H14" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  sparkle: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.875 3C5.875 6.33333 7.54167 8 10.875 8C7.54167 8 5.875 9.66667 5.875 13C5.875 9.66667 4.20833 8 0.875 8C4.20833 8 5.875 6.33333 5.875 3Z" stroke="currentColor" stroke-width="1"/><path d="M12.375 1.55823C12.375 3.39156 13.2917 4.30823 15.125 4.30823C13.2917 4.30823 12.375 5.22489 12.375 7.05823C12.375 5.22489 11.4583 4.30823 9.625 4.30823C11.4583 4.30823 12.375 3.39156 12.375 1.55823Z" stroke="currentColor" stroke-width="1"/><path d="M12.375 10.4418C12.375 11.7751 13.0417 12.4418 14.375 12.4418C13.0417 12.4418 12.375 13.1084 12.375 14.4418C12.375 13.1084 11.7083 12.4418 10.375 12.4418C11.7083 12.4418 12.375 11.7751 12.375 10.4418Z" stroke="currentColor" stroke-width="1"/></svg>',
   checklist: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.25" y="3.25" width="11.5" height="9.5" rx="1.8" stroke="currentColor"/><path d="M4.75 6.25L5.75 7.25L7.75 5.25M9.5 6.5H11.5M4.75 9.5L5.75 10.5L7.75 8.5M9.5 9.75H11.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   circle: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4.25" stroke="currentColor" stroke-width="1.3"/></svg>',
   half: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4.25" stroke="currentColor" stroke-width="1.3"/><path d="M8 3.75A4.25 4.25 0 0 1 8 12.25Z" fill="currentColor"/></svg>',
@@ -472,20 +592,20 @@ const ICONS = {
 
 /** Process activity icons, keyed by dsh's activity vocabulary. */
 const ACTIVITY_ICONS = {
-  thinking: ICONS.brain,
-  read: ICONS.file,
-  readImage: ICONS.file,
+  thinking: ICONS.think,
+  read: ICONS.browse,
+  readImage: ICONS.browse,
   search: ICONS.search,
   write: ICONS.edit,
   edit: ICONS.edit,
-  commands: ICONS.terminal,
+  commands: ICONS.command,
   code: ICONS.terminal,
   webSearch: ICONS.globe,
-  webFetch: ICONS.globe,
+  webFetch: ICONS.browse,
   subagents: ICONS.agent,
   plan: ICONS.checklist,
   questions: ICONS.info,
-  tools: ICONS.tool,
+  tools: ICONS.sparkle,
   context: ICONS.tool,
 };
 
@@ -678,6 +798,11 @@ function messageSignature(message) {
   for (const change of message.changes || []) {
     changeSig += `${change.path}:${change.status}:${change.canDiff ? 1 : 0}${change.canRevert ? 1 : 0};`;
   }
+  let attachSig = String((message.attachments || []).length);
+  for (const attachment of message.attachments || []) {
+    attachSig += `${attachment.kind}:${attachment.name || ""}:${attachment.mime || ""}:${attachment.path || ""}:${attachment.dataUrl ? attachment.dataUrl.length : 0}:${attachment.failed ? "f" : ""}${attachment.error || ""};`;
+  }
+  const displaySig = typeof message.displayText === "string" ? contentHash(message.displayText) : "";
   const last = segments.length ? segments[segments.length - 1] : null;
   // `text`/`thinking` lengths catch streamed growth; the last segment's length
   // catches a stretch opening (whose own text starts at zero). The reader's
@@ -687,6 +812,7 @@ function messageSignature(message) {
     message.role || "",
     message.agent || "",
     message.status || "",
+    displaySig,
     (message.text || "").length,
     (message.thinking || "").length,
     segments.length,
@@ -694,6 +820,7 @@ function messageSignature(message) {
     last ? last.kind : "",
     toolSig,
     changeSig,
+    attachSig,
     (message.error || "").length,
     message.thinkingMs || 0,
     message.thinkingOpen === undefined ? "u" : message.thinkingOpen ? "1" : "0",
@@ -915,8 +1042,16 @@ function createMessageNode(message, pane) {
   if (message.role === "user") {
     const bubble = document.createElement("div");
     bubble.className = "bubble";
+    const textEl = document.createElement("div");
+    textEl.className = "user-text";
+    const imagesEl = document.createElement("div");
+    imagesEl.className = "user-attachments";
+    imagesEl.hidden = true;
+    bubble.append(textEl, imagesEl);
     wrap.appendChild(bubble);
-    node.block = bubble;
+    node.block = textEl;
+    node.userAttachments = imagesEl;
+    node.paintedAttachments = "";
     // Edit and copy sit at the bubble's bottom-right, revealed on hover/ focus.
     const actions = document.createElement("div");
     actions.className = "user-actions";
@@ -936,7 +1071,7 @@ function createMessageNode(message, pane) {
     };
     node.editBtn = makeAction("", ICONS.edit, t("msg.editMessage"), () => startUserEdit(pane, node));
     node.copyBtn = makeAction("", ICONS.copy, t("msg.copyMessage"), (button) => {
-      const text = node.message?.text || "";
+      const text = userDisplayText(node.message);
       if (text) void copyText(text, button, true);
     });
     node.confirmBtn = makeAction("confirm", ICONS.check, t("msg.confirmEdit"), () => confirmUserEdit(pane, node));
@@ -1018,6 +1153,73 @@ function createSegmentNode() {
   return entry;
 }
 
+/** Paints the images/files attached to one user bubble. Images render as
+ * thumbnails inside the bubble and open the shared zoom overlay on click. */
+function renderUserAttachments(node, message) {
+  const container = node.userAttachments;
+  if (!container) return;
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+  for (const attachment of attachments) ensureAttachmentImage(attachment);
+  const sig = attachments
+    .map((attachment) => `${attachment.kind}:${attachment.name || ""}:${attachment.mime || ""}:${attachment.path || ""}:${attachment.dataUrl ? attachment.dataUrl.length : 0}:${attachment.failed ? "f" : ""}${attachment.error || ""}`)
+    .join("|");
+  if (node.paintedAttachments === sig) return;
+  node.paintedAttachments = sig;
+  container.replaceChildren();
+  container.hidden = attachments.length === 0;
+  for (const attachment of attachments) {
+    if (attachment.kind === "image") {
+      if (!attachment.dataUrl) {
+        if (attachment.failed) {
+          const failed = document.createElement("button");
+          failed.type = "button";
+          failed.className = "user-image-waiting user-image-failed";
+          failed.textContent = t("attachments.loadFailed", {
+            name: attachment.name || t("attachments.image"),
+          });
+          failed.title = attachment.error
+            ? `${attachment.error} · ${t("attachments.retry")}`
+            : t("attachments.retry");
+          failed.setAttribute("aria-label", t("attachments.retry"));
+          if (attachment.path) {
+            failed.addEventListener("click", () => retryAttachmentImage(node, message, attachment));
+          }
+          container.appendChild(failed);
+        } else {
+          const waiting = document.createElement("span");
+          waiting.className = "user-image-waiting";
+          waiting.textContent = attachment.name || t("attachments.image");
+          container.appendChild(waiting);
+        }
+        continue;
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "user-image-btn";
+      button.title = t("attachments.preview");
+      button.setAttribute("aria-label", t("attachments.preview"));
+      const img = document.createElement("img");
+      img.className = "user-image";
+      img.src = attachment.dataUrl;
+      img.alt = attachment.name || t("attachments.image");
+      img.addEventListener("error", () => {
+        failAttachmentImage(node, message, attachment, t("attachments.loadFailed", {
+          name: attachment.name || t("attachments.image"),
+        }));
+      });
+      button.appendChild(img);
+      button.addEventListener("click", () => openImagePreview(attachment));
+      container.appendChild(button);
+      continue;
+    }
+    const chip = document.createElement("span");
+    chip.className = "user-file-chip";
+    chip.textContent = attachment.name || t("attachments.file");
+    chip.title = chip.textContent;
+    container.appendChild(chip);
+  }
+}
+
 function updateMessageNode(message, node, force, pane, latest = true) {
   const { wrap } = node;
   node.message = message;
@@ -1035,13 +1237,15 @@ function updateMessageNode(message, node, force, pane, latest = true) {
     // Send-Selection command inserts (a path then a fenced block) and any
     // pasted Markdown get their styling — a plain text node showed the fence
     // as literal backticks. Reparse only when the text changes.
-    const text = message.text || "";
+    const text = userDisplayText(message);
     if (node.paintedSource !== text) {
       node.paintedSource = text;
       // A user's own line breaks are meaningful: keep every newline as a line
       // break instead of letting Markdown fold it into a space.
       renderMarkdownInto(node.block, text, { breaks: true });
     }
+    node.block.hidden = text.trim() === "";
+    renderUserAttachments(node, message);
     return;
   }
 
@@ -1063,21 +1267,26 @@ function startUserEdit(pane, node) {
   }
   const input = document.createElement("textarea");
   input.className = "user-edit-input";
-  input.value = message.text || "";
+  input.value = userDisplayText(message);
   input.rows = 1;
   input.setAttribute("aria-label", t("msg.editMessage"));
   node.editing = true;
   node.editInput = input;
-  node.originalText = message.text || "";
+  node.originalText = userDisplayText(message);
   node.wrap.classList.add("editing");
+  node.block.hidden = false;
   node.block.replaceChildren(input);
   const grow = () => {
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 280)}px`;
   };
+  // An attachment-only message can be re-submitted with an empty textarea; the
+  // plugin carries its attachments over from the replaced turn.
+  const hasAttachments = (message.attachments || []).length > 0;
+  const canSubmit = () => Boolean(input.value.trim()) || hasAttachments;
   input.addEventListener("input", () => {
     grow();
-    node.confirmBtn.disabled = !input.value.trim();
+    node.confirmBtn.disabled = !canSubmit();
   });
   input.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -1088,7 +1297,7 @@ function startUserEdit(pane, node) {
       confirmUserEdit(pane, node);
     }
   });
-  node.confirmBtn.disabled = !input.value.trim();
+  node.confirmBtn.disabled = !canSubmit();
   grow();
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);
@@ -1101,8 +1310,13 @@ function cancelUserEdit(pane, node, restoreFocus = false) {
   node.editing = false;
   node.editInput = null;
   node.wrap.classList.remove("editing");
-  node.paintedSource = message?.text || "";
+  node.paintedSource = userDisplayText(message);
   renderMarkdownInto(node.block, node.paintedSource, { breaks: true });
+  node.block.hidden = node.paintedSource.trim() === "";
+  // Attachment data may have arrived while the textarea was open, when
+  // `updateMessageNode` returned before repainting the bubble.
+  node.paintedAttachments = "";
+  renderUserAttachments(node, message);
   if (restoreFocus) node.editBtn?.focus();
 }
 
@@ -1115,12 +1329,26 @@ function confirmUserEdit(pane, node) {
   if (!node?.editing) return;
   const input = node.editInput;
   const next = (input?.value || "").trim();
-  if (!next) {
+  const hasAttachments = (node.message?.attachments || []).length > 0;
+  if (!next && !hasAttachments) {
     input?.focus();
     return;
   }
   const rewriteFrom = node.message?.id || "";
   if (!rewriteFrom) return;
+  // Editing rewrites the user turn in place: keep its attachments so the
+  // rewritten message still references the same pasted files. The plugin
+  // carries the stored attachments over from the replaced message; the copies
+  // here only keep the optimistic bubble complete until its snapshot arrives.
+  const carryAttachments = (node.message?.attachments || []).map((attachment) => ({
+    kind: attachment.kind,
+    name: attachment.name,
+    mime: attachment.mime,
+    path: attachment.path,
+    dataUrl: attachment.dataUrl,
+    failed: attachment.failed,
+    error: attachment.error,
+  }));
   const running = Boolean(pane.runningMessageId) || runningChats.has(pane.activeChatId);
   cancelUserEdit(pane, node);
   // The rewrite replaces every later turn; queued lines for the old branch go
@@ -1134,15 +1362,16 @@ function confirmUserEdit(pane, node) {
     pane.queue.push({
       id: `${pane.id}-q${++pane.seq}`,
       text: next,
-      display: next,
+      display: next || attachmentDisplayText("", carryAttachments),
       attachments: [],
+      carryAttachments,
       rewriteFrom,
     });
     if (pane === currentPane()) renderQueue();
     post({ op: "cancel", chatId: pane.activeChatId || "" });
     return;
   }
-  dispatchTurn(pane, next, [], next, rewriteFrom);
+  dispatchTurn(pane, next, [], next, rewriteFrom, carryAttachments);
   if (pane === shownPane) {
     updateComposerState();
     renderQueue();
@@ -1232,7 +1461,7 @@ function createTurnControlNode() {
   const button = renderEl("button", "turn-control-btn");
   button.type = "button";
   const chev = renderEl("span", "fold-chev");
-  chev.innerHTML = ICONS.chevron;
+  chev.innerHTML = ICONS.chevronDown;
   const icon = renderEl("span", "turn-control-icon");
   const label = renderEl("span", "fold-label");
   const detail = renderEl("span", "work-detail");
@@ -1283,13 +1512,20 @@ function createProcessGroupNode() {
   const details = document.createElement("details");
   details.className = "process-group";
   const summary = document.createElement("summary");
-  const chev = renderEl("span", "fold-chev");
-  chev.innerHTML = ICONS.chevron;
+  // dsh's group header shows the activity icon at rest and swaps it for the
+  // disclosure chevron on hover/focus or while the body is open, all from one
+  // 16px leading box.
+  const leading = renderEl("span", "pg-leading");
   const icon = renderEl("span", "pg-icon");
+  const chev = renderEl("span", "fold-chev");
+  chev.innerHTML = ICONS.chevronDown;
+  leading.append(icon, chev);
   const label = renderEl("span", "fold-label pg-label");
+  const sep = renderEl("span", "t-sep");
+  sep.setAttribute("aria-hidden", "true");
   const detail = renderEl("span", "pg-detail");
   const status = renderEl("span", "pg-status");
-  summary.append(chev, icon, label, detail, status);
+  summary.append(leading, label, sep, detail, status);
   details.appendChild(summary);
 
   const body = renderEl("div", "process-group-body");
@@ -1302,6 +1538,7 @@ function createProcessGroupNode() {
     details,
     icon,
     label,
+    sep,
     detail,
     status,
     body,
@@ -1346,6 +1583,7 @@ function updateProcessGroup(entry, group, policy, streaming, pane) {
   if (entry.label.textContent !== header.label) entry.label.textContent = header.label;
   if (entry.detail.textContent !== header.detail) entry.detail.textContent = header.detail;
   entry.detail.hidden = !header.detail;
+  entry.sep.hidden = !header.detail;
   entry.el.dataset.activity = header.activity;
   entry.el.classList.toggle("live", !group.closed);
   entry.el.dataset.status = group.hasRunning ? "running" : group.hasError ? "error" : "completed";
@@ -1404,15 +1642,19 @@ function createReasoningNode() {
   const details = document.createElement("details");
   details.className = "t-thought";
   const summary = document.createElement("summary");
+  const leading = renderEl("span", "t-thought-leading");
   const chev = renderEl("span", "fold-chev");
-  chev.innerHTML = ICONS.chevron;
+  chev.innerHTML = ICONS.chevronDown;
   const icon = renderEl("span", "t-thought-icon");
-  icon.innerHTML = ICONS.brain;
+  icon.innerHTML = ICONS.think;
+  leading.append(icon, chev);
   const label = renderEl("span", "fold-label");
+  const sep = renderEl("span", "t-sep");
+  sep.setAttribute("aria-hidden", "true");
   const preview = renderEl("span", "t-thought-preview");
   const previewText = renderEl("span", "t-thought-preview-text");
   preview.appendChild(previewText);
-  summary.append(chev, icon, label, preview);
+  summary.append(leading, label, sep, preview);
   const body = renderEl("div", "t-thought-body");
   const text = renderEl("div", "t-thought-text bubble");
   const view = new MarkdownView();
@@ -2043,22 +2285,41 @@ function createToolNode() {
   details.className = "tool";
 
   const summary = document.createElement("summary");
+  const leading = renderEl("span", "t-leading");
   const chev = renderEl("span", "fold-chev");
-  chev.innerHTML = ICONS.chevron;
+  chev.innerHTML = ICONS.chevronDown;
   const icon = renderEl("span", "t-icon");
+  leading.append(icon, chev);
   const name = renderEl("span", "t-name");
-  const detail = renderEl("span", "t-detail");
+  const sep = renderEl("span", "t-sep");
+  sep.setAttribute("aria-hidden", "true");
+  // The argument summary is a button because file-tool paths open the file
+  // (dsh's dotted-underline fileLink). Without a path it behaves as plain text
+  // and the click falls through to the row's own disclosure toggle.
+  const detail = renderEl("button", "t-detail");
+  detail.type = "button";
+  detail.tabIndex = -1;
   const suffix = renderEl("span", "t-suffix");
   suffix.hidden = true;
   const elapsed = renderEl("span", "t-elapsed");
   const status = renderEl("span", "t-status");
-  summary.append(chev, icon, name, detail, suffix, elapsed, status);
+  summary.append(leading, name, sep, detail, suffix, elapsed, status);
   details.appendChild(summary);
 
   summary.addEventListener("click", (event) => {
     event.preventDefault();
     details.open = !details.open;
     details.dataset.userToggled = "1";
+  });
+  detail.addEventListener("click", (event) => {
+    const path = detail.dataset.filePath || "";
+    if (!path) return;
+    event.preventDefault();
+    event.stopPropagation();
+    post({ op: "open", path, line: 0, column: 0 });
+  });
+  detail.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") event.stopPropagation();
   });
 
   const body = renderEl("div", "t-body");
@@ -2071,6 +2332,7 @@ function createToolNode() {
     details,
     icon,
     name,
+    sep,
     detail,
     suffix,
     elapsed,
@@ -2425,7 +2687,21 @@ function updateToolNode(rawTool, entry, settled = false) {
   entry.name.title = view.name;
   if (entry.detail.textContent !== view.summary) entry.detail.textContent = view.summary;
   const tip = view.baseSummary || tool.input || "";
-  entry.detail.title = tip.length > 1000 ? tip.slice(0, 1000) : tip;
+  const filePath = view.filePath && view.state !== "error" ? view.filePath : "";
+  entry.detail.title = filePath
+    ? `${t("tool.openFile")} — ${filePath}`
+    : tip.length > 1000 ? tip.slice(0, 1000) : tip;
+  if ((entry.detail.dataset.filePath || "") !== filePath) {
+    if (filePath) {
+      entry.detail.dataset.filePath = filePath;
+      entry.detail.tabIndex = 0;
+    } else {
+      delete entry.detail.dataset.filePath;
+      entry.detail.tabIndex = -1;
+    }
+    entry.detail.classList.toggle("t-detail-link", filePath !== "");
+  }
+  entry.sep.hidden = view.summary === "";
 
   let suffixKey = "";
   if (view.exitLabel) suffixKey = `exit:${view.exitLabel}`;
@@ -2464,7 +2740,9 @@ function updateToolNode(rawTool, entry, settled = false) {
     : "";
   if (entry.elapsed.textContent !== elapsedText) entry.elapsed.textContent = elapsedText;
 
-  const statusIconHtml = view.state === "running" ? ICONS.spinner : view.state === "error" ? ICONS.cross : ICONS.check;
+  // dsh keeps settled rows quiet: only an in-flight spinner or a failed call's
+  // cross appears at the trailing edge; a completed call shows no badge.
+  const statusIconHtml = view.state === "running" ? ICONS.spinner : view.state === "error" ? ICONS.cross : "";
   if (entry.statusHtml !== statusIconHtml) {
     entry.statusHtml = statusIconHtml;
     entry.status.innerHTML = statusIconHtml;
@@ -2675,8 +2953,6 @@ function applySnapshot(message) {
   state.providerList = message.providerList || [];
   // The panel-wide "notify when a task ends" choice (default on).
   state.notifyOnFinish = message.notifyOnFinish !== false;
-  // Whether OpenIDEA's built-in agent UI is shown (default on).
-  state.systemAgentUi = message.systemAgentUi !== false;
   if (message.commitConfig && typeof message.commitConfig === "object") {
     state.commitConfig = {
       agent: message.commitConfig.agent || "",
@@ -2783,7 +3059,6 @@ function applySnapshot(message) {
     for (const agent of state.agents) {
       if (agent.managed !== false && !state.versionChoices[agent.id]?.length) loadVersions(agent.id);
     }
-    if (state.settingsSection === "system") renderSystemAgentSettings();
   }
   renderChatTabs();
   updateComposerState();
@@ -2796,6 +3071,8 @@ function normalizeMessage(message, fallbackAgent = "") {
     id: message.id,
     role: message.role,
     text: message.text || "",
+    displayText: typeof message.displayText === "string" ? message.displayText : undefined,
+    attachments: normalizeMessageAttachments(message.attachments),
     thinking: message.thinking || "",
     segments: message.segments || [],
     tools: message.tools || [],
@@ -2834,6 +3111,28 @@ function mergeSnapshotMessages(previous, incoming, fallbackAgent = "") {
     const next = normalizeMessage(raw, fallbackAgent);
     const old = byId.get(next.id);
     if (!old) return next;
+    if (typeof old.displayText === "string" && typeof next.displayText !== "string") {
+      next.displayText = old.displayText;
+    }
+    // A snapshot right after sending replaces the optimistic attachments with
+    // stored metadata (path, no data URL); keep the preview already on screen
+    // and remember it for future reloads of the same file.
+    if (old.attachments?.length) {
+      if (next.attachments.length === old.attachments.length) {
+        next.attachments.forEach((attachment, index) => {
+          const previous = old.attachments[index];
+          if (!attachment.dataUrl && previous?.dataUrl) {
+            attachment.dataUrl = previous.dataUrl;
+            if (attachment.path) attachmentDataCache.set(attachment.path, previous.dataUrl);
+          }
+        });
+      }
+      for (const attachment of old.attachments) {
+        if (attachment.path && attachment.dataUrl) {
+          attachmentDataCache.set(attachment.path, attachment.dataUrl);
+        }
+      }
+    }
     if (old.thinkingOpen !== undefined) next.thinkingOpen = old.thinkingOpen;
     if (old.thinkingMs) next.thinkingMs = old.thinkingMs;
     // The turn's live timestamps are measured in the page, not stored by the
@@ -5248,7 +5547,6 @@ const SETTINGS_SECTIONS = [
   { id: "providers", nav: () => els.navProviders, pane: () => els.paneProviders, render: () => renderProviders() },
   { id: "commit", nav: () => els.navCommit, pane: () => els.paneCommit, render: () => renderCommitSettings() },
   { id: "config", nav: () => els.navConfig, pane: () => els.paneConfig, render: () => renderConfigTransfer() },
-  { id: "system", nav: () => els.navSystem, pane: () => els.paneSystem, render: () => renderSystemAgentSettings() },
   { id: "about", nav: () => els.navAbout, pane: () => els.paneAbout, render: () => renderAbout() },
 ];
 
@@ -5277,8 +5575,6 @@ function switchSettingsTab(which) {
   // provider list (and its form machinery) just because the page is open.
   const chosen = SETTINGS_SECTIONS.find((section) => section.id === which);
   chosen?.render();
-  // Ask the host for the live value each time the System Agent section opens.
-  if (which === "system") post({ op: "system-agent-ui" });
 }
 
 /** Arrow-key navigation for the rail (a tablist with one tab stop). */
@@ -5394,24 +5690,6 @@ function renderAbout() {
     },
   ));
   els.aboutList.appendChild(action(t("agent.permissions"), () => post({ op: "permissions" })));
-}
-
-/** Settings › System Agent: one switch for OpenIDEA's own agent UI — the
- * right-sidebar Agents button, its commit-message button, the Send to Agent
- * context menus and the status bar item. The host owns the setting; the plugin
- * reads and writes it through the `agents.*AgentUiVisible` actions. */
-function renderSystemAgentSettings() {
-  if (!els.systemAgentList) return;
-  els.systemAgentList.replaceChildren();
-  els.systemAgentList.appendChild(settingsToggleRow(
-    t("systemAgent.showUi"),
-    t("systemAgent.showUiDesc"),
-    state.systemAgentUi,
-    (checked) => {
-      state.systemAgentUi = checked;
-      post({ op: "system-agent-ui", show: checked });
-    },
-  ));
 }
 
 /** Settings › Commit: the agent/provider/model and extra instructions used by
@@ -5774,6 +6052,10 @@ function updateComposerState() {
   els.stopIcon.toggleAttribute("hidden", !running);
   els.send.title = running ? t("composer.stop") : t("composer.send");
   els.send.setAttribute("aria-label", els.send.title);
+  // While this tab's turn runs, Enter queues the draft instead of sending it;
+  // the field's hint says so so the reader knows they can keep editing.
+  const placeholder = t(running ? "composer.placeholderRunning" : "composer.placeholder");
+  if (els.input.placeholder !== placeholder) els.input.placeholder = placeholder;
   // One ticker for the whole page, driven by whether *any* tab still has a turn
   // in flight: the speed pill reads the tab on screen, but a running tool clock
   // in a tab behind another keeps ticking too. Stopping only when the shown tab
@@ -6066,7 +6348,7 @@ function renderStatusPanel(pane = shownPane) {
     .map((todo) => `${todo.id}:${todo.content}:${todo.status}:${(todo.blockedBy || []).join(",")}`)
     .join("|");
   const subSig = subagents
-    .map((item) => `${item.id}:${item.agentId || ""}:${item.kind}:${item.description}:${item.status}:${(item.result || "").length}:${item.durationMs || 0}:${item.tokens || 0}:${item.tools || 0}`)
+    .map((item) => `${item.id}:${item.agentId || ""}:${item.kind}:${item.description}:${item.status}:${(item.result || "").length}:${item.durationMs || 0}:${item.tokens || 0}:${item.outputTokens || 0}:${item.decodeMs || 0}:${item.liveEstimated ? 1 : 0}:${item.tools || 0}`)
     .join("|");
   const queueSig = queue
     .map((item) => `${item.id}:${(item.display || item.text || "").length}`)
@@ -6298,6 +6580,17 @@ function renderTodoList(todos, streaming) {
   return list;
 }
 
+/** Live output speed of one subagent row, in tokens/s. A row shows it only
+ * once enough decode time has been measured, matching the main speed pill. */
+function subagentSpeed(subagent) {
+  if (!subagent) return 0;
+  const output = Number(subagent.outputTokens) || 0;
+  const ms = Number(subagent.decodeMs) || 0;
+  if (output <= 0 || ms < 700) return 0;
+  if (subagent.liveEstimated && output < 6) return 0;
+  return output / (ms / 1000);
+}
+
 /** The subagents tab's rows. */
 function renderSubagentList(subagents, streaming) {
   const list = document.createElement("div");
@@ -6335,7 +6628,15 @@ function renderSubagentList(subagents, streaming) {
     const metaParts = [];
     if (subagent.durationMs) metaParts.push(`${(subagent.durationMs / 1000).toFixed(1)}s`);
     if (subagent.tools) metaParts.push(t("subagents.toolCount", { count: subagent.tools }));
-    if (subagent.tokens) metaParts.push(`${formatTokenCount(subagent.tokens)} tok`);
+    if (subagent.tokens) {
+      metaParts.push(`${subagent.liveEstimated ? "~" : ""}${formatTokenCount(subagent.tokens)} tok`);
+    }
+    const speed = subagentSpeed(subagent);
+    if (speed > 0) {
+      metaParts.push(t(subagent.liveEstimated ? "usage.speedEstimate" : "usage.speed", {
+        speed: formatSpeed(speed),
+      }));
+    }
     const resultLine = (subagent.result || "").trim().split("\n").find((line) => line.trim());
     if (resultLine) metaParts.push(resultLine.slice(0, 160));
     if (metaParts.length) {
@@ -6758,9 +7059,12 @@ function sendMessage() {
     post({ op: "cancel", chatId: pane.activeChatId || "" });
     return;
   }
+  const pendingRewrite = pane.pendingRewrite;
+  const rewriteFrom = pendingRewrite?.rewriteFrom || "";
+  const carryAttachments = pendingRewrite?.carryAttachments || [];
   const rawText = els.input.value.trim();
   const attachments = pendingAttachments(pane);
-  if (!rawText && !attachments.length) return;
+  if (!rawText && !attachments.length && !carryAttachments.length) return;
   if (!pane.agent) {
     toast("warning", t("agent.noneSelected"));
     return;
@@ -6776,22 +7080,29 @@ function sendMessage() {
   pane.attached = [];
   pane.selectionTexts = new Map();
   pane.pathRefs = new Map();
+  pane.pendingRewrite = null;
   renderFilebar();
   setComposerExpanded(false);
   autoGrow();
   if (!pane.activeChatId) {
     // The tab's chat is still on its way (a tab opened a moment ago). Keep the
     // turn until that answer arrives; `applyTabChat` sends it then.
-    pane.queued = { body, display: displayBody, attachments };
+    pane.queued = {
+      body,
+      display: displayBody,
+      attachments,
+      rewriteFrom,
+      carryAttachments,
+    };
     return;
   }
-  dispatchTurn(pane, body, attachments, displayBody);
+  dispatchTurn(pane, body, attachments, displayBody, rewriteFrom, carryAttachments);
 }
 
 /** Posts a ready turn and paints it optimistically. `body` already carries the
  * attached file references; `attachments` are pasted image/file bytes for the
  * plugin to materialise and reference by path. */
-function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteFrom = "") {
+function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteFrom = "", carryAttachments = []) {
   const message = {
     op: "send",
     text: body,
@@ -6820,7 +7131,7 @@ function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteF
   }
   post(message);
   // Show the user's message immediately; `accepted` swaps in the real ids.
-  beginLocalTurn(pane, displayBody);
+  beginLocalTurn(pane, body, attachments, carryAttachments);
   updateComposerState();
   pane.stickToBottom = true;
   renderMessages(false, pane);
@@ -6831,10 +7142,20 @@ function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteF
  * user's message and an assistant bubble waiting for the first delta. Returns
  * nothing; `accepted` later hands the real ids to these two placeholder
  * entries in the same pane. */
-function beginLocalTurn(pane, body) {
+function beginLocalTurn(pane, body, attachments = [], carryAttachments = []) {
   const tempUserId = `local-user-${++pane.seq}`;
   const tempAssistantId = `local-assistant-${pane.seq}`;
-  pane.messages.push({ id: tempUserId, role: "user", text: body, status: "done" });
+  pane.messages.push({
+    id: tempUserId,
+    role: "user",
+    text: body,
+    displayText: body,
+    attachments: [
+      ...localMessageAttachments(attachments),
+      ...localMessageAttachments(carryAttachments),
+    ],
+    status: "done",
+  });
   const startedAt = Date.now();
   pane.messages.push({
     id: tempAssistantId,
@@ -7023,6 +7344,7 @@ function unloadPaneChat(pane) {
   pane.pathRefs = new Map();
   pane.queued = null;
   pane.queue = [];
+  pane.pendingRewrite = null;
   pane.permissionRequests = [];
   if (pane === shownPane) {
     els.input.value = "";
@@ -7233,6 +7555,7 @@ function applyTabChat(pane, chat) {
   pane.pending = null;
   pane.nodes.clear();
   pane.queue = [];
+  pane.pendingRewrite = null;
   pane.permissionRequests = [];
   // A restored conversation may still have its turn running; the plugin answers
   // `stream` for it, and the tab's clock follows it.
@@ -7276,7 +7599,16 @@ function applyTabChat(pane, chat) {
     const queued = pane.queued;
     pane.queued = null;
     if (typeof queued === "string") dispatchTurn(pane, queued);
-    else dispatchTurn(pane, queued.body, queued.attachments || [], queued.display || queued.body);
+    else {
+      dispatchTurn(
+        pane,
+        queued.body,
+        queued.attachments || [],
+        queued.display || queued.body,
+        queued.rewriteFrom || "",
+        queued.carryAttachments || [],
+      );
+    }
   }
 }
 
@@ -7672,6 +8004,15 @@ function editQueued(pane, index) {
   const item = pane.queue[index];
   if (!item) return;
   pane.queue.splice(index, 1);
+  // Editing a queued branch rewrite keeps its rewrite target and carried
+  // attachments with the draft so the next send/enqueue still replaces the old
+  // branch instead of becoming a new turn and dropping its files.
+  pane.pendingRewrite = item.rewriteFrom
+    ? {
+        rewriteFrom: item.rewriteFrom,
+        carryAttachments: (item.carryAttachments || []).map((attachment) => ({ ...attachment })),
+      }
+    : null;
   // Restore the compact draft (with inline chips) and the selected text the
   // chips expand to, so editing a queued turn does not turn it into raw code.
   // Merge rather than replace: the composer may already hold chips of its own.
@@ -7731,9 +8072,12 @@ async function deleteQueued(pane, index) {
  * tab's own turn still runs. The composer empties; the queue shows the line with
  * its edit/delete actions. */
 function enqueueMessage(pane) {
+  const pendingRewrite = pane.pendingRewrite;
+  const rewriteFrom = pendingRewrite?.rewriteFrom || "";
+  const carryAttachments = pendingRewrite?.carryAttachments || [];
   const rawText = els.input.value.trim();
   const attachments = pendingAttachments(pane);
-  if (!rawText && !attachments.length) return;
+  if (!rawText && !attachments.length && !carryAttachments.length) return;
   if (!pane.agent) {
     toast("warning", t("agent.noneSelected"));
     return;
@@ -7746,14 +8090,16 @@ function enqueueMessage(pane) {
     raw: rawText,
     selectionTexts: new Map(pane.selectionTexts),
     pathRefs: new Map(pane.pathRefs),
-    display,
+    display: display || attachmentDisplayText("", carryAttachments),
     attachments,
+    ...(rewriteFrom ? { rewriteFrom, carryAttachments } : {}),
   });
   els.input.value = "";
   pane.draft = "";
   pane.attached = [];
   pane.selectionTexts = new Map();
   pane.pathRefs = new Map();
+  pane.pendingRewrite = null;
   renderFilebar();
   setComposerExpanded(false);
   autoGrow();
@@ -7769,7 +8115,7 @@ function drainQueue(pane) {
   const next = pane.queue.shift();
   if (!next) return;
   if (pane === currentPane()) renderQueue();
-  dispatchTurn(pane, next.text, next.attachments || [], next.display || next.text, next.rewriteFrom || "");
+  dispatchTurn(pane, next.text, next.attachments || [], next.display || next.text, next.rewriteFrom || "", next.carryAttachments || []);
 }
 
 function relativePath(path) {
@@ -8919,17 +9265,58 @@ if (window.openidea) {
       case "config-import-failed":
         toast("error", t("config.importFailed", { error: message.error || "" }));
         break;
+      case "attachment-data": {
+        const path = typeof message.path === "string" ? message.path : "";
+        if (!path) break;
+        attachmentDataPending.delete(path);
+        const dataUrl = typeof message.dataUrl === "string" ? message.dataUrl : "";
+        const error = typeof message.error === "string" ? message.error : "";
+        if (!dataUrl) {
+          attachmentDataCache.delete(path);
+          attachmentDataErrors.set(path, error);
+        } else {
+          attachmentDataErrors.delete(path);
+          attachmentDataCache.set(path, dataUrl);
+        }
+        for (const pane of panes) {
+          let changed = false;
+          for (const item of pane.messages) {
+            let itemChanged = false;
+            for (const attachment of item.attachments || []) {
+              if (attachment.path !== path) continue;
+              if (!dataUrl) {
+                if (!attachment.dataUrl) {
+                  attachment.failed = true;
+                  attachment.error = error;
+                  itemChanged = true;
+                }
+              } else if (!attachment.dataUrl) {
+                attachment.dataUrl = dataUrl;
+                attachment.failed = false;
+                attachment.error = "";
+                itemChanged = true;
+              }
+            }
+            if (itemChanged) {
+              changed = true;
+              // The message object was mutated in place; force renderMessages
+              // to recompute its signature instead of skipping it as unchanged.
+              const node = pane.nodes.get(item.id);
+              if (node) {
+                node.messageRef = null;
+                node.signature = "";
+              }
+            }
+          }
+          if (changed) renderMessages(false, pane);
+        }
+        break;
+      }
       case "toast":
         // A toast is already visible and dismissible; a banner on top would
         // show the same error twice and outlive it. The banner is reserved
         // for errors that are not transient messages.
         toast(message.level, message.text);
-        break;
-      case "system-agent-ui":
-        // The host's answer to the System Agent toggle (or the live value when
-        // the section opened); re-draw so a refused change snaps back.
-        state.systemAgentUi = message.visible !== false;
-        if (state.settingsOpen && state.settingsSection === "system") renderSystemAgentSettings();
         break;
       case "insert":
         // An IDE command's composer action carries a `seq` and is replayed by
@@ -8976,7 +9363,6 @@ if (window.openidea) {
           renderAgentList();
           if (state.settingsOpen && state.settingsSection === "commit") renderCommitSettings();
           if (state.settingsOpen && state.settingsSection === "config") renderConfigTransfer();
-          if (state.settingsOpen && state.settingsSection === "system") renderSystemAgentSettings();
           if (state.settingsOpen && state.settingsSection === "providers") renderProviders();
           // The panel's tab labels (and bulk actions) are built from `t()` in
           // the signature-guarded renderer, so its cached signature is stale now.

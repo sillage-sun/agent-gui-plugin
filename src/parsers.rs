@@ -106,6 +106,24 @@ pub enum Event {
         kind: Option<String>,
         description: Option<String>,
     },
+    /// Streamed output text of one subagent (Claude Code's parented
+    /// `stream_event` deltas). It stays off the main reply; the pump uses it
+    /// to estimate the subagent's live token consumption and speed.
+    SubagentOutput {
+        id: String,
+        text: String,
+    },
+    /// Token counts of one model call of a running subagent (Claude Code's
+    /// parented `assistant` message).
+    SubagentUsage {
+        id: String,
+        usage: Usage,
+    },
+    /// A running subagent's model step ended or is waiting on a tool, so its
+    /// decode stretch closes before tool-wait time gets counted as generation.
+    SubagentPause {
+        id: String,
+    },
     /// The agent's own session id, for resuming later.
     Session(String),
     /// Token counts for the turn so far. Emitted as the CLI reports them —
@@ -759,9 +777,72 @@ fn parse_claude(v: &Value) -> Vec<Event> {
     let parented = v
         .get("parent_tool_use_id")
         .and_then(Value::as_str)
-        .is_some_and(|id| !id.is_empty());
-    if parented && matches!(kind, "assistant" | "user" | "stream_event" | "result") {
-        return Vec::new();
+        .filter(|id| !id.is_empty());
+    if let Some(parent) = parented
+        && matches!(kind, "assistant" | "user" | "stream_event" | "result")
+    {
+        // Messages a subagent produces carry the launching Task/Agent call's id
+        // in `parent_tool_use_id`. They belong to the subagent's own transcript,
+        // not the main reply: when a background subagent finished after the main
+        // turn, its late text or tool events were appended to the main message,
+        // and a stretch after the final answer turned that answer into mid-turn
+        // narration inside the collapsed work fold. Only its streamed output and
+        // per-call usage are forwarded, as subagent-only events.
+        return match kind {
+            "stream_event" => {
+                let Some(event) = v.get("event") else {
+                    return Vec::new();
+                };
+                if event.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+                    return Vec::new();
+                }
+                let delta = event.get("delta");
+                let text = match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
+                    Some("text_delta") => delta.and_then(|d| s(d, "text")),
+                    Some("thinking_delta") => delta.and_then(|d| s(d, "thinking")),
+                    _ => None,
+                };
+                text.filter(|text| !text.is_empty())
+                    .map(|text| {
+                        vec![Event::SubagentOutput {
+                            id: parent.to_owned(),
+                            text,
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
+            "assistant" => {
+                let message = v.get("message");
+                let mut events = Vec::new();
+                if let Some(usage) = message
+                    .and_then(|message| message.get("usage"))
+                    .and_then(|usage| read_usage(usage, false))
+                {
+                    events.push(Event::SubagentUsage {
+                        id: parent.to_owned(),
+                        usage,
+                    });
+                }
+                // A tool call ends this model step's decode stretch; waiting on
+                // the tool result is not generation time.
+                let has_tool = message
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("tool_use")
+                        })
+                    });
+                if has_tool {
+                    events.push(Event::SubagentPause {
+                        id: parent.to_owned(),
+                    });
+                }
+                events
+            }
+            "user" | "result" => Vec::new(),
+            _ => Vec::new(),
+        };
     }
     match v.get("type").and_then(Value::as_str) {
         // Stream-json control protocol: the CLI asks whether a tool may run
@@ -2349,18 +2430,46 @@ mod tests {
         // A subagent's own stream repeats the main one with parent_tool_use_id
         // naming the launch call. Those lines must not append to the main
         // reply: a late background subagent's text or tool call after the main
-        // answer folded that answer into the work fold.
-        let leaked = [
+        // answer folded that answer into the work fold. Only subagent-scoped
+        // live events are emitted.
+        let child_delta = parse_line(
+            Dialect::Claude,
             r#"{"type":"stream_event","parent_tool_use_id":"task_1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"child"}}}"#,
-            r#"{"type":"assistant","parent_tool_use_id":"task_1","message":{"content":[{"type":"text","text":"child done"},{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"ls"}}]}}"#,
+        );
+        assert_eq!(
+            child_delta,
+            vec![Event::SubagentOutput {
+                id: "task_1".into(),
+                text: "child".into(),
+            }]
+        );
+        let child_assistant = parse_line(
+            Dialect::Claude,
+            r#"{"type":"assistant","parent_tool_use_id":"task_1","message":{"content":[{"type":"text","text":"child done"},{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+        );
+        assert_eq!(
+            child_assistant,
+            vec![
+                Event::SubagentUsage {
+                    id: "task_1".into(),
+                    usage: Usage {
+                        input: 7,
+                        output: 3,
+                        prompt: 7,
+                        context: 10,
+                        ..Usage::default()
+                    },
+                },
+                Event::SubagentPause {
+                    id: "task_1".into(),
+                },
+            ]
+        );
+        let child_result = parse_line(
+            Dialect::Claude,
             r#"{"type":"user","parent_tool_use_id":"task_1","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"ok"}]}}"#,
-        ];
-        for line in leaked {
-            assert!(
-                parse_line(Dialect::Claude, line).is_empty(),
-                "subagent message leaked into the main turn: {line}"
-            );
-        }
+        );
+        assert!(child_result.is_empty());
         // Main-level messages keep parsing (parent null or absent).
         let main = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"main"}]}}"#;
         assert!(matches!(
@@ -2371,6 +2480,26 @@ mod tests {
         assert!(matches!(
             parse_line(Dialect::Claude, note).as_slice(),
             [Event::SubagentUpdate { .. }]
+        ));
+        // A parented control/system record is not subagent transcript output;
+        // permission prompts and task notifications must still reach the main
+        // parser.
+        let parented_control = parse_line(
+            Dialect::Claude,
+            r#"{"type":"control_request","parent_tool_use_id":"task_1","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#,
+        );
+        assert!(matches!(
+            parented_control.as_slice(),
+            [Event::PermissionRequest { request_id, tool_name, .. }]
+                if request_id == "r1" && tool_name == "Bash"
+        ));
+        let parented_system = parse_line(
+            Dialect::Claude,
+            r#"{"type":"system","parent_tool_use_id":"task_1","subtype":"task_notification","tool_use_id":"tu_2","status":"completed"}"#,
+        );
+        assert!(matches!(
+            parented_system.as_slice(),
+            [Event::SubagentUpdate { id, .. }] if id == "tu_2"
         ));
     }
 

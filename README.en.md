@@ -120,9 +120,8 @@ Four permission modes, mapped to each CLI's own flags:
 
 ### Settings and UI
 
-- Settings is split into six sections: **Agents**, **API & models**, **Commit**, **Import & export**, **System Agent** and **About**.
+- Settings is split into five sections: **Agents**, **API & models**, **Commit**, **Import & export** and **About**.
 - **Import & export**: export or import all API & model configuration (including API keys, enabled state and model lists) plus the commit-message settings in one click; export copies the JSON to the clipboard and shows it in a dialog, where it can also be saved as a JSON file, and import accepts pasted JSON or a chosen file, with the plugin validating the document before replacing anything.
-- **System Agent**: shows or hides OpenIDEA's built-in agent UI (the right-sidebar Agents button, its commit-message button, the Send to Agent menus and the status bar item) through the host's `agents.getAgentUiVisible` / `agents.setAgentUiVisible` actions (requires the `ide.commands` capability).
 - **About**: command and shortcut notes, why agents need approval, and the **Notify when a task ends** toggle.
 - **Theme**: uses theme variables and the expui icon set, working in Light, Dark and High Contrast themes.
 - **Bilingual UI**: follows the IDE's language setting, offering Chinese and English. Panel text lives in `web/i18n.js`; manifest text (plugin description, change notes, permission reasons, setting fields) has Chinese translations in `locales/zh.json`.
@@ -188,7 +187,6 @@ The plugin declares required and optional capabilities in `plugin.toml`. Require
 | `editor.read` | Reads the selection and the right-clicked file (Send Selection / Send File Path) |
 | `vcs.read` | Reads the pending changes and diff for Generate Commit Message |
 | `vcs.write` | Writes the generated commit message into the Commit window or dialog |
-| `ide.commands` | Shows or hides OpenIDEA's built-in agent UI from Settings › System Agent |
 | `events` | Tells the panel when a project closes or switches, so it drops the old project's chats and loads the new one's |
 | `process:zsh`, `process:bash` | Runs agent CLIs, npm and version checks through the chosen shell on macOS/Linux (bash preferred, zsh fallback) |
 | `process:powershell`, `process:pwsh`, `process:cmd` | Runs the same commands through the chosen shell on Windows (powershell preferred, then pwsh, then cmd) |
@@ -244,11 +242,11 @@ The page is a sandboxed web view that exchanges JSON messages with the plugin vi
 
 **Page → plugin (main operations)**
 
-`ready`, `send` (with `chatId`), `cancel`, `permission-response`, `new-chat`, `open-chat`, `delete-chat`, `delete-chats`, `rename-chat`, `tab-chat`, `tab-focus`, `tab-close`, `files`, `open`, `diff`, `revert`, `revert-many`, `prefs`, `set-notify`, `set-commit-config`, `system-agent-ui`, `refresh-agents`, `install`, `update`, `downgrade`, `uninstall`, `cancel-job`, `versions`, `fetch-models`, `provider-key`, `save-provider`, `delete-provider`, `toggle-provider`, `permissions`, `open-url`, `setup`, `locale`, etc.
+`ready`, `send` (with `chatId`), `cancel`, `permission-response`, `new-chat`, `open-chat`, `delete-chat`, `delete-chats`, `rename-chat`, `tab-chat`, `tab-focus`, `tab-close`, `files`, `open`, `diff`, `revert`, `revert-many`, `prefs`, `set-notify`, `set-commit-config`, `refresh-agents`, `install`, `update`, `downgrade`, `uninstall`, `cancel-job`, `versions`, `fetch-models`, `provider-key`, `save-provider`, `delete-provider`, `toggle-provider`, `permissions`, `open-url`, `setup`, `locale`, etc.
 
 **Plugin → page (main events)**
 
-`snapshot`, `agents`, `accepted`, `stream`, `tool`, `tool-result`, `done`, `permission-request`, `permission-cancel`, `changes`, `revert`, `reverted`, `files`, `title`, `tab-chat`, `system-agent-ui`, `job`, `versions`, `versions-loading`, `models-fetched`, `provider-key`, `toast`, `insert`, `selection`, `attach`, `focus`, `new-chat`, `locale`, etc.
+`snapshot`, `agents`, `accepted`, `stream`, `tool`, `tool-result`, `done`, `permission-request`, `permission-cancel`, `changes`, `revert`, `reverted`, `files`, `title`, `tab-chat`, `job`, `versions`, `versions-loading`, `models-fetched`, `provider-key`, `toast`, `insert`, `selection`, `attach`, `focus`, `new-chat`, `locale`, etc.
 
 - Every host call is bounded (5 s), and one plugin actor handles messages in order; slow work runs on timers: agent output is polled on a timer (about 250 ms by default), version detection probes one agent per timer tick, and model lists stream their response body.
 - Agent output is parsed into panel events per CLI dialect; during streaming, chats are saved on a throttled interval and always saved when a turn ends.

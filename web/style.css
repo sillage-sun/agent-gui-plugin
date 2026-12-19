@@ -220,8 +220,12 @@ a:focus-visible,
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 16px 14px 8px;
+  /* No top padding on the scrollport: a sticky fold header (`top: 0`) would
+     otherwise stick below it, leaving a visible gap above the pinned row. The
+     first message carries the top spacing instead. */
+  padding: 0 14px 8px;
 }
+.messages > .msg:first-child { margin-top: 16px; }
 .messages::-webkit-scrollbar,
 .settings-pane::-webkit-scrollbar,
 .history-list::-webkit-scrollbar,
@@ -348,6 +352,75 @@ a:focus-visible,
   color: var(--fg-strong);
   line-height: 1.6;
   word-break: break-word;
+}
+.msg.user .user-text[hidden],
+.msg.user .user-attachments[hidden] { display: none; }
+.msg.user .user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 100%;
+}
+.msg.user .user-text:not([hidden]) + .user-attachments:not([hidden]) { margin-top: 6px; }
+.user-image-btn {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  line-height: 0;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+.user-image-btn:hover .user-image { filter: brightness(1.06); }
+.user-image-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: 1px; }
+.user-image {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(220px, 100%);
+  max-height: 160px;
+  border-radius: 8px;
+  background: var(--bg);
+  object-fit: contain;
+}
+.user-image-waiting {
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg-muted);
+  font-size: var(--fs-tiny);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-image-failed {
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+.user-image-failed:hover { filter: brightness(1.06); }
+.user-image-failed:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: 1px; }
+.user-file-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  padding: 1px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-muted);
+  font-size: var(--fs-tiny);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* The user's own turn keeps a quiet edit/copy pair at its bottom-right corner,
    revealed on hover or keyboard focus. It sits in the message's own bottom
@@ -748,16 +821,14 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   .t-thought.live > summary .fold-label,
   .tool-run.live > summary .t-run-label { animation: none; color: var(--fg); background: none; }
 }
-/* The work body: a left-rail column (as ZCode indents tool history), its own
-   capped scroller, so a turn that ran forty commands still takes one block. */
+/* The work body: a left-rail column (as ZCode indents tool history). No inner
+   scroll cap: a long turn grows with the transcript and the outer conversation
+   scroller owns scrolling. */
 .work[open] > .work-body {
   margin: 2px 0 6px 4px;
   padding: 4px 0 4px 10px;
   border-left: 2px solid var(--border-strong);
-  max-height: 340px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -776,6 +847,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   color: var(--fg-muted);
   font-size: var(--fs-small);
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 .work-note .md > * + * { margin-top: 6px; }
 .work-note .md-h { font-size: var(--fs-small); margin: 0; }
@@ -783,39 +855,119 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .work-note .md-code-block { margin: 6px 0; }
 .work-note .md-table { margin: 6px 0; }
 
+/* Process-row leading box (reasoning, tool and process group headers): one
+   16px slot holding the activity glyph and the hover/open disclosure chevron
+   overlaid, matching dsh's DisclosureRow and ProcessGroupHeader geometry. */
+.t-thought-leading,
+.tool .t-leading,
+.process-group .pg-leading {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+}
+.t-thought .t-thought-icon,
+.tool .t-icon,
+.process-group .pg-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: inherit;
+  opacity: 1;
+  transition: opacity 100ms ease;
+}
+.t-thought .t-thought-icon svg,
+.tool .t-icon svg,
+.process-group .pg-icon svg { width: 14px; height: 14px; }
+.t-thought > summary > .t-thought-leading > .fold-chev,
+.tool > summary > .t-leading > .fold-chev,
+.process-group > summary > .pg-leading > .fold-chev {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: inherit;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease, transform 100ms ease;
+}
+.t-thought > summary > .t-thought-leading > .fold-chev svg,
+.tool > summary > .t-leading > .fold-chev svg,
+.process-group > summary > .pg-leading > .fold-chev svg { width: 14px; height: 14px; }
+.t-thought > summary:hover > .t-thought-leading > .fold-chev,
+.t-thought > summary:focus-visible > .t-thought-leading > .fold-chev,
+.tool > summary:hover > .t-leading > .fold-chev,
+.tool > summary:focus-visible > .t-leading > .fold-chev,
+.process-group > summary:hover > .pg-leading > .fold-chev,
+.process-group > summary:focus-visible > .pg-leading > .fold-chev { opacity: 1; }
+.t-thought > summary:hover .t-thought-icon,
+.t-thought > summary:focus-visible .t-thought-icon,
+.tool > summary:hover .t-icon,
+.tool > summary:focus-visible .t-icon,
+.process-group > summary:hover .pg-icon,
+.process-group > summary:focus-visible .pg-icon { opacity: 0; }
+.t-thought[open] > summary > .t-thought-leading > .fold-chev,
+.tool[open] > summary > .t-leading > .fold-chev,
+.process-group[open] > summary > .pg-leading > .fold-chev { opacity: 1; transform: rotate(180deg); }
+.t-thought[open] > summary .t-thought-icon,
+.tool[open] > summary .t-icon,
+.process-group[open] > summary .pg-icon { opacity: 0; }
+
+/* The 2x2 separator dot between a row title and its summary / preview. */
+.t-sep {
+  flex: none;
+  width: 2px;
+  height: 2px;
+  margin: 0 8px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--fg-muted) 70%, transparent);
+}
+.t-sep[hidden] { display: none; }
+
 .t-thought { min-width: 0; }
 .t-thought > summary {
+  position: relative;
   cursor: pointer;
   list-style: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: var(--h-control-small);
-  padding: 0 5px;
-  margin-left: -5px;
-  border-radius: var(--radius-small);
+  min-height: 24px;
+  padding: 0;
   color: var(--fg-muted);
-  font-size: var(--fs-small);
+  font-size: calc(var(--fs) - 1px);
+  line-height: 24px;
+  transition: color 100ms ease;
 }
 .t-thought > summary::-webkit-details-marker { display: none; }
-.t-thought > summary:hover { background: var(--bg-hover); color: var(--fg); }
-.t-thought .t-thought-icon { flex: none; display: inline-flex; width: 13px; height: 13px; color: var(--fg-muted); }
-.t-thought .t-thought-icon svg { width: 13px; height: 13px; }
+.t-thought > summary:hover { color: var(--fg); }
+.t-thought .fold-label { flex: none; font-size: calc(var(--fs) - 1px); line-height: 24px; color: inherit; }
 /* The collapsed preview sits to the right of the label while the body is
-   closed: the streaming round's newest line scrolls left (masked at both edges
-   so a long line fades rather than hard-cuts), while a settled round keeps its
-   first line from the left. Hidden while the body is open. */
+   closed: the streaming round's newest line scrolls left (masked at the left
+   edge so it fades in), while a settled round keeps its first line from the
+   left and ellipsizes at the right. Hidden while the body is open. */
 .t-thought .t-thought-preview {
   display: none;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
   overflow: hidden;
   white-space: nowrap;
-  color: var(--fg-faint);
-  -webkit-mask-image: linear-gradient(to right, transparent 0, black 16px, black calc(100% - 4px));
-  mask-image: linear-gradient(to right, transparent 0, black 16px, black calc(100% - 4px));
+  text-overflow: ellipsis;
+  color: inherit;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, black 16px, black 100%);
+  mask-image: linear-gradient(to right, transparent 0, black 16px, black 100%);
 }
 .t-thought:not([open]) > summary .t-thought-preview { display: block; }
+.t-thought.streaming > summary .t-thought-preview { text-overflow: clip; }
 .t-thought:not([open]):not(.streaming) > summary .t-thought-preview {
   -webkit-mask-image: linear-gradient(to right, black 0, black calc(100% - 4px), transparent 100%);
   mask-image: linear-gradient(to right, black 0, black calc(100% - 4px), transparent 100%);
@@ -831,18 +983,15 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   animation: thinking-sheen 1.6s linear infinite;
 }
 .t-thought[open] > .t-thought-body {
-  margin: 1px 0 4px 4px;
-  padding: 2px 0 2px 10px;
-  border-left: 1px solid var(--border-soft);
-  max-height: 220px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+  margin: 0;
+  padding: 4px 0 4px 22px;
+  max-height: none;
+  overflow: visible;
 }
 .t-thought .t-thought-text {
   color: var(--fg-muted);
-  font-size: var(--fs-small);
-  line-height: 1.55;
+  font-size: calc(var(--fs) - 1px);
+  line-height: 1.6;
   overflow-wrap: anywhere;
 }
 /* The reasoning body is Markdown inside a `.bubble` container so the shared
@@ -958,68 +1107,89 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
    with its own status marker, clock and fold: opening one never touches the
    others, and a finished command's ✓ is never replaced by the next command's
    spinner. */
-.tool {
-  flex: none;
-  min-width: 0;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-control);
-  background: var(--bg-elev);
-  /* clip (not hidden) keeps the rounded corners while leaving the summary
-     sticky against the enclosing work-body scrollport. */
-  overflow: clip;
-}
-/* One line's worth of height, whatever the row holds: the cards stack inside a
-   one-line scroller, so every call must stay exactly as tall as its summary. */
-.tool:not([open]) { min-height: var(--h-control-small); }
+/* Tool summary rows follow dsh's ToolRow / DisclosureRow: a flat 24px line
+   with a 16px leading slot, title, 2x2 dot separator and a one-line summary
+   (file paths carry a dotted underline and open the file). The bordered card
+   surface belongs to the expanded body, not the row. */
+.tool { flex: none; min-width: 0; }
+.tool[hidden] { display: none; }
 .tool > summary {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 28px;
-  padding: 0 8px;
+  min-height: 24px;
+  padding: 0;
   cursor: pointer;
   list-style: none;
   user-select: none;
-  font-size: var(--fs-small);
+  font-size: calc(var(--fs) - 1px);
+  line-height: 24px;
   color: var(--fg-muted);
+  transition: color 100ms ease;
 }
 .tool > summary::-webkit-details-marker { display: none; }
-.tool > summary:hover { background: var(--bg-hover); color: var(--fg); }
-.tool .t-icon { display: inline-flex; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
-.tool .t-icon svg { width: 14px; height: 14px; }
-.tool .t-name { flex: none; font-family: var(--font-mono); font-size: var(--fs-tiny); color: var(--fg-strong); }
+.tool > summary:hover { color: var(--fg); }
+.tool .t-name {
+  flex: none;
+  font-family: var(--font-ui);
+  font-size: calc(var(--fs) - 1px);
+  font-weight: 400;
+  color: inherit;
+}
 .tool .t-detail {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-tiny);
-  color: var(--fg-muted);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: calc(var(--fs) - 1px);
+  line-height: 24px;
+  color: inherit;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: inherit;
+}
+.tool .t-detail.t-detail-link {
+  flex: 0 1 auto;
+  text-decoration: underline dotted;
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  cursor: pointer;
 }
 .tool .t-elapsed {
   flex: none;
-  color: var(--fg-faint);
+  margin-left: 8px;
+  color: inherit;
+  opacity: 0.7;
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
 }
 .tool .t-elapsed:empty { display: none; }
-.tool .t-status { flex: none; width: 13px; height: 13px; display: inline-flex; }
+.tool .t-status { flex: none; margin-left: 6px; width: 13px; height: 13px; display: inline-flex; }
+.tool .t-status:empty { display: none; }
 .tool .t-status svg { width: 13px; height: 13px; }
 .tool[data-status="running"] .t-status { color: var(--info); }
-.tool[data-status="completed"] .t-status { color: var(--success); }
 .tool[data-status="error"] .t-status { color: var(--danger); }
 .tool .spin { animation: spin 1s linear infinite; transform-origin: 50% 50%; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .tool .t-body {
-  padding: 8px 10px;
-  border-top: 1px solid var(--border-soft);
-  font-family: var(--font-mono);
+  margin: 4px 0 4px 4px;
+  padding: 10px 12px;
+  min-width: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  overflow: visible;
+  font-family: var(--font-ui);
   font-size: var(--fs-small);
-  white-space: pre-wrap;
-  word-break: break-word;
+  white-space: normal;
+  word-break: normal;
   color: var(--fg-muted);
 }
 .tool .t-body .t-label {
@@ -1045,15 +1215,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   z-index: 1;
   background: var(--bg);
 }
-.tool[open] > summary {
-  background: var(--bg-elev);
-  /* Sits below the open run's pinned summary so both stay clickable. */
-  top: calc(var(--h-control-small) + 2px);
-}
-.work[open] > summary:hover,
-.t-thought[open] > summary:hover,
-.tool-run[open] > summary:hover,
-.tool[open] > summary:hover { background: var(--bg-hover); }
+.tool[open] > summary { top: 0; }
 
 /* ------------------------------------------- dsh-derived process rendering */
 
@@ -1066,25 +1228,36 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .turn-control-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   width: 100%;
-  min-height: var(--h-row);
-  padding: 0 6px;
-  margin-left: -6px;
+  min-height: 33px;
+  padding: 0 0 8px;
   border: 0;
-  border-radius: var(--radius-row);
+  border-bottom: 0.5px solid var(--border-soft);
+  border-radius: 0;
   background: transparent;
   color: var(--fg-muted);
-  font-size: var(--fs-small);
+  font-size: var(--fs);
+  line-height: 24px;
   text-align: left;
   user-select: none;
+  transition: color 100ms ease;
 }
-.turn-control-btn:not(:disabled):hover { background: var(--bg-hover); color: var(--fg); }
+.turn-control-btn:not(:disabled):hover { color: var(--fg); }
 .turn-control-btn:disabled { cursor: default; }
 .turn-control-btn .fold-chev[hidden] { display: none; }
-.turn-control-icon { flex: none; display: inline-flex; width: 14px; height: 14px; color: var(--fg-muted); }
-.turn-control-icon svg { width: 14px; height: 14px; }
-.turn-control .fold-label { flex: none; }
+.turn-control-btn .fold-chev {
+  order: 2;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  transition: transform 100ms ease;
+}
+.turn-control-btn .fold-chev svg { width: 14px; height: 14px; }
+.turn-control-btn[aria-expanded="true"] .fold-chev { transform: rotate(180deg); }
+.turn-control-icon { display: none; }
+.turn-control .fold-label { flex: none; order: 1; }
+.turn-control .work-detail { display: none; }
 .turn-control.live .fold-label {
   background: linear-gradient(100deg, var(--fg-muted) 30%, var(--fg-strong) 50%, var(--fg-muted) 70%);
   background-size: 220% 100%;
@@ -1101,35 +1274,33 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .process-group { min-width: 0; }
 .process-group[hidden] { display: none; }
 .process-group > summary {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: var(--h-control-small);
-  padding: 0 5px;
-  margin-left: -5px;
-  border-radius: var(--radius-small);
+  min-height: 24px;
+  padding: 0;
   color: var(--fg-muted);
-  font-size: var(--fs-small);
+  font-size: var(--fs);
+  line-height: 24px;
   list-style: none;
   cursor: pointer;
   user-select: none;
+  transition: color 100ms ease;
 }
 .process-group > summary::-webkit-details-marker { display: none; }
-.process-group > summary:hover { background: var(--bg-hover); color: var(--fg); }
-.process-group .pg-icon { flex: none; display: inline-flex; width: 14px; height: 14px; color: var(--fg-muted); }
-.process-group .pg-icon svg { width: 14px; height: 14px; }
-.process-group .pg-label { flex: none; font-family: var(--font-ui); }
+.process-group > summary:hover { color: var(--fg); }
+.process-group .pg-label { flex: none; font-family: var(--font-ui); font-size: var(--fs); line-height: 24px; }
 .process-group .pg-detail {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--fg-faint);
-  font-size: var(--fs-small);
+  color: inherit;
+  font-size: calc(var(--fs) - 1px);
 }
 .process-group .pg-detail[hidden] { display: none; }
-.process-group .pg-status { flex: none; display: inline-flex; width: 13px; height: 13px; }
+.process-group .pg-status { flex: none; margin-left: 6px; display: inline-flex; width: 13px; height: 13px; }
 .process-group .pg-status:empty { display: none; }
 .process-group .pg-status svg { width: 13px; height: 13px; }
 .process-group[data-status="running"] .pg-status { color: var(--info); }
@@ -1147,32 +1318,25 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 @media (prefers-reduced-motion: reduce) {
   .process-group.live .pg-label { animation: none; color: var(--fg); background: none; }
 }
-.process-group[open] > summary {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--bg);
-}
-.process-group[open] > summary:hover { background: var(--bg-hover); }
+.process-group[open] > summary { padding-bottom: 8px; }
 .process-group-body {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-  max-height: min(400px, 50vh);
-  margin: 1px 0 6px 4px;
-  padding: 4px 0 4px 10px;
-  border-left: 1px solid var(--border-strong);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+  overflow: visible;
+  margin: 0 0 4px;
+  padding: 0;
 }
 .process-group-body[hidden] { display: none; }
 .process-group-body .tool[open] > summary { top: 0; }
 
 /* dsh's settled reasoning preview can be switched off by mode; hide the
-   preview span outright when the policy or the streaming rules produce none. */
-.t-thought[data-preview="0"] > summary .t-thought-preview { display: none; }
+   preview span (and its separator dot) when the policy or streaming produces
+   none. */
+.t-thought[data-preview="0"] > summary .t-thought-preview,
+.t-thought[data-preview="0"] > summary .t-sep,
+.t-thought[open] > summary .t-sep { display: none; }
 .t-thought .t-thought-preview[hidden] { display: none; }
 
 /* Tool card header extras: exit-status capsule and diff totals. */
@@ -1181,9 +1345,10 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  margin-left: 8px;
   font-family: var(--font-mono);
   font-size: 10.5px;
-  color: var(--fg-muted);
+  color: inherit;
 }
 .tool .t-suffix[hidden] { display: none; }
 .tool .t-suffix[data-kind="exit"] {
@@ -1199,19 +1364,6 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .tool[data-status="error"] .t-detail { color: var(--danger); }
 
 /* Typed tool card bodies (terminal, diff, read, search, web, generic). */
-.tool .t-body {
-  max-height: 360px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border-soft);
-  font-family: var(--font-ui);
-  font-size: var(--fs-small);
-  white-space: normal;
-  word-break: normal;
-  color: var(--fg-muted);
-}
 .t-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .t-card pre {
   margin: 0;
@@ -1220,6 +1372,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .term-head {
   display: flex;
@@ -1242,12 +1395,11 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   font-size: 10.5px;
 }
 .t-card pre.term-out {
-  max-height: 280px;
-  overflow: auto;
+  overflow: visible;
   color: var(--fg);
-  white-space: pre;
-  word-break: normal;
-  scrollbar-width: thin;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .card-foot { display: flex; align-items: center; gap: 6px; }
 .card-badge {
@@ -1365,10 +1517,9 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 }
 .web-link:hover { text-decoration: underline; }
 .t-card pre.web-content {
-  max-height: 280px;
-  overflow: auto;
+  overflow: visible;
   color: var(--fg);
-  scrollbar-width: thin;
+  overflow-wrap: anywhere;
 }
 .t-section { display: flex; flex-direction: column; gap: 2px; }
 .t-section .t-label {

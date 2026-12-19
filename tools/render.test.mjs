@@ -227,6 +227,7 @@ test("terminal cards parse exit status and keep bare-string commands", () => {
 test("diff cards derive write, edit and apply_patch content", () => {
   const write = deriveToolView(tool("Write", { file_path: "a.ts", content: "one\ntwo" }), en);
   assert.equal(write.card.kind, "diff");
+  assert.equal(write.filePath, "a.ts");
   assert.deepEqual(write.diffStat, { added: 2, removed: 0 });
   assert.deepEqual(write.card.files[0].lines.map((line) => line.type), ["add", "add"]);
 
@@ -247,6 +248,8 @@ test("diff cards derive write, edit and apply_patch content", () => {
   }), en);
   assert.equal(patch.card.kind, "diff");
   assert.equal(patch.summary, "src/a.ts, src/b.ts");
+  // A multi-file patch has no single openable path link; let the summary stay plain.
+  assert.equal(patch.filePath, "");
   assert.equal(patch.card.files.length, 2);
   assert.equal(patch.card.files[1].additions, 1);
 
@@ -270,6 +273,17 @@ test("diff cards derive write, edit and apply_patch content", () => {
   const failed = deriveToolView(tool("Write", { file_path: "a.ts", content: "x" }, "denied", "error"), en);
   assert.equal(failed.card.kind, "generic");
   assert.equal(failed.summary, "denied");
+  assert.equal(failed.filePath, "a.ts");
+});
+
+test("directory listing tools do not become single-file links", () => {
+  for (const name of ["ls", "list_dir"]) {
+    const view = deriveToolView(tool(name, { path: "src" }, "a.ts\nb.ts"), en);
+    assert.equal(view.variant, "read");
+    assert.equal(view.filePath, "");
+  }
+  const file = deriveToolView(tool("Read", { file_path: "src/a.ts" }, "1: alpha"), en);
+  assert.equal(file.filePath, "src/a.ts");
 });
 
 test("read cards parse dsh envelopes and numbered outputs", () => {
@@ -277,6 +291,7 @@ test("read cards parse dsh envelopes and numbered outputs", () => {
     "<path>src/a.ts</path>\n<type>file</type>\n<content>\n10: alpha\n11: beta\n\n(End of file - total 11 lines)\n</content>"), en);
   assert.equal(dsh.card.kind, "read");
   assert.equal(dsh.card.path, "src/a.ts");
+  assert.equal(dsh.filePath, "src/a.ts");
   assert.deepEqual(dsh.card.lines, [
     { number: 10, text: "alpha" },
     { number: 11, text: "beta" },

@@ -453,6 +453,9 @@ fn parse_subagent_input(
         started_at: now_ms,
         duration_ms: 0,
         tokens: 0,
+        output_tokens: 0,
+        decode_ms: 0,
+        live_estimated: false,
         tools: 0,
         background,
     })
@@ -636,6 +639,9 @@ pub fn on_subagent_update(
                 started_at: now_ms,
                 duration_ms: update.duration_ms.unwrap_or(0),
                 tokens: update.tokens.unwrap_or(0),
+                output_tokens: 0,
+                decode_ms: 0,
+                live_estimated: false,
                 tools: update.tools.unwrap_or(0),
                 background: true,
             });
@@ -643,6 +649,135 @@ pub fn on_subagent_update(
         }
     };
     index
+}
+
+/// Rough token count of streamed subagent output, matching the page's own
+/// estimator: CJK characters count as roughly one token each and other text
+/// as about four characters per token.
+pub fn estimate_output_tokens(text: &str) -> f64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x2e80..=0x9fff).contains(&code)
+            || (0xac00..=0xd7af).contains(&code)
+            || (0xf900..=0xfaff).contains(&code)
+            || (0xff00..=0xffef).contains(&code)
+            || (0x20000..=0x2fa1f).contains(&code)
+        {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    cjk as f64 + other as f64 / 4.0
+}
+
+/// Live token and decode-speed accounting for one running subagent, fed by
+/// messages from the subagent's own stream (Claude Code's parented
+/// `assistant`/`stream_event` records) so the panel can show its consumption
+/// and speed before the CLI reports a final total.
+///
+/// Provider usage arrives only when a model step finishes; while a step
+/// streams, its output is estimated from the streamed text and added to the
+/// reported base. Generate time runs from the first delta of a stretch to the
+/// last, and tool waits between stretches are excluded.
+#[derive(Clone, Debug, Default)]
+pub struct SubagentLive {
+    /// Provider-reported output tokens over finished model calls.
+    output_tokens: u64,
+    /// Provider-reported prompt + output tokens over finished model calls.
+    total_tokens: u64,
+    /// Estimated output tokens streamed since the last provider report.
+    since_tokens: f64,
+    /// Decode time banked over finished stretches, in ms.
+    decode_ms: u64,
+    /// The open output stretch's first and last delta timestamps.
+    stretch_start: Option<u64>,
+    stretch_last: u64,
+    /// Largest total token count the CLI itself reported for this row.
+    reported_tokens: u64,
+}
+
+impl SubagentLive {
+    /// Records streamed output text of this subagent.
+    pub fn note_output(&mut self, now_ms: u64, estimated_tokens: f64) {
+        if self.stretch_start.is_none() {
+            self.stretch_start = Some(now_ms);
+        }
+        self.stretch_last = now_ms;
+        self.since_tokens += estimated_tokens;
+    }
+
+    /// Closes the open output stretch (a model step ended or a tool call
+    /// started) and banks its elapsed decode time. Returns whether a stretch
+    /// was open.
+    pub fn pause(&mut self) -> bool {
+        match self.stretch_start.take() {
+            Some(start) => {
+                self.decode_ms = self
+                    .decode_ms
+                    .saturating_add(self.stretch_last.saturating_sub(start));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Applies one finished model call's usage report: the provider's counts
+    /// replace the estimate for this step, and the decode stretch closes.
+    pub fn note_usage(&mut self, usage: crate::parsers::Usage) {
+        // Keep the provider count as the new base; `apply` floors the row's
+        // output figure at its previous value so an estimate larger than the
+        // provider's count never makes the displayed total shrink.
+        self.pause();
+        self.output_tokens = self.output_tokens.saturating_add(usage.output);
+        self.total_tokens = self
+            .total_tokens
+            .saturating_add(usage.prompt)
+            .saturating_add(usage.output);
+        self.since_tokens = 0.0;
+    }
+
+    /// Remembers a total token count the CLI itself reported for this row
+    /// (Claude Code's `task_progress` / `task_notification` usage).
+    pub fn report_tokens(&mut self, tokens: u64) {
+        if tokens > 0 {
+            self.reported_tokens = self.reported_tokens.max(tokens);
+        }
+    }
+
+    fn live_decode_ms(&self) -> u64 {
+        let open = self
+            .stretch_start
+            .map(|start| self.stretch_last.saturating_sub(start))
+            .unwrap_or(0);
+        self.decode_ms.saturating_add(open)
+    }
+
+    /// Folds the live figures into a subagent row. Token totals only grow, so
+    /// a CLI's reported total and the local accumulation never make the figure
+    /// jump backwards between progress updates. Once the row has settled, any
+    /// open estimate is discarded and the row is no longer marked as estimated.
+    pub fn apply(&mut self, row: &mut Subagent) -> bool {
+        if row.status != "running" {
+            self.pause();
+            self.since_tokens = 0.0;
+        }
+        let estimated = self.since_tokens.round() as u64;
+        let total = self
+            .total_tokens
+            .saturating_add(estimated)
+            .max(self.reported_tokens);
+        let output = self.output_tokens.saturating_add(estimated);
+        let decode = self.live_decode_ms();
+        let before = row.clone();
+        row.tokens = row.tokens.max(total);
+        row.output_tokens = row.output_tokens.max(output);
+        row.decode_ms = row.decode_ms.max(decode);
+        row.live_estimated = row.status == "running" && self.since_tokens > 0.0;
+        *row != before
+    }
 }
 
 /// At the end of a one-shot CLI turn no subagent is still running in this
@@ -653,6 +788,7 @@ pub fn settle_running_subagents(subagents: &mut [Subagent], failed: bool) -> boo
     for row in subagents.iter_mut() {
         if row.status == "running" {
             row.status = if failed { "error".into() } else { "completed".into() };
+            row.live_estimated = false;
             changed = true;
         }
     }
@@ -873,6 +1009,93 @@ mod tests {
         );
         assert!(created);
         assert_eq!(subs.len(), 2);
+    }
+
+    #[test]
+    fn live_subagent_tracks_streamed_tokens_and_decode_speed() {
+        assert_eq!(estimate_output_tokens("hello"), 1.25);
+        assert_eq!(estimate_output_tokens("你好世界"), 4.0);
+        let mut live = SubagentLive::default();
+        let mut row = Subagent {
+            id: "s1".into(),
+            status: "running".into(),
+            ..Subagent::default()
+        };
+        live.note_output(1_000, 4.0);
+        live.note_output(1_600, 6.0);
+        assert!(live.apply(&mut row));
+        assert_eq!(row.tokens, 10);
+        assert_eq!(row.output_tokens, 10);
+        assert_eq!(row.decode_ms, 600);
+        assert!(row.live_estimated);
+
+        // A CLI-reported total never makes the figure go backwards.
+        live.report_tokens(50);
+        assert!(live.apply(&mut row));
+        assert_eq!(row.tokens, 50);
+
+        // A finished model call replaces this step's estimate with its counts.
+        live.note_usage(crate::parsers::Usage {
+            prompt: 100,
+            output: 20,
+            ..Default::default()
+        });
+        assert!(live.apply(&mut row));
+        assert_eq!(row.tokens, 120);
+        assert_eq!(row.output_tokens, 20);
+        assert_eq!(row.decode_ms, 600);
+        assert!(!row.live_estimated);
+
+        // The next stretch's time opens at its first delta and closes on pause,
+        // while the reported counts stay the base.
+        live.note_output(3_000, 5.0);
+        live.note_output(4_000, 5.0);
+        assert!(live.apply(&mut row));
+        assert_eq!(row.output_tokens, 30);
+        assert_eq!(row.decode_ms, 1_600);
+        assert!(row.live_estimated);
+        assert!(live.pause());
+        assert!(!live.pause());
+        live.apply(&mut row);
+        assert_eq!(row.decode_ms, 1_600);
+
+        // A settled row keeps the CLI's larger token total.
+        row.status = "completed".into();
+        row.tokens = 900;
+        live.note_output(5_000, 5.0);
+        assert!(live.apply(&mut row));
+        assert_eq!(row.tokens, 900);
+        assert!(!row.live_estimated, "a settled row drops the live estimate flag");
+    }
+
+    #[test]
+    fn live_subagent_keeps_output_tokens_monotonic() {
+        let mut live = SubagentLive::default();
+        let mut row = Subagent {
+            id: "s1".into(),
+            status: "running".into(),
+            ..Subagent::default()
+        };
+        live.note_output(1_000, 10.0);
+        live.apply(&mut row);
+        assert_eq!(row.output_tokens, 10);
+        assert!(row.live_estimated);
+        // The provider's count for the step is smaller than the rough estimate:
+        // the row must not shrink, and the live flag clears with the estimate.
+        live.note_usage(crate::parsers::Usage {
+            output: 3,
+            ..Default::default()
+        });
+        live.apply(&mut row);
+        assert_eq!(row.output_tokens, 10);
+        assert!(!row.live_estimated);
+        // Late streamed output on a settled row is ignored and cannot reopen
+        // the estimated state.
+        row.status = "completed".into();
+        live.note_output(2_000, 5.0);
+        live.apply(&mut row);
+        assert_eq!(row.output_tokens, 10);
+        assert!(!row.live_estimated);
     }
 
     #[test]
