@@ -176,6 +176,8 @@ test("group headers use live activity and detail while open", () => {
 
 test("presentation policies carry dsh's mode table", () => {
   assert.equal(presentationPolicyFor("standard").liveProcessDetail, true);
+  assert.equal(presentationPolicyFor("standard").runningGroupsOpen, false);
+  assert.equal(presentationPolicyFor("detailed").runningGroupsOpen, true);
   assert.equal(presentationPolicyFor("compact").liveProcessDetail, false);
   assert.equal(presentationPolicyFor("verbose").foldCompletedTurns, false);
   assert.equal(presentationPolicyFor("unknown").mode, "standard");
@@ -477,8 +479,9 @@ test("transcript marks a trailing reasoning round running while streaming", () =
   assert.equal(model.groups.length, 1);
   assert.equal(model.groups[0].closed, false);
   assert.equal(model.runningReasoningKey, "think:0:0");
-  const policy = presentationPolicyFor("standard");
+  const policy = presentationPolicyFor("detailed");
   assert.equal(groupStartsOpen(model.groups[0], policy), true);
+  assert.equal(groupStartsOpen(model.groups[0], presentationPolicyFor("standard")), false);
   const turn = turnProcessState(message, model, policy, en, (s) => `${s}s`);
   assert.equal(turn.visible, false);
   assert.equal(turn.open, true);
@@ -554,4 +557,32 @@ test("turn process folds completed turns and stays open for streams and errors",
   // A reply-only turn has no process control.
   const replyOnly = buildTranscript(assistantMessage({ segments: [{ kind: "text", text: "hi" }], text: "hi" }));
   assert.equal(turnProcessState({ ...base, segments: [], tools: [] }, replyOnly, policy, en, (s) => `${s}s`).visible, false);
+});
+
+test("turn duration measures the whole turn, not just the wait for first text", () => {
+  const tools = [tool("Read", { file_path: "a.ts" }, "1: a", "completed", { id: "t1", group: 0 })];
+  const message = assistantMessage({
+    segments: [{ kind: "tools", group: 0 }, { kind: "text", text: "answer" }],
+    tools,
+    text: "answer",
+    startedAt: 1000,
+    firstTextAt: 2000,
+    finishedAt: 61000,
+    thinkingMs: 1000,
+  });
+  const policy = presentationPolicyFor("standard");
+  const done = turnProcessState(message, buildTranscript(message), policy, en, (s) => `${s}s`);
+  assert.equal(done.label, "Worked for 60s");
+
+  // History without a measured start/end must not invent a one-second turn.
+  const unmeasured = assistantMessage({
+    segments: [{ kind: "tools", group: 0 }, { kind: "text", text: "answer" }],
+    tools,
+    text: "answer",
+    startedAt: 0,
+    firstTextAt: 0,
+    finishedAt: 0,
+    thinkingMs: 0,
+  });
+  assert.equal(turnProcessState(unmeasured, buildTranscript(unmeasured), policy, en, (s) => `${s}s`).label, "Worked");
 });

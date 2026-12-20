@@ -242,7 +242,15 @@ export function liveToolDetail(tool) {
  * @returns {string} normalized detail, possibly empty.
  */
 export function liveReasoningDetail(text) {
-  const paragraphs = reasoningText(text).split(/\r?\n[\t ]*\r?\n/);
+  const source = reasoningText(text);
+  if (!source) return "";
+  // Most reasoning is one paragraph: skip splitting the whole text (and
+  // allocating a paragraph array) on every streaming delta.
+  const separator = /\r?\n[\t ]*\r?\n/;
+  if (!separator.test(source)) {
+    return normalizeLiveText(source.replaceAll("**", "")).text;
+  }
+  const paragraphs = source.split(separator);
   for (let index = paragraphs.length - 1; index >= 0; index -= 1) {
     const detail = normalizeLiveText(paragraphs[index].replaceAll("**", "")).text;
     if (detail !== "") return detail;
@@ -264,6 +272,8 @@ export function reasoningPreview(text, running) {
   const source = reasoningText(text);
   let summary = "";
   if (running) {
+    // An unfinished single line has no preview; skip the paragraph scan.
+    if (source.indexOf("\n") === -1) return "";
     const separator = /\r?\n(?:[\t ]*\r?\n)+/g;
     let paragraphStart = 0;
     while (true) {
@@ -442,8 +452,10 @@ export function groupHeader(summary, t, options = {}) {
 
 /**
  * Presentation policy table, ported from dsh's `presentation-policy.ts` with
- * one plugin extension (`runningGroupsOpen`) so an in-flight group exposes its
- * rows the way the previous panel did.
+ * one plugin extension (`runningGroupsOpen`): Standard keeps a running group
+ * folded to its live header (dsh's grouped-running view), while Detailed opens
+ * the running group's rows so an in-flight group exposes its reasoning and
+ * tool cards.
  */
 const POLICIES = {
   compact: {
@@ -462,7 +474,7 @@ const POLICIES = {
     liveProcessDetail: true,
     settledReasoningPreview: true,
     programCallsOpen: false,
-    runningGroupsOpen: true,
+    runningGroupsOpen: false,
   },
   detailed: {
     mode: "detailed",

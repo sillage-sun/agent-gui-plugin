@@ -684,10 +684,13 @@ pub fn estimate_output_tokens(text: &str) -> f64 {
 /// last, and tool waits between stretches are excluded.
 #[derive(Clone, Debug, Default)]
 pub struct SubagentLive {
-    /// Provider-reported output tokens over finished model calls.
-    output_tokens: u64,
-    /// Provider-reported prompt + output tokens over finished model calls.
-    total_tokens: u64,
+    /// Provider-reported usage of each finished model call, keyed by the
+    /// assistant message id. Claude Code can emit the same API response more
+    /// than once (one record per content block) with identical usage; keeping
+    /// it by id replaces that call instead of summing the duplicates.
+    calls: std::collections::HashMap<String, crate::parsers::Usage>,
+    /// Reports that carried no message id cannot be matched; they accumulate.
+    anonymous: crate::parsers::Usage,
     /// Estimated output tokens streamed since the last provider report.
     since_tokens: f64,
     /// Decode time banked over finished stretches, in ms.
@@ -726,24 +729,38 @@ impl SubagentLive {
 
     /// Applies one finished model call's usage report: the provider's counts
     /// replace the estimate for this step, and the decode stretch closes.
-    pub fn note_usage(&mut self, usage: crate::parsers::Usage) {
-        // Keep the provider count as the new base; `apply` floors the row's
-        // output figure at its previous value so an estimate larger than the
-        // provider's count never makes the displayed total shrink.
+    /// Repeated reports for the same `message_id` replace that call rather than
+    /// adding to it. Returns whether the provider totals changed.
+    pub fn note_usage(&mut self, message_id: &str, usage: crate::parsers::Usage) -> bool {
         self.pause();
-        self.output_tokens = self.output_tokens.saturating_add(usage.output);
-        self.total_tokens = self
-            .total_tokens
-            .saturating_add(usage.prompt)
-            .saturating_add(usage.output);
         self.since_tokens = 0.0;
+        let before = self.provider_usage();
+        if message_id.trim().is_empty() {
+            add_usage(&mut self.anonymous, &usage);
+        } else {
+            self.calls.insert(message_id.to_owned(), usage);
+        }
+        self.provider_usage() != before
+    }
+
+    /// Provider-reported token counts over this subagent's finished model
+    /// calls, summed across distinct API responses.
+    pub fn provider_usage(&self) -> crate::parsers::Usage {
+        let mut total = self.anonymous;
+        for usage in self.calls.values() {
+            add_usage(&mut total, usage);
+        }
+        total
     }
 
     /// Remembers a total token count the CLI itself reported for this row
     /// (Claude Code's `task_progress` / `task_notification` usage).
-    pub fn report_tokens(&mut self, tokens: u64) {
-        if tokens > 0 {
-            self.reported_tokens = self.reported_tokens.max(tokens);
+    pub fn report_tokens(&mut self, tokens: u64) -> bool {
+        if tokens > self.reported_tokens {
+            self.reported_tokens = tokens;
+            true
+        } else {
+            false
         }
     }
 
@@ -755,29 +772,63 @@ impl SubagentLive {
         self.decode_ms.saturating_add(open)
     }
 
-    /// Folds the live figures into a subagent row. Token totals only grow, so
-    /// a CLI's reported total and the local accumulation never make the figure
-    /// jump backwards between progress updates. Once the row has settled, any
-    /// open estimate is discarded and the row is no longer marked as estimated.
+    /// Folds the live figures into a subagent row. The provider's counts are
+    /// authoritative: a streamed estimate is only shown until the matching
+    /// provider report arrives, then replaced (so an over-estimate is
+    /// corrected instead of sticking). A CLI-reported total is never exceeded
+    /// by a smaller local figure. Once the row has settled, any open estimate
+    /// is discarded and the row is no longer marked as estimated.
     pub fn apply(&mut self, row: &mut Subagent) -> bool {
         if row.status != "running" {
             self.pause();
             self.since_tokens = 0.0;
         }
+        let provider = self.provider_usage();
         let estimated = self.since_tokens.round() as u64;
-        let total = self
-            .total_tokens
-            .saturating_add(estimated)
-            .max(self.reported_tokens);
-        let output = self.output_tokens.saturating_add(estimated);
+        let live_total = provider
+            .prompt
+            .saturating_add(provider.output)
+            .saturating_add(estimated);
+        let total = live_total.max(self.reported_tokens);
+        let output = provider.output.saturating_add(estimated);
+        // Provider reports are authoritative and may correct an earlier
+        // estimate. Without any provider or CLI report, an existing row's
+        // persisted counts must not shrink just because this live entry only
+        // knows a fresh estimate.
+        let has_provider = !self.calls.is_empty()
+            || self.anonymous.input > 0
+            || self.anonymous.output > 0
+            || self.anonymous.cache_read > 0
+            || self.anonymous.cache_write > 0
+            || self.anonymous.reasoning > 0
+            || self.anonymous.prompt > 0;
+        let authoritative = has_provider || self.reported_tokens > 0;
         let decode = self.live_decode_ms();
-        let before = row.clone();
-        row.tokens = row.tokens.max(total);
-        row.output_tokens = row.output_tokens.max(output);
-        row.decode_ms = row.decode_ms.max(decode);
-        row.live_estimated = row.status == "running" && self.since_tokens > 0.0;
-        *row != before
+        let tokens = if authoritative { total } else { row.tokens.max(total) };
+        let output_tokens = if authoritative { output } else { row.output_tokens.max(output) };
+        let decode_ms = row.decode_ms.max(decode);
+        let live_estimated = row.status == "running" && self.since_tokens > 0.0;
+        let changed = row.tokens != tokens
+            || row.output_tokens != output_tokens
+            || row.decode_ms != decode_ms
+            || row.live_estimated != live_estimated;
+        row.tokens = tokens;
+        row.output_tokens = output_tokens;
+        row.decode_ms = decode_ms;
+        row.live_estimated = live_estimated;
+        changed
     }
+}
+
+/// Adds one call's spend fields into a running subagent total. Context and
+/// window describe one request's occupancy, not a spend, so they are left out.
+fn add_usage(total: &mut crate::parsers::Usage, usage: &crate::parsers::Usage) {
+    total.input = total.input.saturating_add(usage.input);
+    total.output = total.output.saturating_add(usage.output);
+    total.cache_read = total.cache_read.saturating_add(usage.cache_read);
+    total.cache_write = total.cache_write.saturating_add(usage.cache_write);
+    total.reasoning = total.reasoning.saturating_add(usage.reasoning);
+    total.prompt = total.prompt.saturating_add(usage.prompt);
 }
 
 /// At the end of a one-shot CLI turn no subagent is still running in this
@@ -1030,16 +1081,20 @@ mod tests {
         assert!(row.live_estimated);
 
         // A CLI-reported total never makes the figure go backwards.
-        live.report_tokens(50);
+        assert!(live.report_tokens(50));
+        assert!(!live.report_tokens(40));
         assert!(live.apply(&mut row));
         assert_eq!(row.tokens, 50);
 
         // A finished model call replaces this step's estimate with its counts.
-        live.note_usage(crate::parsers::Usage {
-            prompt: 100,
-            output: 20,
-            ..Default::default()
-        });
+        live.note_usage(
+            "msg_1",
+            crate::parsers::Usage {
+                prompt: 100,
+                output: 20,
+                ..Default::default()
+            },
+        );
         assert!(live.apply(&mut row));
         assert_eq!(row.tokens, 120);
         assert_eq!(row.output_tokens, 20);
@@ -1061,7 +1116,7 @@ mod tests {
 
         // A settled row keeps the CLI's larger token total.
         row.status = "completed".into();
-        row.tokens = 900;
+        live.report_tokens(900);
         live.note_output(5_000, 5.0);
         assert!(live.apply(&mut row));
         assert_eq!(row.tokens, 900);
@@ -1069,7 +1124,40 @@ mod tests {
     }
 
     #[test]
-    fn live_subagent_keeps_output_tokens_monotonic() {
+    fn live_subagent_keeps_existing_row_tokens_until_a_provider_report_arrives() {
+        let mut live = SubagentLive::default();
+        let mut row = Subagent {
+            id: "s1".into(),
+            status: "running".into(),
+            tokens: 500,
+            output_tokens: 120,
+            ..Subagent::default()
+        };
+        // Only a streamed estimate so far: the row's existing counts must not
+        // be replaced with that smaller local figure.
+        live.note_output(1_000, 10.0);
+        assert!(live.apply(&mut row));
+        assert_eq!(row.tokens, 500);
+        assert_eq!(row.output_tokens, 120);
+        assert!(row.live_estimated);
+
+        // A real provider report is authoritative and corrects the row.
+        assert!(live.note_usage(
+            "msg_1",
+            crate::parsers::Usage {
+                prompt: 100,
+                output: 20,
+                ..Default::default()
+            }
+        ));
+        assert!(live.apply(&mut row));
+        assert_eq!(row.tokens, 120);
+        assert_eq!(row.output_tokens, 20);
+        assert!(!row.live_estimated);
+    }
+
+    #[test]
+    fn live_subagent_corrects_estimates_and_dedupes_one_response() {
         let mut live = SubagentLive::default();
         let mut row = Subagent {
             id: "s1".into(),
@@ -1081,21 +1169,52 @@ mod tests {
         assert_eq!(row.output_tokens, 10);
         assert!(row.live_estimated);
         // The provider's count for the step is smaller than the rough estimate:
-        // the row must not shrink, and the live flag clears with the estimate.
-        live.note_usage(crate::parsers::Usage {
+        // the displayed figure is corrected to the provider's count rather than
+        // sticking at the estimate.
+        let first = crate::parsers::Usage {
+            input: 7,
+            cache_read: 90,
+            prompt: 97,
             output: 3,
             ..Default::default()
-        });
+        };
+        assert!(live.note_usage("msg_1", first));
         live.apply(&mut row);
-        assert_eq!(row.output_tokens, 10);
+        assert_eq!(row.tokens, 100);
+        assert_eq!(row.output_tokens, 3);
         assert!(!row.live_estimated);
-        // Late streamed output on a settled row is ignored and cannot reopen
-        // the estimated state.
-        row.status = "completed".into();
-        live.note_output(2_000, 5.0);
+
+        // Claude Code can repeat the same API response once per content block:
+        // an identical report for the same message id is ignored.
+        assert!(!live.note_usage("msg_1", first));
         live.apply(&mut row);
+        assert_eq!(row.tokens, 100);
+
+        // A later report for the same response replaces its contribution.
+        let updated = crate::parsers::Usage { output: 10, ..first };
+        assert!(live.note_usage("msg_1", updated));
+        live.apply(&mut row);
+        assert_eq!(row.tokens, 107);
         assert_eq!(row.output_tokens, 10);
-        assert!(!row.live_estimated);
+
+        // A different response adds to it.
+        assert!(live.note_usage(
+            "msg_2",
+            crate::parsers::Usage {
+                input: 5,
+                prompt: 5,
+                output: 2,
+                ..Default::default()
+            }
+        ));
+        live.apply(&mut row);
+        assert_eq!(row.tokens, 114);
+        assert_eq!(row.output_tokens, 12);
+        let provider = live.provider_usage();
+        assert_eq!(provider.prompt, 102);
+        assert_eq!(provider.input, 12);
+        assert_eq!(provider.cache_read, 90);
+        assert_eq!(provider.output, 12);
     }
 
     #[test]

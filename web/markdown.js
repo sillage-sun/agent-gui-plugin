@@ -90,7 +90,7 @@ function fileLink(label, rel, line) {
   const target = absolutePath(rel);
   return el(
     "a",
-    { class: "md-file-link", href: "#", dataset: { path: target, line: line ? String(line) : "0" }, title: target },
+    { class: "md-file-link", href: "#", dataset: { path: target, line: line ? String(line) : "0" } },
     label,
   );
 }
@@ -314,7 +314,7 @@ function cellToNode(cell, ctx) {
     case "code":
       return el("code", { class: "md-code", text: cell.value });
     case "image":
-      return el("span", { class: "md-image", title: cell.href || cell.value }, cell.value);
+      return el("span", { class: "md-image" }, cell.value);
     case "file":
       return fileLink(cell.value, cell.value, cell.line);
     case "link":
@@ -497,8 +497,22 @@ function alignOf(cell) {
  * Splits a reply into blocks, each carrying its own source so an unchanged
  * block can keep its DOM. `open` is true for an unterminated fence.
  */
-export function parseBlocks(source) {
+export function parseBlocks(source, withOffsets = true) {
   const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
+  // Character offset of each line start, so a block can report where it begins
+  // in `source`. MarkdownView uses the tail block's offset to re-parse only the
+  // tail on each streaming batch without scanning the whole reply.
+  let starts = null;
+  if (withOffsets) {
+    starts = new Array(lines.length + 1);
+    let offset = 0;
+    for (let index = 0; index < lines.length; index += 1) {
+      starts[index] = offset;
+      offset += lines[index].length + 1;
+    }
+    starts[lines.length] = offset;
+  }
+  const startOf = (index) => (starts ? starts[index] : 0);
   const blocks = [];
   let i = 0;
 
@@ -528,6 +542,7 @@ export function parseBlocks(source) {
       }
       blocks.push({
         kind: "code",
+        start: startOf(i),
         src: lines.slice(i, j).join("\n"),
         lang: fence[2] || "",
         code: body.join("\n"),
@@ -538,14 +553,14 @@ export function parseBlocks(source) {
     }
 
     if (HR.test(line)) {
-      blocks.push({ kind: "hr", src: line });
+      blocks.push({ kind: "hr", start: startOf(i), src: line });
       i += 1;
       continue;
     }
 
     const heading = HEADING.exec(line);
     if (heading) {
-      blocks.push({ kind: "heading", src: line, level: heading[1].length, text: heading[2] });
+      blocks.push({ kind: "heading", start: startOf(i), src: line, level: heading[1].length, text: heading[2] });
       i += 1;
       continue;
     }
@@ -556,7 +571,7 @@ export function parseBlocks(source) {
       /^\s{0,3}(=+|-+)\s*$/.test(lines[i + 1]) && !LIST_ITEM.test(line)
     ) {
       const level = lines[i + 1].trim()[0] === "=" ? 1 : 2;
-      blocks.push({ kind: "heading", src: `${line}\n${lines[i + 1]}`, level, text: line.trim() });
+      blocks.push({ kind: "heading", start: startOf(i), src: `${line}\n${lines[i + 1]}`, level, text: line.trim() });
       i += 2;
       continue;
     }
@@ -582,14 +597,14 @@ export function parseBlocks(source) {
         }
         break;
       }
-      blocks.push({ kind: "quote", src: lines.slice(i, j).join("\n"), blocks: parseBlocks(body.join("\n")) });
+      blocks.push({ kind: "quote", start: startOf(i), src: lines.slice(i, j).join("\n"), blocks: parseBlocks(body.join("\n"), false) });
       i = j;
       continue;
     }
 
     if (LIST_ITEM.test(line)) {
       const parsed = parseList(lines, i);
-      blocks.push({ kind: "list", src: lines.slice(i, parsed.next).join("\n"), ...parsed.list });
+      blocks.push({ kind: "list", start: startOf(i), src: lines.slice(i, parsed.next).join("\n"), ...parsed.list });
       i = parsed.next;
       continue;
     }
@@ -603,7 +618,7 @@ export function parseBlocks(source) {
         rows.push(splitRow(lines[j]));
         j += 1;
       }
-      blocks.push({ kind: "table", src: lines.slice(i, j).join("\n"), align, header, rows });
+      blocks.push({ kind: "table", start: startOf(i), src: lines.slice(i, j).join("\n"), align, header, rows });
       i = j;
       continue;
     }
@@ -619,7 +634,7 @@ export function parseBlocks(source) {
       para.push(lines[j]);
       j += 1;
     }
-    blocks.push({ kind: "para", src: para.join("\n"), lines: para });
+    blocks.push({ kind: "para", start: startOf(i), src: para.join("\n"), lines: para });
     i = j;
   }
 
@@ -673,7 +688,7 @@ function parseList(lines, start) {
     const task = TASK.exec(body[0] || "");
     if (task) body[0] = body[0].slice(task[0].length);
     items.push({
-      blocks: parseBlocks(body.join("\n").replace(/\n+$/, "")),
+      blocks: parseBlocks(body.join("\n").replace(/\n+$/, ""), false),
       task: task ? task[1].toLowerCase() === "x" : null,
     });
     i = j;
@@ -753,12 +768,11 @@ function renderCodeBlock(block) {
   const wrapBtn = el("button", {
     type: "button",
     class: "md-code-btn on",
-    title: "Wrap",
     "aria-label": "Wrap lines",
     "aria-pressed": "true",
   }, "↩");
   wrapBtn.dataset.wrapToggle = "";
-  const copyBtn = el("button", { type: "button", class: "md-code-btn md-copy", title: "Copy", "aria-label": "Copy code" }, "Copy");
+  const copyBtn = el("button", { type: "button", class: "md-code-btn md-copy", "aria-label": "Copy code" }, "Copy");
   copyBtn.dataset.copy = "";
   actions.append(wrapBtn, copyBtn);
   head.appendChild(actions);
@@ -772,8 +786,39 @@ function renderCodeBlock(block) {
   if (!block.open && block.lang) highlightInto(code, block.code, block.lang);
   else code.textContent = block.code;
 
+  // The view patches an open tail in place instead of rebuilding it per batch,
+  // and highlights a closed one once.
+  wrap.__mdCode = { codeEl: code, lang: block.lang || "", source: block.code, open: block.open === true };
   wrap.append(head, el("pre", { class: "md-pre" }, code));
   return wrap;
+}
+
+/** Patches an open (or just-closed) code block's body in place while it
+ * streams. Only the appended text is touched while the fence is open, so a
+ * long code block no longer rebuilds its whole text node on every batch. */
+function patchCodeBlock(wrap, block, info) {
+  const codeEl = info.codeEl;
+  const nextCode = block.code || "";
+  codeEl.dataset.code = nextCode;
+  if (!block.open) {
+    // The fence closed: tokenize once, now that the block is settled.
+    if (block.lang) {
+      codeEl.textContent = "";
+      highlightInto(codeEl, nextCode, block.lang);
+    } else {
+      codeEl.textContent = nextCode;
+    }
+  } else if (codeEl.childNodes.length === 1 && codeEl.firstChild.nodeType === 3) {
+    if (nextCode.startsWith(info.source || "")) {
+      codeEl.firstChild.appendData(nextCode.slice((info.source || "").length));
+    } else {
+      codeEl.firstChild.data = nextCode;
+    }
+  } else {
+    codeEl.textContent = nextCode;
+  }
+  info.source = nextCode;
+  info.open = block.open === true;
 }
 
 /** A table scrolls horizontally inside its own frame; the dragged edges show
@@ -878,6 +923,34 @@ const LANG_ALIAS = {
   postgres: "sql", postgresql: "sql", mysql: "sql", sqlite: "sql", yml: "yaml", toml: "yaml", ini: "yaml", env: "yaml",
 };
 
+const HIGHLIGHT_RE = new Map();
+
+function highlightRegex(name) {
+  if (HIGHLIGHT_RE.has(name)) return HIGHLIGHT_RE.get(name);
+  const spec = LANG_SPECS[name];
+  if (!spec) {
+    HIGHLIGHT_RE.set(name, null);
+    return null;
+  }
+  const parts = [];
+  if (spec.comment) parts.push(`(?<comment>${spec.comment})`);
+  if (spec.string) parts.push(`(?<string>${spec.string})`);
+  parts.push(`(?<number>\\b(?:0[xX][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b)`);
+  // The keyword list is space-separated prose above; in a regex it has to be an
+  // alternation, or the whole list becomes one impossible optional word.
+  const keywords = String(spec.keywords || "").trim().split(/\s+/).filter(Boolean);
+  if (keywords.length) parts.push(`(?<keyword>\\b(?:${keywords.join("|")})\\b)`);
+
+  let re = null;
+  try {
+    re = new RegExp(parts.join("|"), "gm");
+  } catch {
+    re = null;
+  }
+  HIGHLIGHT_RE.set(name, re);
+  return re;
+}
+
 function highlightInto(code, source, lang) {
   const name = LANG_ALIAS[lang.toLowerCase()] || lang.toLowerCase();
 
@@ -893,25 +966,13 @@ function highlightInto(code, source, lang) {
     return;
   }
 
-  const spec = LANG_SPECS[name];
-  if (!spec) {
+  if (!LANG_SPECS[name]) {
     code.textContent = source;
     return;
   }
 
-  const parts = [];
-  if (spec.comment) parts.push(`(?<comment>${spec.comment})`);
-  if (spec.string) parts.push(`(?<string>${spec.string})`);
-  parts.push(`(?<number>\\b(?:0[xX][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b)`);
-  // The keyword list is space-separated prose above; in a regex it has to be an
-  // alternation, or the whole list becomes one impossible optional word.
-  const keywords = String(spec.keywords || "").trim().split(/\s+/).filter(Boolean);
-  if (keywords.length) parts.push(`(?<keyword>\\b(?:${keywords.join("|")})\\b)`);
-
-  let re;
-  try {
-    re = new RegExp(parts.join("|"), "gm");
-  } catch {
+  const re = highlightRegex(name);
+  if (!re) {
     code.textContent = source;
     return;
   }
@@ -932,6 +993,32 @@ function highlightInto(code, source, lang) {
 /** Word boundaries: Latin by word, CJK by character (a dictionary segmenter
  * would surface 「拍板」 as one unit, which reads as a jump rather than typing). */
 const UNIT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|\s+|[\p{L}\p{N}_'’-]+|[^\s]/gu;
+const NON_SPACE = /\S/;
+const WORD_CHAR = /[\p{L}\p{N}_'’-]/u;
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+/** The start of the UNIT_RE token containing `pos`, so a partial scan from
+ * `from` never splits a word/emoji and animates half of an already-shown token. */
+function unitBoundary(value, pos) {
+  if (pos <= 0) return 0;
+  if (pos >= value.length) return value.length;
+  // Never land inside a surrogate pair.
+  const previousCode = value.charCodeAt(pos - 1);
+  if (previousCode >= 0xd800 && previousCode <= 0xdbff) return pos - 1;
+  const previous = value[pos - 1];
+  if (/\s/.test(previous)) {
+    let start = pos;
+    while (start > 0 && /\s/.test(value[start - 1])) start -= 1;
+    return start;
+  }
+  if (CJK_CHAR.test(previous)) return pos;
+  if (WORD_CHAR.test(previous)) {
+    let start = pos;
+    while (start > 0 && WORD_CHAR.test(value[start - 1])) start -= 1;
+    return start;
+  }
+  return pos;
+}
 
 /** Only a pure append of a modest batch is a live delta; a restore, a retried
  * attempt or a jump to another message must not play the old text back in. */
@@ -1020,15 +1107,32 @@ class RevealClock {
  * rebuilt. When the turn ends, `streaming: false` rebuilds nothing that did not
  * change — the final Markdown is already on screen.
  */
+/** Cheap content signature for block reuse. Stored instead of the block's
+ * source text: keeping every block's source in the view doubled a reply's
+ * memory (the view already keeps `source`), and the tail's offset replaces
+ * `lastIndexOf(tail.src)`. */
+function blockSignature(block) {
+  const src = block.src || "";
+  let hash = 2166136261;
+  for (let index = 0; index < src.length; index += 1) {
+    hash ^= src.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${block.kind}:${src.length}:${(hash >>> 0).toString(36)}`;
+}
+
 export class MarkdownView {
   constructor() {
     this.el = el("div", { class: "md" });
-    /** @type {Array<{src: string, node: Node, plain: number}>} */
+    /** @type {Array<{sig: string, node: Node, plain: number, kind: string, lang: string}>} */
     this.blocks = [];
     this.source = "";
     this.streaming = false;
+    this.hasRefDefs = false;
     /** Readable length of the previous tail, so this batch marks only what is new. */
     this.tailPlain = 0;
+    /** Character offset where the previous tail block starts in `source`. */
+    this.tailStart = 0;
     this.clock = new RevealClock();
     this.caret = null;
   }
@@ -1036,67 +1140,164 @@ export class MarkdownView {
   update(text, options = {}) {
     const streaming = Boolean(options.streaming);
     const showCaret = options.caret !== false;
+    const caretVisible = streaming && showCaret;
     const source = String(text ?? "").replace(/\r\n?/g, "\n");
-    const defs = collectDefinitions(source);
-    const blocks = parseBlocks(stripDefinitions(source));
+
+    if (this.source === source && this.streaming === streaming) {
+      if (Boolean(this.caret) === caretVisible) return;
+      this.setCaret(caretVisible);
+      return;
+    }
 
     if (!source.trim()) {
       this.el.replaceChildren();
       this.blocks = [];
       this.source = source;
       this.streaming = streaming;
+      this.hasRefDefs = false;
       this.tailPlain = 0;
+      this.tailStart = 0;
       this.clock.reset();
+      this.caret = null;
       return;
     }
 
     // A pure append of a modest batch is live typing; anything else (a restore,
     // a rewrite, a jump) replaces the reply and must not animate.
-    const delta = source.length - this.source.length;
-    const incremental = streaming && delta > 0 && delta <= REVEAL_MAX_DELTA && sameReply(this.source, source);
+    const previousSource = this.source;
+    const delta = source.length - previousSource.length;
+    const hasRefDefs = source.includes("]:");
+    const incremental = streaming && delta > 0 && delta <= REVEAL_MAX_DELTA
+      && !hasRefDefs && !this.hasRefDefs
+      && this.blocks.length > 0
+      && this.tailStart >= 0 && this.tailStart < source.length
+      && sameReply(previousSource, source);
 
-    const lastIndex = blocks.length - 1;
+    // While streaming, only the previous tail block can change when text is
+    // appended: every earlier block was closed by a blank line or a block
+    // boundary and cannot be extended by text added at the end. Re-parse from
+    // the tail's start instead of slicing and scanning the whole reply on every
+    // delta. Link definitions are reply-wide, so replies using them take the
+    // full parse.
+    let defs = new Map();
+    let parsedBlocks;
+    let baseOffset = 0;
+    let keepPrefix = 0;
+    if (incremental) {
+      keepPrefix = this.blocks.length - 1;
+      baseOffset = this.tailStart;
+      parsedBlocks = parseBlocks(source.slice(baseOffset));
+    } else {
+      defs = collectDefinitions(source);
+      parsedBlocks = parseBlocks(stripDefinitions(source));
+    }
+
+    const blockCount = keepPrefix + parsedBlocks.length;
+    const lastIndex = blockCount - 1;
     // A new paragraph/block at the tail has no previous fade offset of its
     // own; only a continuing tail starts after the units already revealed.
-    const sameTail = this.blocks.length === blocks.length;
+    const sameTail = this.blocks.length === blockCount;
     const next = [];
     const createdSpans = [];
     let cursor = this.el.firstChild;
+    let nextTailStart = this.tailStart;
+    if (parsedBlocks.length > 0) {
+      const lastBlock = parsedBlocks[parsedBlocks.length - 1];
+      nextTailStart = hasRefDefs ? 0 : baseOffset + (lastBlock.start || 0);
+    }
 
-    blocks.forEach((block, index) => {
-      const isTail = index === lastIndex;
-      const previous = this.blocks[index];
-      // The tail is rebuilt while streaming so its new words can be marked;
-      // every other block is reused when its source is identical.
-      const reuse = previous && previous.src === block.src && !(streaming && isTail);
-      const node = reuse ? previous.node : renderBlock(block, { defs });
-
+    const place = (node) => {
       if (cursor === node) cursor = cursor.nextSibling;
       else this.el.insertBefore(node, cursor);
+    };
+
+    for (let index = 0; index < keepPrefix; index += 1) {
+      const entry = this.blocks[index];
+      place(entry.node);
+      next.push(entry);
+    }
+
+    for (let offset = 0; offset < parsedBlocks.length; offset += 1) {
+      const index = keepPrefix + offset;
+      const block = parsedBlocks[offset];
+      const isTail = index === lastIndex;
+      const sig = blockSignature(block);
+      const previous = this.blocks[index];
+      let node = null;
+      let entry = null;
+      let reuse = false;
+
+      if (previous && previous.sig === sig && !(streaming && isTail)) {
+        node = previous.node;
+        entry = previous;
+        reuse = true;
+      } else if (
+        previous && previous.kind === "code" && block.kind === "code"
+        && previous.node?.__mdCode
+        && streaming && isTail
+        && previous.node.__mdCode.lang === (block.lang || "")
+      ) {
+        const info = previous.node.__mdCode;
+        const previousCode = info.source || "";
+        const nextCode = block.code || "";
+        if (nextCode.startsWith(previousCode)) {
+          patchCodeBlock(previous.node, block, info);
+          node = previous.node;
+          reuse = true;
+          const codeBase = previous.codeBase ?? (previous.plain - previousCode.length);
+          entry = {
+            sig,
+            node,
+            plain: codeBase + nextCode.length,
+            codeBase,
+            kind: "code",
+            lang: block.lang || "",
+          };
+        }
+      }
 
       if (!reuse) {
+        node = renderBlock(block, { defs });
+        const from = streaming && isTail && incremental ? (sameTail ? this.tailPlain : 0) : Infinity;
+        const marked = markNewUnits(node, from, this.clock);
+        for (const span of marked.created) createdSpans.push(span);
+        // Only the tail's readable length is needed (for the next batch's fade
+        // offset); measuring every settled block serialized its whole DOM.
+        const plain = isTail
+          ? (marked.walked ? marked.plain : node.textContent.length)
+          : 0;
+        const codeBase = block.kind === "code"
+          ? (isTail ? plain - (block.code || "").length : node.textContent.length - (block.code || "").length)
+          : 0;
+        entry = {
+          sig,
+          node,
+          plain,
+          codeBase,
+          kind: block.kind,
+          lang: block.kind === "code" ? (block.lang || "") : "",
+        };
         for (const frame of node?.querySelectorAll?.(".md-table") ?? []) {
           frame.syncOverflow();
           requestAnimationFrame(frame.syncOverflow);
         }
-        // Earlier blocks never animate. The tail fades in only from where the
-        // previous batch's text ended.
-        const from = streaming && isTail && incremental ? (sameTail ? this.tailPlain : 0) : Infinity;
-        const spans = markNewUnits(node, from, this.clock);
-        for (const span of spans) createdSpans.push(span);
       }
-      next.push({ src: block.src, node, plain: node.textContent.length });
-    });
+
+      place(node);
+      next.push(entry);
+    }
 
     const owned = new Set(next.map((entry) => entry.node));
     for (const child of [...this.el.children]) {
-      if (!owned.has(child)) child.remove();
+      if (child !== this.caret && !owned.has(child)) child.remove();
     }
 
     this.blocks = next;
     this.source = source;
     this.streaming = streaming;
+    this.hasRefDefs = hasRefDefs;
     this.tailPlain = next.length ? next[next.length - 1].plain : 0;
+    this.tailStart = next.length ? nextTailStart : 0;
     if (!incremental) this.clock.reset();
 
     // The fade spans are visual scaffolding: once the reveal has played they
@@ -1107,7 +1308,7 @@ export class MarkdownView {
     if (!streaming) unwrapRevealSpans(this.el);
     else scheduleRevealCleanup(createdSpans);
 
-    this.setCaret(streaming && showCaret);
+    this.setCaret(caretVisible);
   }
 
   /** A soft caret after the reply's last character — ZCode's "still writing"
@@ -1119,7 +1320,8 @@ export class MarkdownView {
       return;
     }
     if (!this.caret) this.caret = el("span", { class: "caret", "aria-hidden": "true" });
-    const host = lastInlineHost(this.el) || this.el;
+    let host = lastInlineHost(this.el) || this.el;
+    if (host === this.caret) host = this.el;
     if (this.caret.parentNode !== host) host.appendChild(this.caret);
   }
 }
@@ -1129,9 +1331,15 @@ export class MarkdownView {
 function lastInlineHost(root) {
   let node = root.lastElementChild;
   while (node) {
+    // The caret is a trailing overlay, not a block: skip it when finding the
+    // reply's last inline host (a code block keeps the caret at the root).
+    if (node.classList?.contains("caret")) {
+      node = node.previousElementSibling;
+      continue;
+    }
     if (node.matches("pre, .md-table, hr, .md-code-block")) return null;
     const last = node.lastElementChild;
-    if (!last || last.matches("pre, .md-table, hr, .md-code-block, .md-list")) return node;
+    if (!last || last.classList?.contains("caret") || last.matches("pre, .md-table, hr, .md-code-block, .md-list")) return node;
     node = last;
   }
   return null;
@@ -1141,6 +1349,9 @@ function lastInlineHost(root) {
  * their lines removed, so they never show up as paragraphs. */
 function collectDefinitions(source) {
   const defs = new Map();
+  // Almost no reply carries link reference definitions; skip splitting every
+  // line and running the definition regex once per line in that common case.
+  if (!source.includes("]:")) return defs;
   for (const line of source.split("\n")) {
     const match = REF_DEF.exec(line);
     if (match) defs.set(normalizeRef(match[1]), match[2]);
@@ -1182,69 +1393,120 @@ function sameReply(previous, next) {
  * tables are left out of the word reveal.
  */
 function markNewUnits(node, from, clock) {
-  if (from === Infinity) return [];
+  if (from === Infinity) return { created: [], plain: 0, walked: false };
 
-  /** @type {Array<{text: Text, start: number, value: string}>} */
+  /** @type {Array<{text: Text, start: number, value: string, li: Element | null}>} */
   const texts = [];
-  /** @type {Array<{element: Element, start: number}>} */
+  /** @type {Array<{element: Element, start: number, li: Element | null}>} */
   const inlineCodes = [];
   const seenCodes = new Set();
   const animatedCodes = new Set();
+  /** First readable offset of each list item's own text, so a freshly arrived
+   * item's marker can wait for its first word instead of showing ahead of it. */
+  const firstVisible = new Map();
+  /** Repeated `closest()` walks per text node dominated a long tail; most text
+   * nodes share one parent, so its ancestor flags are cached once. */
+  const parentCache = new Map();
+  const emptyInfo = { skip: false, li: null, inlineCode: null };
+  const infoFor = (parent) => {
+    if (!parent) return emptyInfo;
+    let info = parentCache.get(parent);
+    if (!info) {
+      const skip = parent.closest("pre, .md-table") !== null;
+      info = skip
+        ? { skip: true, li: null, inlineCode: null }
+        : { skip: false, li: parent.closest("li.md-li"), inlineCode: parent.closest("code.md-code") };
+      parentCache.set(parent, info);
+    }
+    return info;
+  };
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   let offset = 0;
   while (walker.nextNode()) {
     const text = walker.currentNode;
     const value = text.nodeValue || "";
+    const nodeEnd = offset + value.length;
     // `textContent` order is the readable order (this offset accumulates over
     // every node, skipped or not), so an offset taken from the previous render's
     // `textContent.length` stays comparable even though block code and table
-    // text is skipped for animation.
-    if (text.parentElement?.closest("pre, .md-table")) {
-      offset += value.length;
+    // text is skipped for animation. Text entirely before `from` is already on
+    // screen: no rule needs to scan it again.
+    if (nodeEnd <= from) {
+      offset = nodeEnd;
       continue;
     }
-    const inlineCode = text.parentElement?.closest("code.md-code");
+    const info = infoFor(text.parentElement);
+    if (info.skip) {
+      offset = nodeEnd;
+      continue;
+    }
+    const li = info.li;
+    if (li && NON_SPACE.test(value)) {
+      const first = offset + value.search(NON_SPACE);
+      const known = firstVisible.get(li);
+      if (known === undefined || first < known) firstVisible.set(li, first);
+    }
+    const inlineCode = info.inlineCode;
     if (inlineCode) {
       if (!seenCodes.has(inlineCode)) {
         seenCodes.add(inlineCode);
         // A whole code chip arriving after `from` fades as one element. A chip
         // already partly revealed (streaming inside an existing span) lets its
         // new words be wrapped by the normal text path below instead.
-        if (value.trim() && offset >= from) {
-          inlineCodes.push({ element: inlineCode, start: offset });
+        if (NON_SPACE.test(value) && offset >= from) {
+          inlineCodes.push({ element: inlineCode, start: offset, li });
           animatedCodes.add(inlineCode);
-          offset += value.length;
+          offset = nodeEnd;
           continue;
         }
       } else if (animatedCodes.has(inlineCode)) {
-        offset += value.length;
+        offset = nodeEnd;
         continue;
       }
     }
-    if (value.trim()) texts.push({ text, start: offset, value });
-    offset += value.length;
+    if (NON_SPACE.test(value) && nodeEnd > from) texts.push({ text, start: offset, value, li });
+    offset = nodeEnd;
   }
+  const plain = offset;
 
   const units = [];
-  for (const code of inlineCodes) units.push({ code, at: code.start });
-  for (const { text, start, value } of texts) {
-    for (const match of value.matchAll(UNIT_RE)) {
-      if (!match[0].trim()) continue;
-      const at = start + match.index;
+  for (const code of inlineCodes) units.push({ code, at: code.start, li: code.li });
+  for (const { text, start, value, li } of texts) {
+    // Only tokenize from the boundary at or before this batch's start; a 40 KB
+    // paragraph with 20 new characters no longer runs the word regex over the
+    // whole settled prefix on every delta.
+    const localFrom = Math.max(0, from - start);
+    if (localFrom >= value.length) continue;
+    const sliceStart = localFrom <= 0 ? 0 : unitBoundary(value, localFrom);
+    const slice = sliceStart === 0 ? value : value.slice(sliceStart);
+    for (const match of slice.matchAll(UNIT_RE)) {
+      if (!NON_SPACE.test(match[0])) continue;
+      const index = sliceStart + match.index;
+      const at = start + index;
       if (at < from) continue;
-      units.push({ text, index: match.index, value: match[0], at });
+      units.push({ text, index, value: match[0], at, li });
     }
   }
-  if (!units.length || units.length > REVEAL_MAX_UNITS) return [];
+  if (!units.length || units.length > REVEAL_MAX_UNITS) return { created: [], plain, walked: true };
   units.sort((a, b) => a.at - b.at);
 
   const { start, interval, now } = clock.plan(units.length);
   const byText = new Map();
+  const markerLis = new Map();
   const created = [];
   let order = 0;
   for (const unit of units) {
     const delay = Math.max(0, start + order * interval - now);
     order += 1;
+    // A list marker is a pseudo-element outside the word spans, so it would
+    // otherwise render immediately while the item's first words are still
+    // hidden by their reveal delay. Only the first unit of a wholly new item
+    // (not one whose earlier words are already settled) schedules its marker.
+    const li = unit.li;
+    if (li && !markerLis.has(li) && !li.classList.contains("md-li-task")) {
+      const first = firstVisible.get(li);
+      if (first !== undefined && first >= from) markerLis.set(li, delay);
+    }
     if (unit.code) {
       const code = unit.code.element;
       code.classList.add("md-u");
@@ -1255,6 +1517,12 @@ function markNewUnits(node, from, clock) {
     }
     if (!byText.has(unit.text)) byText.set(unit.text, []);
     byText.get(unit.text).push({ ...unit, delay });
+  }
+
+  for (const [li, delay] of markerLis) {
+    li.classList.add("md-li-reveal");
+    li.style.setProperty("--reveal-delay", `${delay.toFixed(1)}ms`);
+    created.push(li);
   }
 
   for (const [text, list] of byText) {
@@ -1273,13 +1541,19 @@ function markNewUnits(node, from, clock) {
     if (cursor < value.length) fragment.appendChild(document.createTextNode(value.slice(cursor)));
     text.parentNode.replaceChild(fragment, text);
   }
-  return created;
+  return { created, plain, walked: true };
 }
 
-/** Clears one reveal marker: word spans collapse back to plain text, while an
- * inline code chip keeps its element and only loses the fade class. */
+/** Clears one reveal marker: word spans collapse back to plain text, an
+ * inline code chip keeps its element and only loses the fade class, and a
+ * list item drops the marker animation class. */
 function clearRevealNode(node) {
   if (!node?.parentNode) return;
+  if (node.classList?.contains("md-li-reveal")) {
+    node.classList.remove("md-li-reveal");
+    node.style.removeProperty("--reveal-delay");
+    return;
+  }
   if (node.dataset?.revealWrap === "1") {
     node.replaceWith(document.createTextNode(node.textContent || ""));
     return;
@@ -1293,7 +1567,7 @@ function clearRevealNode(node) {
  * elements. Called when `streaming` turns false and, during a stream, once a
  * batch's transition has played. */
 function unwrapRevealSpans(root) {
-  for (const node of root.querySelectorAll(".md-u")) clearRevealNode(node);
+  for (const node of root.querySelectorAll(".md-u, .md-li-reveal")) clearRevealNode(node);
 }
 
 /** Unwraps only the spans one batch created, once that batch's fade has

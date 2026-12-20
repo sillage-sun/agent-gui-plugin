@@ -86,6 +86,23 @@ export function buildTranscript(message) {
   };
 
   if (segments.length > 0) {
+    // Index calls by their group once: a filter per tools segment was
+    // O(segments × tools) on every streaming delta of a tool-heavy turn.
+    const toolsByGroup = new Map();
+    const looseTools = [];
+    for (const tool of allTools) {
+      const group = tool?.group;
+      if (Number.isFinite(group)) {
+        let list = toolsByGroup.get(group);
+        if (!list) {
+          list = [];
+          toolsByGroup.set(group, list);
+        }
+        list.push(tool);
+      } else {
+        looseTools.push(tool);
+      }
+    }
     const seenToolGroups = new Set();
     for (let index = 0; index < segments.length; index += 1) {
       const segment = segments[index];
@@ -100,8 +117,10 @@ export function buildTranscript(message) {
         if (seenToolGroups.has(groupId)) continue;
         seenToolGroups.add(groupId);
         const tools = groupId == null
-          ? allTools.filter((tool) => tool?.group == null || !Number.isFinite(tool.group))
-          : allTools.filter((tool) => tool?.group === groupId);
+          ? looseTools
+          : Number.isFinite(groupId)
+            ? toolsByGroup.get(groupId) || []
+            : allTools.filter((tool) => tool?.group === groupId);
         for (let toolIndex = 0; toolIndex < tools.length; toolIndex += 1) {
           const tool = tools[toolIndex];
           pushTool(index, tool, toolIndex);
@@ -181,12 +200,16 @@ export function buildTranscript(message) {
   const replies = [];
   for (const entry of entries) {
     if (entry.kind === "group") {
-      const effectiveTools = streaming
-        ? entry.tools
-        : entry.tools.map((tool) => (tool?.status === "running" ? { ...tool, status: "completed" } : tool));
+      let effectiveTools = entry.tools;
+      if (!streaming && entry.tools.some((tool) => tool?.status === "running")) {
+        effectiveTools = entry.tools.map((tool) => (tool?.status === "running" ? { ...tool, status: "completed" } : tool));
+      }
       entry.effectiveTools = effectiveTools;
+      // A closed group's header never shows live detail; skipping its
+      // reasoning scan keeps a long settled reasoning round from being
+      // re-parsed on every later streaming delta.
       entry.summary = processActivity(effectiveTools, {
-        reasoningTexts: entry.reasoningTexts,
+        reasoningTexts: entry.closed ? undefined : entry.reasoningTexts,
         streaming,
       });
       entry.hasRunning = entry.summary.running !== undefined;
@@ -231,10 +254,19 @@ export function turnProcessState(message, model, policy, t, formatDuration) {
   else if (typeof message.workOpen === "boolean") open = message.workOpen;
   else open = !policy.foldCompletedTurns;
 
-  const workMs = message.thinkingMs
-    || (message.startedAt && (message.firstTextAt || message.finishedAt)
-      ? (message.firstTextAt || message.finishedAt) - message.startedAt
-      : 0);
+  // The turn's total working time runs from the start of the turn to its
+  // completion. `firstTextAt` only marks the first reply, so using it as the
+  // end made a long tool-running turn report the second before its first text
+  // arrived; it is a fallback for older records without `finishedAt`.
+  const started = Number(message?.startedAt) || 0;
+  const finished = Number(message?.finishedAt) || 0;
+  const firstText = Number(message?.firstTextAt) || 0;
+  let workMs = 0;
+  if (started > 0) {
+    if (finished > started) workMs = finished - started;
+    else if (firstText > started) workMs = firstText - started;
+    else if (message?.thinkingMs) workMs = message.thinkingMs;
+  }
 
   // While the turn runs, a still-open trailing group names the live activity
   // and its concrete detail (dsh's group header). Once the answer has taken
@@ -263,7 +295,7 @@ export function turnProcessState(message, model, policy, t, formatDuration) {
     label = t("msg.failed");
   } else {
     const seconds = Math.max(1, Math.round((workMs || 0) / 1000));
-    label = workMs > 0 || status !== "streaming"
+    label = workMs > 0
       ? t("msg.workedFor", { duration: formatDuration(seconds) })
       : t("msg.worked");
   }

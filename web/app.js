@@ -12,7 +12,7 @@
  *   {op:"send", text, agent, provider?, permission, model, thinking, chatId?}
  *                                                   start a turn (chatId: that chat)
  *   {op:"cancel", chatId?}                          stop a turn (chatId: that chat)
- *   {op:"tab-chat", tab, id?, agent?, permission?, model?, thinking?}
+ *   {op:"tab-chat", tab, id?, replace?, index?, agent?, permission?, model?, thinking?}
  *                                                   fill a tab (a named chat, or a fresh one)
  *   {op:"tab-focus", id}                            make that chat the one the panel restores
  *   {op:"tab-close", id}                            forget a tab's chat (the turn keeps running)
@@ -20,6 +20,8 @@
  *   {op:"files"}                                    list project files for @-mentions
  *   {op:"open", path, line, column}                  open a file reference
  *   {op:"prefs", agent?, permission?, model?, provider?, thinking?}  remember the panel's choices
+ *   {op:"set-notify", enabled} | {op:"set-default-permission", permission} | {op:"set-work-details", mode}
+ *                                                   Settings › General preferences
  *   {op:"refresh-agents"}                           re-probe installed CLIs
  *   {op:"reapprove", agent}                         probe now to raise the host's executable-approval prompt; opens Settings › Plugins if still refused
  *   {op:"permissions"}                              open Settings › Plugins › permissions
@@ -28,7 +30,7 @@
  *   {op:"attach-ack", seq}                          a composer action was applied; stop replaying it
  *
  * plugin → page:
- *   {op:"snapshot", project, agent, permission, models, active, chats, chat, agents, locale, running, runningChats}
+ *   {op:"snapshot", project, agent, permission, models, active, tabs, chats, chat, agents, locale, running, runningChats, notifyOnFinish, defaultPermission, workDetails}
  *   {op:"tab-chat", tab, chat}                      a tab's conversation
  *   {op:"accepted", chatId, userId, messageId, agent, permission}
  *   {op:"stream", chatId, messageId, deltas:[{kind,text}], tools?:[{op,tool}], changes?}
@@ -102,6 +104,7 @@ const els = {
   agentList: $("agent-list"),
   providerList: $("provider-list"),
   aboutList: $("about-list"),
+  generalList: $("general-list"),
   providerForm: $("provider-form"),
   providerEdit: $("provider-edit"),
   providerEditTitle: $("provider-edit-title"),
@@ -109,11 +112,13 @@ const els = {
   // The settings page's sidebar and its sections.
   navAgents: $("nav-agents"),
   navProviders: $("nav-providers"),
+  navGeneral: $("nav-general"),
   navCommit: $("nav-commit"),
   navConfig: $("nav-config"),
   navAbout: $("nav-about"),
   paneAgents: $("pane-agents"),
   paneProviders: $("pane-providers"),
+  paneGeneral: $("pane-general"),
   paneCommit: $("pane-commit"),
   paneConfig: $("pane-config"),
   paneAbout: $("pane-about"),
@@ -186,6 +191,8 @@ const state = {
   chats: [],
   /** The chat list selection: the chat the *shown* tab is showing. */
   activeChatId: null,
+  /** Whether the stored tab strip has been rebuilt for the current project. */
+  tabsRestored: false,
   /** Defaults applied to a new tab: last agent, permission and thinking. */
   agent: "",
   permission: "workspace-write",
@@ -223,13 +230,18 @@ const state = {
   /** Whether the settings page is showing. */
   settingsOpen: false,
   /** Which rail section the settings page is on (`agents`, `providers`,
-   * `about`). The secondary provider form is not a section: it replaces the
-   * content column while the rail stays on `providers`. */
+   * `general`, `commit`, `config`, `about`). The secondary provider form is
+   * not a section: it replaces the content column while the rail stays on
+   * `providers`. */
   settingsSection: "agents",
   /** The model rows of the form being edited (the source of truth while open). */
   editingModels: [],
-  /** Whether a finished turn raises a host notification (Settings › About). */
+  /** Whether a finished turn raises a host notification (Settings › General). */
   notifyOnFinish: true,
+  /** Default permission for new conversations (Settings › General). */
+  defaultPermission: "workspace-write",
+  /** Transcript detail level for work steps: "detailed" (default) or "standard". */
+  workDetails: "detailed",
   /** Commit-message generation settings (Settings › Commit). */
   commitConfig: { agent: "", provider: "", model: "", prompt: "" },
   /** The provider id whose models are being fetched, if any. */
@@ -282,6 +294,35 @@ const post = (message) => {
 const attachmentDataCache = new Map();
 const attachmentDataPending = new Set();
 const attachmentDataErrors = new Map();
+/** Loaded attachment data URLs can hold megabytes of base64 each. Keeping an
+ * unbounded cache for the life of the page pinned every image ever viewed,
+ * even after its chat was closed or the project changed. A modest LRU window
+ * is enough to serve snapshot merges and bubble repaints; older entries are
+ * simply requested again if a closed chat is reopened. */
+const ATTACHMENT_CACHE_LIMIT = 64;
+
+function rememberAttachmentData(path, dataUrl) {
+  if (!path || !dataUrl) return;
+  // Re-inserting moves the entry to the newest position for LRU eviction.
+  attachmentDataCache.delete(path);
+  attachmentDataCache.set(path, dataUrl);
+  while (attachmentDataCache.size > ATTACHMENT_CACHE_LIMIT) {
+    const oldest = attachmentDataCache.keys().next().value;
+    if (oldest === undefined) break;
+    attachmentDataCache.delete(oldest);
+  }
+}
+
+function rememberAttachmentError(path, error) {
+  if (!path) return;
+  attachmentDataErrors.delete(path);
+  attachmentDataErrors.set(path, error || "");
+  while (attachmentDataErrors.size > ATTACHMENT_CACHE_LIMIT) {
+    const oldest = attachmentDataErrors.keys().next().value;
+    if (oldest === undefined) break;
+    attachmentDataErrors.delete(oldest);
+  }
+}
 
 /** Normalize a stored or optimistic attachment into the shape the bubble uses. */
 function normalizeMessageAttachments(rawList) {
@@ -367,7 +408,7 @@ function failAttachmentImage(node, message, attachment, error) {
   attachment.error = error || "";
   if (path) {
     attachmentDataCache.delete(path);
-    attachmentDataErrors.set(path, attachment.error);
+    rememberAttachmentError(path, attachment.error);
   }
   node.paintedAttachments = "";
   renderUserAttachments(node, message);
@@ -437,7 +478,7 @@ function createPane(id) {
      * user picked one by hand (`""`: the provider's primary format). */
     apiFormat: "",
     model: "",
-    permission: state.permission,
+    permission: state.defaultPermission,
     thinking: state.thinking,
     /** Unsent text and attached files travel with their tab. Text references
      * (`path` and `path` (line N)) live inline in the draft at the caret they
@@ -472,6 +513,11 @@ function createPane(id) {
     pendingRewrite: null,
     /** A turn typed before this tab got its chat, waiting for that answer. */
     queued: null,
+    /** True while a `tab-chat` answer is still on its way for this pane. */
+    expectChat: false,
+    /** The chat id the newest in-flight `tab-chat` request targets; a newer
+     * request replaces it rather than the still-displayed chat id. */
+    pendingChatId: "",
     /** Tool-permission requests from this tab's running CLI, oldest first. */
     permissionRequests: [],
   };
@@ -784,8 +830,8 @@ function messageSignature(message) {
     const tool = tools[i];
     // Streaming tools grow by appending, so lengths detect progress cheaply;
     // settled snapshots hash content to also catch same-length corrections.
-    const inputSig = streaming ? String((tool.input || "").length) : contentHash(tool.input);
-    const outputSig = streaming ? String((tool.output || "").length) : contentHash(tool.output);
+    const inputSig = streaming ? String((tool.input || "").length) : toolFieldHash(tool, "input");
+    const outputSig = streaming ? String((tool.output || "").length) : toolFieldHash(tool, "output");
     toolSig += `${tool.id}:${tool.name || ""}:${inputSig}:${tool.status}:${outputSig}:${tool.startedAt || 0};`;
   }
   let changeSig = String((message.changes || []).length);
@@ -798,20 +844,33 @@ function messageSignature(message) {
   }
   const displaySig = typeof message.displayText === "string" ? contentHash(message.displayText) : "";
   const last = segments.length ? segments[segments.length - 1] : null;
-  // `text`/`thinking` lengths catch streamed growth; the last segment's length
-  // catches a stretch opening (whose own text starts at zero). The reader's
-  // fold state is part of the drawn result, so a manual toggle must repaint too.
+  // While streaming, lengths catch growth cheaply; a settled message hashes its
+  // content so a same-length rewrite from a snapshot still repaints. The
+  // segment signature also catches re-split text when the readable total stays
+  // the same. The reader's fold state is part of the drawn result too.
+  const textSig = streaming
+    ? String((message.text || "").length)
+    : contentHash(message.text || "");
+  const thinkingSig = streaming
+    ? String((message.thinking || "").length)
+    : contentHash(message.thinking || "");
+  let segmentSig = String(segments.length);
+  if (streaming) {
+    segmentSig += `:${last ? (last.text || "").length : ""}:${last ? last.kind : ""}`;
+  } else {
+    for (const segment of segments) {
+      segmentSig += `|${segment.kind || ""}:${segment.group ?? ""}:${(segment.text || "").length}`;
+    }
+  }
   return [
     message.id || "",
     message.role || "",
     message.agent || "",
     message.status || "",
     displaySig,
-    (message.text || "").length,
-    (message.thinking || "").length,
-    segments.length,
-    last ? (last.text || "").length : 0,
-    last ? last.kind : "",
+    textSig,
+    thinkingSig,
+    segmentSig,
     toolSig,
     changeSig,
     attachSig,
@@ -819,6 +878,7 @@ function messageSignature(message) {
     message.thinkingMs || 0,
     message.thinkingOpen === undefined ? "u" : message.thinkingOpen ? "1" : "0",
     message.workOpen === undefined ? "u" : message.workOpen ? "1" : "0",
+    state.workDetails || "",
     state.locale || "",
   ].join("|");
 }
@@ -887,21 +947,33 @@ function renderMessages(force = false, pane = shownPane) {
     // unchanged settled message still skips a full Markdown/segment repaint.
     let changed = force || created || node.latest !== isLatest;
     let signature = null;
+    let signatureKnown = false;
     if (!changed) {
-      if (node.messageRef !== message || message.status === "streaming") {
+      if (node.messageRef === message && message.status === "streaming" && message._renderRev !== undefined) {
+        // A live stream mutates the same message object; handleStream bumps a
+        // revision only when a rendered field changed, so the 3×/s path skips
+        // building a signature string over every tool and change.
+        if (node.renderRev !== message._renderRev) changed = true;
+        signatureKnown = true;
+      } else if (node.messageRef !== message || message.status === "streaming") {
         signature = messageSignature(message);
         node.messageRef = message;
+        signatureKnown = true;
         if (signature !== node.signature) changed = true;
       }
     } else {
       signature = messageSignature(message);
+      signatureKnown = true;
     }
     if (changed) {
-      if (signature === null) signature = messageSignature(message);
+      if (!signatureKnown) signature = messageSignature(message);
       node.signature = signature;
       node.latest = isLatest;
       node.messageRef = message;
+      node.renderRev = message._renderRev;
       updateMessageNode(message, node, force, pane, isLatest);
+    } else {
+      node.renderRev = message._renderRev;
     }
     // Order by moving only the trees that are out of place.
     if (cursor === node.wrap) cursor = cursor.nextSibling;
@@ -948,14 +1020,21 @@ function renderMessages(force = false, pane = shownPane) {
  * reason its reveal never disturbs the scroll position. */
 function paintReply(entry, message, text, complete) {
   const bubble = entry.block;
+  const shownText = text || "";
+  // An earlier reply segment of a streaming message is passed again on every
+  // delta. Its text and settled state did not change, so leave its Markdown
+  // alone instead of re-parsing the whole reply.
+  if (entry.view && entry.lastText === shownText && entry.lastComplete === complete) {
+    entry.lastMessage = message;
+    return;
+  }
   entry.lastMessage = message;
-  entry.lastText = text || "";
+  entry.lastText = shownText;
   entry.lastComplete = complete;
   if (!entry.view) {
     entry.view = new MarkdownView();
     bubble.replaceChildren(entry.view.el);
   }
-  const shownText = text || "";
   if (!shownText) {
     entry.view.update("", { streaming: !complete });
     return;
@@ -1025,6 +1104,11 @@ function createMessageNode(message, pane) {
     error: null,
     foot: null,
     caret: null,
+    /** The turn-tail working row is built lazily when a turn first streams:
+     * creating one (orb, label, clock) for every settled message kept a hidden
+     * row per reply in long conversations. */
+    loading: null,
+    loadingClock: null,
     /** The live message object this node currently paints. */
     message,
     /** Inline edit state of a user turn. */
@@ -1053,7 +1137,6 @@ function createMessageNode(message, pane) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = `user-action${className ? ` ${className}` : ""}`;
-      button.title = label;
       button.setAttribute("aria-label", label);
       button.innerHTML = icon;
       button.addEventListener("click", (event) => {
@@ -1097,33 +1180,9 @@ function createMessageNode(message, pane) {
   copy.type = "button";
   copy.className = "msg-action";
   copy.dataset.copyMessage = message.id;
-  copy.title = t("msg.copyReply");
   copy.setAttribute("aria-label", t("msg.copyReply"));
   copy.innerHTML = ICONS.copy;
   node.copy = copy;
-
-  // The turn-tail "agent is working" row — ZCode's ChatLoading: an orbiting-dot
-  // orb, a shimmering "Working" label and a live elapsed clock. It sits below
-  // the answer and stays for the whole running turn, so "the agent is alive" is
-  // unmistakable even before any text arrives. Built once, hidden until a turn
-  // runs.
-  const loading = document.createElement("div");
-  loading.className = "chat-loading";
-  loading.setAttribute("role", "status");
-  loading.hidden = true;
-  const orb = document.createElement("span");
-  orb.className = "chat-loading-icon";
-  orb.innerHTML = ICONS.orb;
-  fillOrbDots(orb);
-  const loadingText = document.createElement("span");
-  loadingText.className = "chat-loading-text";
-  loadingText.textContent = t("msg.working");
-  const loadingClock = document.createElement("span");
-  loadingClock.className = "chat-loading-clock";
-  loading.append(orb, loadingText, loadingClock);
-  wrap.appendChild(loading);
-  node.loading = loading;
-  node.loadingClock = loadingClock;
 
   return node;
 }
@@ -1171,9 +1230,6 @@ function renderUserAttachments(node, message) {
           failed.textContent = t("attachments.loadFailed", {
             name: attachment.name || t("attachments.image"),
           });
-          failed.title = attachment.error
-            ? `${attachment.error} · ${t("attachments.retry")}`
-            : t("attachments.retry");
           failed.setAttribute("aria-label", t("attachments.retry"));
           if (attachment.path) {
             failed.addEventListener("click", () => retryAttachmentImage(node, message, attachment));
@@ -1190,7 +1246,6 @@ function renderUserAttachments(node, message) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "user-image-btn";
-      button.title = t("attachments.preview");
       button.setAttribute("aria-label", t("attachments.preview"));
       const img = document.createElement("img");
       img.className = "user-image";
@@ -1209,7 +1264,6 @@ function renderUserAttachments(node, message) {
     const chip = document.createElement("span");
     chip.className = "user-file-chip";
     chip.textContent = attachment.name || t("attachments.file");
-    chip.title = chip.textContent;
     container.appendChild(chip);
   }
 }
@@ -1217,9 +1271,10 @@ function renderUserAttachments(node, message) {
 function updateMessageNode(message, node, force, pane, latest = true) {
   const { wrap } = node;
   node.message = message;
-  wrap.className = `msg ${message.role}${message.status === "error" ? " error" : ""}${node.editing ? " editing" : ""}`;
-  wrap.dataset.id = message.id;
-  if (node.copy) node.copy.dataset.copyMessage = message.id;
+  const wrapClass = `msg ${message.role}${message.status === "error" ? " error" : ""}${node.editing ? " editing" : ""}`;
+  if (wrap.className !== wrapClass) wrap.className = wrapClass;
+  if (wrap.dataset.id !== message.id) wrap.dataset.id = message.id;
+  if (node.copy && node.copy.dataset.copyMessage !== message.id) node.copy.dataset.copyMessage = message.id;
   node.running = message.status === "streaming";
 
   // A user message is just its bubble; a reply carries no author label either
@@ -1372,17 +1427,47 @@ function confirmUserEdit(pane, node) {
   }
 }
 
-/** Shows the turn-tail "agent is working" row (ZCode's ChatLoading) while the
- * message is streaming and this pane still owns the running turn; hidden once
- * the turn ends. The elapsed clock is filled by `tickLoadingClocks`. */
+/** Builds the turn-tail "agent is working" row — ZCode's ChatLoading: an
+ * orbiting-dot orb, a shimmering "Working" label and a live elapsed clock. It
+ * sits below the answer and stays for the whole running turn, so "the agent is
+ * alive" is unmistakable even before any text arrives. Built lazily on the
+ * first streaming paint and reused for later turns in the same message node. */
+function ensureLoadingRow(node) {
+  if (node.loading) return;
+  const loading = document.createElement("div");
+  loading.className = "chat-loading";
+  loading.setAttribute("role", "status");
+  loading.hidden = true;
+  const orb = document.createElement("span");
+  orb.className = "chat-loading-icon";
+  orb.innerHTML = ICONS.orb;
+  fillOrbDots(orb);
+  const loadingText = document.createElement("span");
+  loadingText.className = "chat-loading-text";
+  loadingText.textContent = t("msg.working");
+  const loadingClock = document.createElement("span");
+  loadingClock.className = "chat-loading-clock";
+  loading.append(orb, loadingText, loadingClock);
+  node.wrap.appendChild(loading);
+  node.loading = loading;
+  node.loadingClock = loadingClock;
+}
+
+/** Shows the turn-tail "agent is working" row while the message is streaming
+ * and this pane still owns the running turn; hidden once the turn ends. The
+ * elapsed clock is filled by `tickLoadingClocks`. */
 function updateLoading(message, node) {
   const running = message.status === "streaming";
-  node.loading.hidden = !running;
   if (!running) {
-    node.loadingClock.textContent = "";
+    if (!node.loading) return;
+    node.loading.hidden = true;
+    if (node.loadingClock.textContent) node.loadingClock.textContent = "";
     return;
   }
-  node.loadingClock.textContent = elapsedText(message.startedAt);
+  ensureLoadingRow(node);
+  node.loading.hidden = false;
+  const clock = elapsedText(message.startedAt);
+  if (node.loadingClock.textContent !== clock) node.loadingClock.textContent = clock;
   node.loading.dataset.started = String(message.startedAt || "");
 }
 
@@ -1411,10 +1496,13 @@ function fillOrbDots(orbEl) {
   group.innerHTML = html;
 }
 
-/** The default work-details policy: dsh's Standard mode, which keeps group
- * headers with live task detail, shows a settled reasoning preview, and opens
- * the body of the group currently running. */
-const WORK_DETAILS_POLICY = presentationPolicyFor("standard");
+/** The presentation policy for the current work-details level: "detailed"
+ * keeps the panel's original rendering (the running group's reasoning and
+ * tool rows open inline), while "standard" matches dsh's Standard mode: a
+ * running group stays folded to its live header, like every completed group. */
+function workDetailsPolicy() {
+  return presentationPolicyFor(state.workDetails === "standard" ? "standard" : "detailed");
+}
 
 function renderEl(tag, className, text) {
   const node = document.createElement(tag);
@@ -1434,6 +1522,24 @@ function contentHash(value) {
   return `${text.length}:${(hash >>> 0).toString(36)}`;
 }
 
+/** Hashes a tool field once per tool object: messageSignature runs again on
+ * locale/work-details changes and after forced repaints, and re-hashing large
+ * diff/read/terminal outputs on each pass was pure CPU. */
+const toolHashCache = new WeakMap();
+function toolFieldHash(tool, field) {
+  const text = String(tool?.[field] ?? "");
+  let cache = toolHashCache.get(tool);
+  if (!cache) {
+    cache = {};
+    toolHashCache.set(tool, cache);
+  }
+  const previous = cache[field];
+  if (previous && previous.text === text) return previous.hash;
+  const hash = contentHash(text);
+  cache[field] = { text, hash };
+  return hash;
+}
+
 /** Shows or hides every process group of one message. Replies stay outside the
  * fold (dsh's All replies default). Closing the turn resets each group's and
  * inner disclosure's manual open state. */
@@ -1443,7 +1549,16 @@ function applyTurnOpen(node, open) {
     if (!open && !entry.el.hidden) entry.resetDisclosures();
     entry.hiddenByTurn = !open;
     entry.el.hidden = !open;
-    if (open) updateScrollMask(entry.body);
+    if (open) {
+      // Build a deferred group's body the moment the turn expands; until then
+      // its reasoning Markdown and tool rows never entered the DOM.
+      if (entry.materialize) {
+        const materialize = entry.materialize;
+        entry.materialize = null;
+        materialize();
+      }
+      updateScrollMask(entry.body);
+    }
   }
 }
 
@@ -1540,7 +1655,10 @@ function createProcessGroupNode() {
     lastGroup: null,
     iconCache: "",
     statusHtml: "",
+    headerKey: "",
     hiddenByTurn: false,
+    /** Rebuilds this group's header and members when a folded turn expands. */
+    materialize: null,
   };
   body.addEventListener("scroll", () => {
     details.dataset.stick = scrollAtBottom(body) ? "1" : "0";
@@ -1570,27 +1688,32 @@ function createProcessGroupNode() {
 function updateProcessGroup(entry, group, policy, streaming, pane) {
   entry.lastGroup = group;
   entry.el.hidden = false;
-  const header = groupHeader(group.summary, t, {
-    closed: group.closed,
-    liveProcessDetail: policy.liveProcessDetail,
-  });
-  if (entry.label.textContent !== header.label) entry.label.textContent = header.label;
-  if (entry.detail.textContent !== header.detail) entry.detail.textContent = header.detail;
-  entry.detail.hidden = !header.detail;
-  entry.sep.hidden = !header.detail;
-  entry.el.dataset.activity = header.activity;
-  entry.el.classList.toggle("live", !group.closed);
-  entry.el.dataset.status = group.hasRunning ? "running" : group.hasError ? "error" : "completed";
-  entry.el.title = header.title;
-  const iconHtml = ACTIVITY_ICONS[header.activity] || ICONS.tool;
-  if (entry.iconCache !== iconHtml) {
-    entry.iconCache = iconHtml;
-    entry.icon.innerHTML = iconHtml;
-  }
-  const statusHtml = group.hasRunning ? ICONS.spinner : group.hasError ? ICONS.cross : "";
-  if (entry.statusHtml !== statusHtml) {
-    entry.statusHtml = statusHtml;
-    entry.status.innerHTML = statusHtml;
+  const summary = group.summary;
+  let headerKey = `${group.closed ? 1 : 0}|${group.hasRunning ? 1 : 0}|${group.hasError ? 1 : 0}|${policy.mode}|${state.locale || ""}|${summary.running || ""}|${summary.runningDetail || ""}|${summary.preparing ? 1 : 0}`;
+  for (const item of summary.counts) headerKey += `|${item.kind}:${item.count}`;
+  if (entry.headerKey !== headerKey) {
+    entry.headerKey = headerKey;
+    const header = groupHeader(summary, t, {
+      closed: group.closed,
+      liveProcessDetail: policy.liveProcessDetail,
+    });
+    if (entry.label.textContent !== header.label) entry.label.textContent = header.label;
+    if (entry.detail.textContent !== header.detail) entry.detail.textContent = header.detail;
+    entry.detail.hidden = !header.detail;
+    entry.sep.hidden = !header.detail;
+    entry.el.dataset.activity = header.activity;
+    entry.el.classList.toggle("live", !group.closed);
+    entry.el.dataset.status = group.hasRunning ? "running" : group.hasError ? "error" : "completed";
+    const iconHtml = ACTIVITY_ICONS[header.activity] || ICONS.tool;
+    if (entry.iconCache !== iconHtml) {
+      entry.iconCache = iconHtml;
+      entry.icon.innerHTML = iconHtml;
+    }
+    const statusHtml = group.hasRunning ? ICONS.spinner : group.hasError ? ICONS.cross : "";
+    if (entry.statusHtml !== statusHtml) {
+      entry.statusHtml = statusHtml;
+      entry.status.innerHTML = statusHtml;
+    }
   }
   if (!entry.details.dataset.userToggled) {
     const desired = groupStartsOpen(group, policy);
@@ -1675,15 +1798,30 @@ function createReasoningNode() {
     lastText: null,
     lastLive: null,
     lastPreview: null,
+    lastPreviewScrolled: "",
+    lastRaw: null,
+    lastLocale: "",
   };
 }
 
 function updateReasoningNode(fold, member, policy) {
   const raw = member.text || "";
+  const live = member.running === true;
+  const locale = state.locale || "";
+  // A settled reasoning round behind the streaming tail is re-walked on every
+  // delta by updateSegments; if its source did not change there is nothing to
+  // repaint (and no preview to re-scan).
+  if (fold.lastRaw === raw && fold.lastLive === live && fold.lastLocale === locale) return;
+  fold.lastRaw = raw;
+  fold.lastLocale = locale;
   const display = reasoningText(raw);
   fold.el.hidden = display.trim() === "";
-  if (fold.el.hidden) return;
-  const live = member.running === true;
+  if (fold.el.hidden) {
+    // Record the live flag too, so a whitespace-only round hits the cache
+    // above instead of re-parsing on every streaming delta.
+    fold.lastLive = live;
+    return;
+  }
   fold.el.classList.toggle("live", live);
   fold.el.classList.toggle("streaming", live);
   if (live && !fold.details.dataset.userToggled) fold.details.open = true;
@@ -1704,8 +1842,15 @@ function updateReasoningNode(fold, member, policy) {
     fold.previewText.textContent = shown;
   }
   fold.el.dataset.preview = shown !== "" ? "1" : "0";
-  if (live) fold.preview.scrollLeft = fold.preview.scrollWidth;
-  else if (fold.preview.scrollLeft) fold.preview.scrollLeft = 0;
+  if (live) {
+    if (fold.lastPreviewScrolled !== shown) {
+      fold.lastPreviewScrolled = shown;
+      fold.preview.scrollLeft = fold.preview.scrollWidth;
+    }
+  } else {
+    fold.lastPreviewScrolled = "";
+    if (fold.preview.scrollLeft) fold.preview.scrollLeft = 0;
+  }
   if (fold.details.open) {
     if (live) followScroll(fold.body);
     updateScrollMask(fold.body);
@@ -1716,10 +1861,14 @@ function updateReasoningNode(fold, member, policy) {
  * the turn's process control, patching nodes by key so the reader's open folds,
  * text selection and a running tool's clock survive each poll. */
 function updateSegments(message, node, force, pane, latest = true) {
-  const policy = WORK_DETAILS_POLICY;
+  const policy = workDetailsPolicy();
   const model = buildTranscript(message);
   const turn = turnProcessState(message, model, policy, t, (seconds) => formatAdaptiveDuration(seconds));
   const container = node.body;
+  // The dsh Standard flow gives process rows a tight 4px rhythm and replies a
+  // 12px separation from their neighbours (ChatView.module.css). The stylesheet
+  // keys off this attribute so Detailed keeps its own spacing.
+  if (container.dataset.workDetails !== policy.mode) container.dataset.workDetails = policy.mode;
   if (!model.entries.length) {
     if (node.waiting) {
       node.waiting.remove();
@@ -1771,11 +1920,21 @@ function updateSegments(message, node, force, pane, latest = true) {
       node.segNodes.set(item.key, entry);
     }
     if (item.kind === "group") {
-      updateProcessGroup(entry, item, policy, streaming, pane);
       const hidden = !turn.open;
-      if (hidden && !entry.hiddenByTurn) entry.resetDisclosures();
-      entry.hiddenByTurn = hidden;
-      entry.el.hidden = hidden;
+      if (hidden) {
+        // A folded historical turn's process groups are not visible. Defer
+        // their reasoning Markdown and tool rows until the reader expands the
+        // turn: building them up front kept a large hidden DOM per past answer.
+        if (!entry.hiddenByTurn) entry.resetDisclosures();
+        entry.hiddenByTurn = true;
+        entry.el.hidden = true;
+        entry.materialize = () => updateProcessGroup(entry, item, policy, streaming, pane);
+      } else {
+        entry.materialize = null;
+        entry.hiddenByTurn = false;
+        updateProcessGroup(entry, item, policy, streaming, pane);
+        entry.el.hidden = false;
+      }
     } else {
       const isLast = item === lastEntry;
       const complete = !(streaming && isLast);
@@ -1797,8 +1956,8 @@ function updateSegments(message, node, force, pane, latest = true) {
 function settleToolsStrips(node) {
   if (!node.segNodes) return;
   for (const entry of node.segNodes.values()) {
-    if (entry.kind !== "group" || entry.el.hidden) continue;
-    if (entry.details.open && entry.details.dataset.stick !== "0") {
+    if (entry.kind !== "group" || entry.el.hidden || !entry.details.open) continue;
+    if (entry.details.dataset.stick !== "0") {
       entry.body.scrollTop = entry.body.scrollHeight;
     }
     updateScrollMask(entry.body);
@@ -1818,8 +1977,6 @@ function updateReply(message, entry, force, pane, seg, isLastBlock, settled, com
   const streaming = !complete;
   entry.el.hidden = !text && !streaming;
   entry.lastMessage = message;
-  entry.lastText = text;
-  entry.lastComplete = complete;
   if (!text) {
     // A run that has not produced text yet still holds the answer's slot, so
     // the composer's "waiting" line is not mistaken for the whole reply.
@@ -1846,7 +2003,7 @@ function updateFoot(message, node) {
   const withCopy = Boolean(message.text) && message.status !== "streaming";
   foot.hidden = !statusText && !withCopy;
   if (foot.hidden) {
-    foot.replaceChildren();
+    if (foot.childNodes.length) foot.replaceChildren();
     node.footSignature = "";
     return;
   }
@@ -2113,7 +2270,6 @@ function changeRow(change, message) {
   const path = document.createElement("span");
   path.className = "change-path";
   path.textContent = change.path;
-  path.title = change.path;
   open.append(badge, path);
   if (typeof change.added === "number" || typeof change.removed === "number") {
     const stat = document.createElement("span");
@@ -2148,7 +2304,6 @@ function changeRow(change, message) {
     diff.type = "button";
     diff.className = "icon-btn small change-action";
     diff.innerHTML = ICONS.compare;
-    diff.title = `${t("changes.compare")} — ${t("changes.compareHint")}`;
     diff.setAttribute("aria-label", t("changes.compare"));
     diff.addEventListener("click", () => {
       post({ op: "diff", path: change.path, messageId: message?.id || "", status, chatId: shownPane?.activeChatId || "" });
@@ -2161,7 +2316,6 @@ function changeRow(change, message) {
     revert.type = "button";
     revert.className = "icon-btn small change-action danger";
     revert.innerHTML = ICONS.revert;
-    revert.title = `${t("changes.revert")} — ${t("changes.revertHint")}`;
     revert.setAttribute("aria-label", t("changes.revert"));
     revert.disabled = kept.has(change.path);
     revert.addEventListener("click", async () => {
@@ -2183,13 +2337,11 @@ function changeRow(change, message) {
   keep.type = "button";
   keep.className = "icon-btn small change-action";
   keep.innerHTML = ICONS.accept;
-  keep.title = `${t("changes.keep")} — ${t("changes.keepHint")}`;
   keep.setAttribute("aria-label", t("changes.keep"));
   keep.disabled = kept.has(change.path);
   keep.addEventListener("click", () => {
     if (!message) return;
     message.changesKept = [...new Set([...(message.changesKept || []), change.path])];
-    keep.title = `${t("changes.kept")}`;
     keep.setAttribute("aria-label", t("changes.kept"));
     keep.disabled = true;
     row.dataset.kept = "1";
@@ -2224,7 +2376,6 @@ function renderChangesContent(message) {
   acceptAll.type = "button";
   acceptAll.className = "icon-btn small change-action";
   acceptAll.innerHTML = ICONS.accept;
-  acceptAll.title = `${t("changes.acceptAll")} — ${t("changes.acceptAllHint")}`;
   acceptAll.setAttribute("aria-label", t("changes.acceptAll"));
   acceptAll.disabled = live.length === 0 || live.every((change) => kept.has(change.path));
   acceptAll.addEventListener("click", () => {
@@ -2237,7 +2388,6 @@ function renderChangesContent(message) {
   revertAll.type = "button";
   revertAll.className = "icon-btn small change-action danger";
   revertAll.innerHTML = ICONS.revert;
-  revertAll.title = `${t("changes.revertAll")} — ${t("changes.revertAllHint")}`;
   revertAll.setAttribute("aria-label", t("changes.revertAll"));
   const revertable = live.filter((change) => change.canRevert && !kept.has(change.path));
   revertAll.disabled = revertable.length === 0;
@@ -2304,6 +2454,7 @@ function createToolNode() {
     event.preventDefault();
     details.open = !details.open;
     details.dataset.userToggled = "1";
+    if (details.open) paintToolCard(entry, entry.lastView);
   });
   detail.addEventListener("click", (event) => {
     const path = detail.dataset.filePath || "";
@@ -2320,7 +2471,7 @@ function createToolNode() {
   body.hidden = true;
   details.appendChild(body);
 
-  return {
+  const entry = {
     kind: "tool",
     el: details,
     details,
@@ -2345,8 +2496,21 @@ function createToolNode() {
     elapsedCache: null,
     ticking: false,
     tool: null,
+    rawToolRef: null,
+    rawStatus: "",
+    lastSettled: null,
+    lastLocale: "",
+    lastView: null,
     errorOpenedFor: null,
   };
+  // A card's expanded body is built the first time the row opens. Settled
+  // history keeps hundreds of collapsed rows; constructing every diff/read/
+  // terminal card (and its hidden "show more" rows) up front held a large
+  // shadow DOM for content the reader may never open.
+  details.addEventListener("toggle", () => {
+    if (details.open) paintToolCard(entry, entry.lastView);
+  });
+  return entry;
 }
 
 /** Adds rows to a card, hiding everything after `maxLines` behind a "show
@@ -2510,7 +2674,6 @@ function buildTodoCard(view) {
     icon.innerHTML = item.status === "completed"
       ? ICONS.check
       : item.status === "in_progress" ? ICONS.half : ICONS.circle;
-    icon.title = t(`tool.todo.status.${item.status}`);
     icon.setAttribute("aria-label", t(`tool.todo.status.${item.status}`));
     row.append(icon, renderEl("span", "todo-text", item.content));
     card.appendChild(row);
@@ -2636,6 +2799,23 @@ function updateToolCard(entry, view) {
 }
 
 function updateToolNode(rawTool, entry, settled = false) {
+  const locale = state.locale || "";
+  // Most rows in a tool-heavy turn are settled and unchanged on each stream
+  // delta. Comparing identity/status/settled/locale first skips the signature
+  // string and view derivation for all of them.
+  if (
+    entry.rawToolRef === rawTool
+    && entry.rawStatus === rawTool?.status
+    && entry.lastSettled === settled
+    && entry.lastLocale === locale
+    && entry.el.dataset.status
+  ) {
+    return;
+  }
+  entry.rawToolRef = rawTool;
+  entry.rawStatus = rawTool?.status;
+  entry.lastSettled = settled;
+  entry.lastLocale = locale;
   const tool = settled && rawTool.status === "running" ? { ...rawTool, status: "completed" } : rawTool;
   const input = String(tool.input || "");
   const output = String(tool.output || "");
@@ -2647,7 +2827,7 @@ function updateToolNode(rawTool, entry, settled = false) {
     output.length,
     tool.startedAt || 0,
     settled ? 1 : 0,
-    state.locale || "",
+    locale,
   ].join("|");
   if (
     entry.lightSig === light
@@ -2663,6 +2843,7 @@ function updateToolNode(rawTool, entry, settled = false) {
   entry.tool = tool;
 
   const view = deriveToolView(tool, t);
+  entry.lastView = view;
   const stateName = view.state === "completed" ? "completed" : view.state === "error" ? "error" : "running";
   entry.paintedState = stateName;
   entry.el.dataset.status = stateName;
@@ -2678,13 +2859,8 @@ function updateToolNode(rawTool, entry, settled = false) {
     entry.icon.innerHTML = iconHtml;
   }
   if (entry.name.textContent !== view.title) entry.name.textContent = view.title;
-  entry.name.title = view.name;
   if (entry.detail.textContent !== view.summary) entry.detail.textContent = view.summary;
-  const tip = view.baseSummary || tool.input || "";
   const filePath = view.filePath && view.state !== "error" ? view.filePath : "";
-  entry.detail.title = filePath
-    ? `${t("tool.openFile")} — ${filePath}`
-    : tip.length > 1000 ? tip.slice(0, 1000) : tip;
   if ((entry.detail.dataset.filePath || "") !== filePath) {
     if (filePath) {
       entry.detail.dataset.filePath = filePath;
@@ -2742,7 +2918,21 @@ function updateToolNode(rawTool, entry, settled = false) {
     entry.status.innerHTML = statusIconHtml;
   }
 
-  const structure = toolCardStructure(view);
+  if (entry.el.open) {
+    paintToolCard(entry, view);
+  } else if (entry.cardSig) {
+    // The expanded body is not visible: skip deriving its structure signature
+    // (which hashes large diff/read/search outputs) until the row is opened.
+    // `lastView` already carries the newest state for the next paint.
+    entry.cardSig = "";
+  }
+}
+
+/** Builds or patches the expanded card body of one tool row. `structure` may
+ * be passed when the caller already computed it. */
+function paintToolCard(entry, view, structure) {
+  if (!view) return;
+  if (structure === undefined) structure = toolCardStructure(view);
   if (entry.cardSig !== structure) {
     entry.cardSig = structure;
     entry.cardKind = view.card.kind;
@@ -2865,6 +3055,7 @@ function resetForNewProject() {
   pane.root.hidden = false;
   state.chats = [];
   state.activeChatId = null;
+  state.tabsRestored = false;
   state.files = null;
   state.historySelecting = false;
   state.historySelected = new Set();
@@ -2873,6 +3064,9 @@ function resetForNewProject() {
   if (els.mention) els.mention.hidden = true;
   state.runningChatIds = [];
   runningChats.clear();
+  attachmentDataCache.clear();
+  attachmentDataPending.clear();
+  attachmentDataErrors.clear();
   state.liveUsage = null;
   state.liveStartedAt = 0;
   stopSpeedTimer();
@@ -2955,8 +3149,17 @@ function applySnapshot(message) {
   }
   state.models = message.models || {};
   state.providerList = message.providerList || [];
-  // The panel-wide "notify when a task ends" choice (default on).
+  // The panel-wide General preferences (defaults keep older plugin builds
+  // and snapshots that predate the fields working).
   state.notifyOnFinish = message.notifyOnFinish !== false;
+  state.defaultPermission = PERMISSION_MODES.includes(message.defaultPermission)
+    ? message.defaultPermission
+    : state.defaultPermission;
+  const previousWorkDetails = state.workDetails;
+  state.workDetails = message.workDetails === "standard" || message.workDetails === "detailed"
+    ? message.workDetails
+    : state.workDetails;
+  const workDetailsChanged = state.workDetails !== previousWorkDetails;
   if (message.commitConfig && typeof message.commitConfig === "object") {
     state.commitConfig = {
       agent: message.commitConfig.agent || "",
@@ -2987,7 +3190,6 @@ function applySnapshot(message) {
     if (!pane.apiFormat) pane.apiFormat = state.apiFormats[pane.agent] || "";
   }
   const chatId = message.chat?.id || message.active || null;
-  state.activeChatId = chatId;
   // Which chats have a turn in flight: the list marks them, and switching to
   // one of them shows the turn that is already running.
   state.runningChatIds = Array.isArray(message.runningChats) ? message.runningChats : [];
@@ -3002,7 +3204,8 @@ function applySnapshot(message) {
     ? null
     : paneForChat(chatId) ||
       (shownPane?.expectChat ? shownPane : null) ||
-      (shownPane && !shownPane.activeChatId ? shownPane : null);
+      (shownPane && !shownPane.activeChatId ? shownPane : null) ||
+      (panes[0] && !panes[0].activeChatId && !panes[0].expectChat ? panes[0] : null);
   if (target) {
     target.expectChat = false;
     target.chat = chatMeta(message.chat);
@@ -3054,11 +3257,75 @@ function applySnapshot(message) {
     if (!target.stickToBottom) updateJumpBtn(target);
     else scrollToBottom(true, target);
   }
+  // Restore the panel's open tabs once per page/project: the first snapshot
+  // carries the stored strip. The first tab was just filled from `message.chat`;
+  // the extra tabs are rebuilt in order and ask the plugin for their chats.
+  if (!light && !state.tabsRestored) {
+    state.tabsRestored = true;
+    const storedTabs = Array.isArray(message.tabs)
+      ? message.tabs.filter((id) => typeof id === "string" && id)
+      : [];
+    const mainChatId = message.chat?.id || chatId;
+    const extraIds = storedTabs.filter((id) => id !== mainChatId);
+    const source = panes[0];
+    for (const id of extraIds) {
+      const pane = createPane(`tab-${++tabSeq}`);
+      if (source) {
+        pane.agent = source.agent;
+        pane.provider = source.provider;
+        pane.apiFormat = source.apiFormat;
+        pane.model = source.model;
+        pane.permission = source.permission;
+        pane.thinking = source.thinking;
+      }
+      const meta = state.chats.find((chat) => chat.id === id);
+      if (meta?.agent) {
+        pane.agent = meta.agent;
+        pane.provider = state.providers[pane.agent] || "";
+        pane.apiFormat = state.apiFormats[pane.agent] || "";
+      }
+      pane.chat = meta ? { ...meta } : { id, title: "" };
+      pane.activeChatId = id;
+      pane.expectChat = true;
+      pane.root.hidden = true;
+      panes.push(pane);
+      post({
+        op: "tab-chat",
+        tab: pane.id,
+        id,
+        index: panes.length - 1,
+      });
+    }
+    const activeId = message.active || mainChatId;
+    const activePane = panes.find((pane) => pane.activeChatId === activeId) || panes[0];
+    if (activePane && activePane !== shownPane) {
+      shownPane.root.hidden = true;
+      shownPane = activePane;
+      shownPane.root.hidden = false;
+    }
+    if (shownPane?.activeChatId) {
+      state.activeChatId = shownPane.activeChatId;
+      if (shownPane.chat) {
+        state.agent = shownPane.agent || state.agent;
+        state.permission = shownPane.permission || state.permission;
+        state.model = shownPane.model || state.model;
+        state.thinking = shownPane.thinking || state.thinking;
+      }
+    }
+    els.chatTabsRow.hidden = panes.length < 2;
+    renderChatTabs();
+  }
+  // The history highlight follows the tab on screen, not the snapshot's main
+  // chat: a background main turn finishing while another tab is focused must
+  // not make the list point at the chat behind the tab.
+  state.activeChatId = shownPane ? shownPane.activeChatId || null : chatId;
+  if (workDetailsChanged) applyWorkDetails();
   renderFilebar();
   syncControls();
   renderHistory();
   renderAgentList();
   renderProviders();
+  if (state.settingsOpen && state.settingsSection === "general") renderGeneral();
   if (state.settingsOpen) {
     for (const agent of state.agents) {
       if (agent.managed !== false && !state.versionChoices[agent.id]?.length) loadVersions(agent.id);
@@ -3093,6 +3360,9 @@ function normalizeMessage(message, fallbackAgent = "") {
     // The turn clock starts from the stored timestamp on a reload; live turns
     // carry the page's own `startedAt` (preserved across snapshots below).
     startedAt: message.status === "streaming" && message.ts ? message.ts * 1000 : 0,
+    // When the turn finished, measured in the page: `startedAt` -> `finishedAt`
+    // is the total working time the folded control reports.
+    finishedAt: Number(message.finishedAt) || 0,
     // The reader's open/closed choice for the thinking block, when they made one.
     thinkingOpen: undefined,
     // The reader's open/closed choice for the turn's work fold ("Worked for Ns").
@@ -3109,11 +3379,119 @@ function normalizeMessage(message, fallbackAgent = "") {
  * live on the existing message objects, so the merge copies them over by id —
  * a snapshot after a finished turn used to fold every reasoning block shut and
  * reset "Thought for 12s" back to "Thinking". */
+function sameUsageSnapshot(usage, previous) {
+  if (!usage || !previous) return usage === previous || (!usage && !previous);
+  return usage.input === previous.input
+    && usage.output === previous.output
+    && usage.cacheRead === previous.cacheRead
+    && usage.cacheWrite === previous.cacheWrite
+    && usage.reasoning === previous.reasoning
+    && usage.context === previous.context
+    && usage.contextWindow === previous.contextWindow
+    && usage.elapsedMs === previous.elapsedMs
+    && usage.decodeMs === previous.decodeMs
+    && usage.ttftMs === previous.ttftMs
+    && usage.prompt === previous.prompt;
+}
+
+/** Whether a snapshot's raw message would normalize to exactly the message
+ * already on screen. When it does, the existing object is reused: keeping its
+ * identity lets renderMessages skip the signature (and every tool's content
+ * hash) and avoids allocating a second copy of an unchanged transcript on
+ * every snapshot. UI fields on the old object (fold state, measured clocks)
+ * also survive untouched. */
+function sameMessageSnapshot(previous, raw, fallbackAgent) {
+  if (!previous || !raw || previous.id !== raw.id) return false;
+  if (previous.role !== raw.role) return false;
+  if (previous.text !== (raw.text || "")) return false;
+  if (previous.thinking !== (raw.thinking || "")) return false;
+  const status = raw.status || "done";
+  if (previous.status !== status) return false;
+  if (previous.error !== (raw.error || "")) return false;
+  if (previous.agent !== (raw.agent || fallbackAgent || "")) return false;
+  // `finishedAt` is a page-measured stamp: when the old object already has one
+  // the merge keeps it, so the raw value does not matter. Without one, a raw
+  // stamp or a just-settled streaming turn would be dropped by reuse.
+  if (!previous.finishedAt) {
+    if ((Number(raw.finishedAt) || 0) !== 0) return false;
+    if (previous.startedAt && previous.status === "streaming" && status !== "streaming") return false;
+  }
+  if (typeof raw.displayText === "string" && previous.displayText !== raw.displayText) return false;
+  // A stored streaming turn starts its clock from `ts`; a page that has not
+  // measured it yet must take the normalized value.
+  if (status === "streaming" && !previous.startedAt && raw.ts) return false;
+
+  const previousAttachments = previous.attachments || [];
+  const rawAttachments = raw.attachments;
+  if (rawAttachments?.length || previousAttachments.length) {
+    const attachments = normalizeMessageAttachments(rawAttachments);
+    if (attachments.length !== previousAttachments.length) return false;
+    for (let index = 0; index < attachments.length; index += 1) {
+      const next = attachments[index];
+      const old = previousAttachments[index];
+      if (
+        next.kind !== old.kind || next.name !== old.name || next.mime !== old.mime
+        || next.path !== old.path || next.dataUrl !== old.dataUrl
+        || next.failed !== old.failed || next.error !== old.error
+      ) return false;
+    }
+  }
+
+  const previousSegments = previous.segments || [];
+  const segments = Array.isArray(raw.segments) ? raw.segments : [];
+  if (segments.length !== previousSegments.length) return false;
+  for (let index = 0; index < segments.length; index += 1) {
+    const next = segments[index];
+    const old = previousSegments[index];
+    if (
+      (next?.kind || "") !== (old?.kind || "")
+      || (next?.text || "") !== (old?.text || "")
+      || (next?.group ?? null) !== (old?.group ?? null)
+    ) return false;
+  }
+
+  const previousTools = previous.tools || [];
+  const tools = Array.isArray(raw.tools) ? raw.tools : [];
+  if (tools.length !== previousTools.length) return false;
+  for (let index = 0; index < tools.length; index += 1) {
+    const next = tools[index];
+    const old = previousTools[index];
+    if (
+      (next?.id || "") !== (old?.id || "")
+      || (next?.name || "") !== (old?.name || "")
+      || (next?.input || "") !== (old?.input || "")
+      || (next?.output || "") !== (old?.output || "")
+      || (next?.status || "") !== (old?.status || "")
+      || (next?.group ?? null) !== (old?.group ?? null)
+    ) return false;
+  }
+
+  const previousChanges = previous.changes || [];
+  const changes = Array.isArray(raw.changes) ? raw.changes : [];
+  if (changes.length !== previousChanges.length) return false;
+  for (let index = 0; index < changes.length; index += 1) {
+    const next = changes[index];
+    const old = previousChanges[index];
+    if (
+      (next?.path || "") !== (old?.path || "")
+      || (next?.status || "") !== (old?.status || "")
+      || (Number(next?.added) || 0) !== (Number(old?.added) || 0)
+      || (Number(next?.removed) || 0) !== (Number(old?.removed) || 0)
+      || (next?.canDiff === true) !== (old?.canDiff === true)
+      || (next?.canRevert === true) !== (old?.canRevert === true)
+    ) return false;
+  }
+
+  if (!raw.usage && !previous.usage) return true;
+  return sameUsageSnapshot(normalizeUsage(raw.usage), previous.usage || null);
+}
+
 function mergeSnapshotMessages(previous, incoming, fallbackAgent = "") {
   const byId = new Map(previous.map((message) => [message.id, message]));
   return incoming.map((raw) => {
+    const old = byId.get(raw.id);
+    if (old && sameMessageSnapshot(old, raw, fallbackAgent)) return old;
     const next = normalizeMessage(raw, fallbackAgent);
-    const old = byId.get(next.id);
     if (!old) return next;
     if (typeof old.displayText === "string" && typeof next.displayText !== "string") {
       next.displayText = old.displayText;
@@ -3127,13 +3505,13 @@ function mergeSnapshotMessages(previous, incoming, fallbackAgent = "") {
           const previous = old.attachments[index];
           if (!attachment.dataUrl && previous?.dataUrl) {
             attachment.dataUrl = previous.dataUrl;
-            if (attachment.path) attachmentDataCache.set(attachment.path, previous.dataUrl);
+            if (attachment.path) rememberAttachmentData(attachment.path, previous.dataUrl);
           }
         });
       }
       for (const attachment of old.attachments) {
         if (attachment.path && attachment.dataUrl) {
-          attachmentDataCache.set(attachment.path, attachment.dataUrl);
+          rememberAttachmentData(attachment.path, attachment.dataUrl);
         }
       }
     }
@@ -3144,6 +3522,14 @@ function mergeSnapshotMessages(previous, incoming, fallbackAgent = "") {
     // and "Worked for Ns" would reset every snapshot.
     if (!next.startedAt && old.startedAt) next.startedAt = old.startedAt;
     else if (old.startedAt && next.status === "streaming") next.startedAt = old.startedAt;
+    // The completion stamp survives a snapshot after the turn ends; if the
+    // snapshot is the first place the page sees the turn settle (a background
+    // tab, or a done that raced the local handler), stamp it now so the whole
+    // turn's elapsed time is reported instead of falling back to first text.
+    if (old.finishedAt) next.finishedAt = old.finishedAt;
+    else if (old.startedAt && old.status === "streaming" && next.status !== "streaming") {
+      next.finishedAt = Date.now();
+    }
     if (old.firstTextAt) next.firstTextAt = old.firstTextAt;
     if (old.firstThinkingAt) next.firstThinkingAt = old.firstThinkingAt;
     if (old.firstTokenAt) next.firstTokenAt = old.firstTokenAt;
@@ -3175,9 +3561,6 @@ function syncControls(pane = shownPane) {
   // The version lives in the tooltip, in full: the label is short, and a
   // prerelease suffix (dsh's `0.2.2-rc.5`) used to be cut off after the
   // first space.
-  els.agentBtn.title = current
-    ? `${current.label}${current.version ? ` — ${current.version}` : ""}`
-    : t("agent.noneSelected");
   if (state.agentMenuOpen) renderAgentMenu();
   renderEmptyState(pane);
 
@@ -3222,7 +3605,6 @@ function syncControls(pane = shownPane) {
     // clearing it keeps the tab's state honest (the backend would drop it too).
     pane.thinking = "";
   }
-  els.thinkingPicker.setTitle(t("thinking.hint"));
 }
 
 /** The enabled models a configuration can pick: its own enabled models plus
@@ -3577,8 +3959,22 @@ function paintHistoryRow(item, chat) {
     // `open-chat`; an extra tab holds any chat, so it asks for that chat
     // directly. Either way the tab on screen is marked as waiting for it.
     if (pane && pane !== panes[0]) {
+      // A fresh tab's first request has no chat id until its answer arrives;
+      // wait for that answer rather than sending a second request it cannot
+      // replace yet. Rapid picks against an existing chat chain through
+      // `pendingChatId` so the backend replaces the last requested chat.
+      if (pane.expectChat && !pane.pendingChatId) return;
+      if (pane.expectChat && pane.pendingChatId === chat.id) return;
+      const replace = pane.pendingChatId || pane.activeChatId || "";
       pane.expectChat = true;
-      post({ op: "tab-chat", tab: pane.id, id: chat.id });
+      pane.pendingChatId = chat.id;
+      post({
+        op: "tab-chat",
+        tab: pane.id,
+        id: chat.id,
+        replace,
+        index: panes.indexOf(pane),
+      });
       return;
     }
     if (pane) pane.expectChat = true;
@@ -3609,14 +4005,12 @@ function paintHistoryRow(item, chat) {
   const label = document.createElement("span");
   label.className = "t-label";
   label.textContent = chat.title;
-  label.title = chat.title;
   // A chat whose turn is still running says so whether or not it is the one on
   // screen: that is what running several at once looks like.
   if (runningChats.has(chat.id) || (state.runningChatIds || []).includes(chat.id)) {
     item.classList.add("working");
     const dot = document.createElement("span");
     dot.className = "history-working";
-    dot.title = t("chat.working");
     dot.setAttribute("aria-label", t("chat.working"));
     dot.innerHTML = ICONS.spinner;
     title.appendChild(dot);
@@ -3627,7 +4021,6 @@ function paintHistoryRow(item, chat) {
   if (!state.historySelecting) {
     const rename = document.createElement("button");
     rename.className = "icon-btn small";
-    rename.title = t("chat.rename");
     rename.setAttribute("aria-label", t("chat.rename"));
     rename.innerHTML = ICONS.edit;
     rename.addEventListener("click", (event) => {
@@ -3636,7 +4029,6 @@ function paintHistoryRow(item, chat) {
     });
     const remove = document.createElement("button");
     remove.className = "icon-btn small";
-    remove.title = t("chat.delete");
     remove.setAttribute("aria-label", t("chat.delete"));
     remove.innerHTML = ICONS.cross;
     remove.addEventListener("click", (event) => {
@@ -3650,9 +4042,13 @@ function paintHistoryRow(item, chat) {
         if (!yes) return;
         post({ op: "delete-chat", id: chat.id });
         // Empty the tab that was showing it, so it does not keep a transcript
-        // the backend has just deleted.
+        // the backend has just deleted; an extra tab immediately asks for a
+        // fresh conversation so it never stays without a chat to send into.
         const pane = panes.find((tab) => tab.activeChatId === chat.id);
-        if (pane) unloadPaneChat(pane);
+        if (pane) {
+          unloadPaneChat(pane);
+          requestFreshTabChat(pane);
+        }
       });
     });
     title.append(rename, remove);
@@ -3718,8 +4114,12 @@ function deleteSelectedChats() {
       // so the tab must not keep showing a transcript that no longer exists.
       const pane = panes.find((tab) => tab.activeChatId === id);
       if (pane) {
-        post({ op: "tab-close", id });
+        // The first tab's deletion is handled by `delete-chats`, which creates
+        // its fresh main chat. Closing it first would let `tab-close` promote
+        // another tab into the main slot while this pane stays empty.
+        if (pane !== panes[0]) post({ op: "tab-close", id });
         unloadPaneChat(pane);
+        requestFreshTabChat(pane);
       }
     }
     post({ op: "delete-chats", ids });
@@ -3816,7 +4216,6 @@ function providerSelect(agent, compatible) {
   // disabled one leaves the agent on its own configuration, so the trigger
   // shows "own" rather than a value with no matching entry.
   dropdown.setOptions(options, providerFor(agent.id)?.id || "");
-  dropdown.setTitle(t("config.label"));
   dropdown.el.classList.add("agent-config-picker");
   dropdown.onChange = (next) => {
     state.providers[agent.id] = next;
@@ -3868,7 +4267,6 @@ function versionPicker(agent, versions, selected, busy, managed) {
   text.className = "version-label";
   text.textContent = label;
   trigger.append(text);
-  trigger.title = t("install.version");
   const chev = document.createElement("span");
   chev.className = "chev-inline";
   chev.innerHTML = ICONS.down;
@@ -3896,7 +4294,6 @@ function versionPicker(agent, versions, selected, busy, managed) {
     const versionsRefresh = document.createElement("button");
     versionsRefresh.type = "button";
     versionsRefresh.className = `icon-btn small version-refresh${refreshing || agent.refreshing || agent.checking ? " spinning" : ""}`;
-    versionsRefresh.title = t("agent.refreshRow");
     versionsRefresh.setAttribute("aria-label", t("agent.refreshRow"));
     versionsRefresh.innerHTML = ICONS.refresh;
     versionsRefresh.disabled = busy || refreshing || Boolean(agent.refreshing || agent.checking);
@@ -4069,7 +4466,6 @@ function createComboPicker() {
     modelLabel.textContent = modelText;
     modelLabel.classList.toggle("is-placeholder", !d.modelConfigured && !d.modelValue);
     trigger.disabled = d.modelConfigured;
-    trigger.title = d.title;
     trigger.setAttribute(
       "aria-label",
       [d.showConfig ? `${t("config.label")}: ${d.configName}` : "", `${t("agent.model")}: ${modelText}`]
@@ -4210,7 +4606,6 @@ function createComboPicker() {
       button.dataset.configId = entry.id;
       button.setAttribute("role", "option");
       button.setAttribute("aria-selected", String(entry.id === d.configId));
-      if (entry.id === "") button.title = t("config.ownNote");
       const label = document.createElement("span");
       label.className = "popover-label";
       label.textContent = entry.name;
@@ -4242,7 +4637,6 @@ function createComboPicker() {
     const label = document.createElement("span");
     label.className = "combo-formats-label";
     label.textContent = t("config.formatSwitch");
-    label.title = t("config.formatSwitchHint", { label: d.agent?.label || "" });
     row.appendChild(label);
     const active = dialectFor(d.agentId, provider, pane);
     for (const format of sharedFormats(d.agentId, provider)) {
@@ -4251,7 +4645,6 @@ function createComboPicker() {
       button.className = `combo-format-option${format === active ? " active" : ""}`;
       button.setAttribute("aria-pressed", String(format === active));
       button.textContent = formatLabel(format);
-      button.title = formatLabel(format);
       button.addEventListener("click", (event) => {
         event.stopPropagation();
         previewId = provider.id;
@@ -4480,7 +4873,6 @@ function createDropdown({ triggerClass = "", id = "" } = {}) {
   function paint() {
     const current = chosen();
     label.textContent = current ? current.text : placeholder;
-    label.title = current ? (current.title || current.text) : placeholder;
     trigger.disabled = disabled;
     trigger.classList.toggle("is-placeholder", !current);
   }
@@ -4616,9 +5008,6 @@ function createDropdown({ triggerClass = "", id = "" } = {}) {
     setPlaceholder(text) {
       placeholder = text || "";
       paint();
-    },
-    setTitle(text) {
-      trigger.title = text || "";
     },
     set onChange(fn) {
       onChange = fn;
@@ -4869,7 +5258,6 @@ function renderAgentList(force = false) {
         const error = document.createElement("div");
         error.className = "agent-version-error";
         error.textContent = t("install.versionsFailed", { error: state.versionErrors[agent.id] });
-        error.title = error.textContent;
         const retry = document.createElement("button");
         retry.className = "mini-btn";
         retry.textContent = t("install.retryVersions");
@@ -4902,10 +5290,8 @@ function renderAgentList(force = false) {
         const downgrade = Boolean(selected && installedCore && targetCore && compareVersions(targetCore, installedCore) < 0);
         const updating = busy && (state.jobKind === "update" || state.jobKind === "downgrade");
         upd.disabled = locked || upToDate;
-        if (upToDate) upd.title = target ? t("install.sameVersion") : t("install.versionsUnavailable");
         if (downgrade) {
           upd.textContent = t("install.downgrade");
-          upd.title = t("install.downgradeHint", { version: target });
         }
         if (updating) {
           markBusyButton(
@@ -5331,13 +5717,11 @@ function renderProviders() {
     const url = document.createElement("div");
     url.className = "provider-row-line provider-row-url";
     url.textContent = provider.baseUrl || t("provider.noUrl");
-    url.title = url.textContent;
     row.appendChild(url);
 
     const formats = document.createElement("div");
     formats.className = "provider-row-line provider-row-formats";
     formats.textContent = providerFormats(provider).map(formatLabel).join(" · ");
-    formats.title = formats.textContent;
     row.appendChild(formats);
 
     const actions = document.createElement("div");
@@ -5350,7 +5734,6 @@ function renderProviders() {
     const toggle = document.createElement("button");
     toggle.className = "mini-btn";
     toggle.textContent = enabled ? t("provider.disable") : t("provider.enable");
-    toggle.title = enabled ? t("provider.disableHint") : t("provider.enableHint");
     toggle.addEventListener("click", () => post({ op: "toggle-provider", id: provider.id, enabled: !enabled }));
     actions.appendChild(toggle);
     const remove = document.createElement("button");
@@ -5577,7 +5960,6 @@ function buildModelRow(row) {
 
   const handle = document.createElement("span");
   handle.className = "model-drag";
-  handle.title = t("provider.drag");
   handle.textContent = "⋮⋮";
   // Only the handle drags: making the whole row `draggable` stopped the browser
   // from letting the pointer select text inside the name/context/output inputs.
@@ -5609,7 +5991,6 @@ function buildModelRow(row) {
   ctxField.inputMode = "decimal";
   ctxField.value = row.contextWindow ? formatTokens(row.contextWindow) : "";
   ctxField.placeholder = t("provider.contextPlaceholder");
-  ctxField.title = t("provider.maxContext");
   ctxField.setAttribute("aria-label", t("provider.maxContext"));
   ctxField.addEventListener("input", () => {
     row.contextWindow = parseTokens(ctxField.value);
@@ -5622,7 +6003,6 @@ function buildModelRow(row) {
   outField.inputMode = "decimal";
   outField.value = row.maxOutput ? formatTokens(row.maxOutput) : "";
   outField.placeholder = t("provider.outputPlaceholder");
-  outField.title = t("provider.maxOutput");
   outField.setAttribute("aria-label", t("provider.maxOutput"));
   outField.addEventListener("input", () => {
     row.maxOutput = parseTokens(outField.value);
@@ -5634,7 +6014,6 @@ function buildModelRow(row) {
   // every control visible instead of scrolling sideways.
   const thinkingWrap = document.createElement("div");
   thinkingWrap.className = "model-thinking";
-  thinkingWrap.title = t("provider.modelThinking");
   const chips = new Map();
   for (const level of THINKING_LEVELS) {
     const toggle = document.createElement("button");
@@ -5659,7 +6038,6 @@ function buildModelRow(row) {
 
   const enabledLabel = document.createElement("label");
   enabledLabel.className = "model-enabled";
-  enabledLabel.title = t("provider.enableModel");
   const enabledBox = document.createElement("input");
   enabledBox.type = "checkbox";
   enabledBox.checked = row.enabled;
@@ -5672,7 +6050,6 @@ function buildModelRow(row) {
   const remove = document.createElement("button");
   remove.type = "button";
   remove.className = "icon-btn small model-remove";
-  remove.title = t("provider.removeModel");
   remove.setAttribute("aria-label", t("provider.removeModel"));
   remove.innerHTML = ICONS.cross;
   remove.addEventListener("click", () => {
@@ -5900,6 +6277,7 @@ const MODEL_CUSTOM_VALUE = "__custom__";
 const SETTINGS_SECTIONS = [
   { id: "agents", nav: () => els.navAgents, pane: () => els.paneAgents, render: () => renderAgentList(true) },
   { id: "providers", nav: () => els.navProviders, pane: () => els.paneProviders, render: () => renderProviders() },
+  { id: "general", nav: () => els.navGeneral, pane: () => els.paneGeneral, render: () => renderGeneral() },
   { id: "commit", nav: () => els.navCommit, pane: () => els.paneCommit, render: () => renderCommitSettings() },
   { id: "config", nav: () => els.navConfig, pane: () => els.paneConfig, render: () => renderConfigTransfer() },
   { id: "about", nav: () => els.navAbout, pane: () => els.paneAbout, render: () => renderAbout() },
@@ -5979,8 +6357,138 @@ function settingsToggleRow(title, body, checked, onChange) {
   return item;
 }
 
+/** A two-column preference row: label and description on the left, the
+ * selector (a dropdown handle or an element) at the right. */
+function settingsPreferenceRow(title, body, control) {
+  const item = document.createElement("div");
+  item.className = "setting-row preference-row";
+  const main = document.createElement("div");
+  main.className = "setting-row-main";
+  const titleRow = document.createElement("div");
+  titleRow.className = "setting-row-title";
+  const name = document.createElement("span");
+  name.className = "setting-row-name";
+  name.textContent = title;
+  titleRow.appendChild(name);
+  main.appendChild(titleRow);
+  if (body) {
+    const note = document.createElement("div");
+    note.className = "setting-row-note";
+    note.textContent = body;
+    main.appendChild(note);
+  }
+  const actions = document.createElement("div");
+  actions.className = "setting-row-actions";
+  actions.appendChild(control?.el || control);
+  item.append(main, actions);
+  return item;
+}
+
+/** A settings row whose action is a button rather than a selector. */
+function settingsActionRow(title, body, buttonLabel, onClick) {
+  const item = document.createElement("div");
+  item.className = "setting-row";
+  const main = document.createElement("div");
+  main.className = "setting-row-main";
+  const titleRow = document.createElement("div");
+  titleRow.className = "setting-row-title";
+  const name = document.createElement("span");
+  name.className = "setting-row-name";
+  name.textContent = title;
+  titleRow.appendChild(name);
+  main.appendChild(titleRow);
+  if (body) {
+    const note = document.createElement("div");
+    note.className = "setting-row-note";
+    note.textContent = body;
+    main.appendChild(note);
+  }
+  const actions = document.createElement("div");
+  actions.className = "setting-row-actions";
+  const button = document.createElement("button");
+  button.className = "mini-btn";
+  button.type = "button";
+  button.textContent = buttonLabel;
+  button.addEventListener("click", onClick);
+  actions.appendChild(button);
+  item.append(main, actions);
+  return item;
+}
+
+/** Settings › General: the session preferences (default permission mode and
+ * work-details rendering level), the panel-wide notification toggle and the
+ * entry to OpenIDEA's plugin permissions page. */
+function renderGeneral() {
+  if (!els.generalList || !els.generalPermissionPicker || !els.generalWorkDetailsPicker) return;
+  els.generalList.replaceChildren();
+  const groupHead = (key) => {
+    const head = document.createElement("div");
+    head.className = "setting-group-head";
+    head.textContent = t(key);
+    return head;
+  };
+  els.generalList.appendChild(groupHead("settings.groupSessionPreferences"));
+  els.generalPermissionPicker.setOptions(
+    PERMISSION_MODES.map((id) => ({
+      value: id,
+      text: t(`permission.${id}`),
+      hint: t(`permission.${id}.hint`),
+    })),
+    state.defaultPermission,
+  );
+  els.generalList.appendChild(settingsPreferenceRow(
+    t("settings.defaultPermission"),
+    t("settings.defaultPermissionDesc"),
+    els.generalPermissionPicker,
+  ));
+  els.generalWorkDetailsPicker.setOptions(
+    [
+      { value: "standard", text: t("settings.workDetailsStandard") },
+      { value: "detailed", text: t("settings.workDetailsDetailed") },
+    ],
+    state.workDetails,
+  );
+  els.generalList.appendChild(settingsPreferenceRow(
+    t("settings.workDetails"),
+    t("settings.workDetailsDesc"),
+    els.generalWorkDetailsPicker,
+  ));
+  els.generalList.appendChild(groupHead("settings.groupNotifications"));
+  els.generalList.appendChild(settingsToggleRow(
+    t("about.notifications"),
+    t("about.notificationsText"),
+    state.notifyOnFinish,
+    (checked) => {
+      state.notifyOnFinish = checked;
+      post({ op: "set-notify", enabled: checked });
+    },
+  ));
+  els.generalList.appendChild(groupHead("settings.groupPermissions"));
+  els.generalList.appendChild(settingsActionRow(
+    t("agent.permissions"),
+    t("settings.permissionsDesc"),
+    t("agent.openPermissions"),
+    () => post({ op: "permissions" }),
+  ));
+}
+
+/** Repaints every transcript after the work-details level changes: the policy
+ * changes which groups start open and whether reasoning previews show. Hidden
+ * tabs defer their repaint until they are shown. */
+function applyWorkDetails() {
+  for (const pane of panes) {
+    if (!pane.messages?.length) continue;
+    if (pane === shownPane) {
+      renderMessages(true, pane);
+    } else {
+      pane.renderQueued = true;
+      pane.renderForce = true;
+    }
+  }
+}
+
 /** The "About" section: what the plugin is, which commands and shortcut it
- * adds, and the one place that explains why an agent can need re-approval. */
+ * adds, and why an agent can need re-approval. */
 function renderAbout() {
   if (!els.aboutList) return;
   els.aboutList.replaceChildren();
@@ -6005,46 +6513,10 @@ function renderAbout() {
     item.appendChild(main);
     return item;
   };
-  const action = (label, onClick) => {
-    const item = document.createElement("div");
-    item.className = "setting-row";
-    const main = document.createElement("div");
-    main.className = "setting-row-main";
-    const titleRow = document.createElement("div");
-    titleRow.className = "setting-row-title";
-    const name = document.createElement("span");
-    name.className = "setting-row-name";
-    name.textContent = label;
-    titleRow.appendChild(name);
-    main.appendChild(titleRow);
-    item.appendChild(main);
-    const actions = document.createElement("div");
-    actions.className = "setting-row-actions";
-    const button = document.createElement("button");
-    button.className = "mini-btn";
-    button.textContent = label;
-    button.addEventListener("click", onClick);
-    actions.appendChild(button);
-    item.appendChild(actions);
-    return item;
-  };
   els.aboutList.appendChild(row(t("about.title"), t("about.description")));
   els.aboutList.appendChild(row(t("about.commands"), t("about.commandsText")));
   els.aboutList.appendChild(row(t("about.shortcut"), t("about.shortcutText")));
   els.aboutList.appendChild(row(t("about.approval"), t("about.approvalText")));
-  // The one panel-wide preference: a host notification when a turn ends. A
-  // checkbox row reuses the settings row shell; changing it posts the new value
-  // and the snapshot that follows keeps the tick in step.
-  els.aboutList.appendChild(settingsToggleRow(
-    t("about.notifications"),
-    t("about.notificationsText"),
-    state.notifyOnFinish,
-    (checked) => {
-      state.notifyOnFinish = checked;
-      post({ op: "set-notify", enabled: checked });
-    },
-  ));
-  els.aboutList.appendChild(action(t("agent.permissions"), () => post({ op: "permissions" })));
 }
 
 /** Settings › Commit: the agent/provider/model and extra instructions used by
@@ -6099,10 +6571,10 @@ function saveCommitSettings() {
 }
 
 /** Settings › Import & Export: moves the global configuration — every API
- * provider with its models and saved keys, plus the commit-message settings —
- * between installations. Export copies the JSON to the clipboard and shows it;
- * import takes pasted JSON or a chosen file and lets the plugin validate and
- * replace those configurations. */
+ * provider with its models and saved keys, the commit-message settings and
+ * the General settings — between installations. Export copies the JSON to the
+ * clipboard and shows it; import takes pasted JSON or a chosen file and lets
+ * the plugin validate and replace those configurations. */
 function renderConfigTransfer() {
   if (!els.configSummary) return;
   const providers = state.providerList || [];
@@ -6210,7 +6682,8 @@ function handleStream(message) {
     return;
   }
   let target = pane.messages.find((m) => m.id === message.messageId);
-  if (!target) {
+  const createdTarget = !target;
+  if (createdTarget) {
     target = {
       id: message.messageId,
       role: "assistant",
@@ -6301,9 +6774,22 @@ function handleStream(message) {
     // estimate base. Anything streamed after it opens the next stretch.
     pane.liveRate = freshLiveRate();
   }
-  if (target.status !== "streaming") {
+  const statusChanged = target.status !== "streaming";
+  if (statusChanged) {
     target.status = "streaming";
     target.startedAt = target.startedAt || Date.now();
+  }
+  // Bump only for fields the message node draws. A stream event that carries
+  // just usage/todos/subagents must not repaint the transcript.
+  if (
+    createdTarget
+    || statusChanged
+    || message.rewrote
+    || (message.deltas || []).length > 0
+    || (message.tools || []).length > 0
+    || Array.isArray(message.changes)
+  ) {
+    target._renderRev = (target._renderRev || 0) + 1;
   }
   if (pane === shownPane) {
     scheduleRender(false, pane);
@@ -6312,14 +6798,25 @@ function handleStream(message) {
     // arrive in visible jumps. Rendering synchronously here lands each batch
     // as it comes.
     flushRenderNow(pane);
-    updateUsage();
-    updateComposerState();
+    // updateComposerState already refreshes usage, the status panel and the
+    // tab strip; calling them again here repeated the whole pass per delta.
+    // Plain text deltas do not touch any of those, so only run it when the
+    // batch changed something the composer or status panel shows.
+    if (
+      createdTarget
+      || message.usage
+      || Array.isArray(message.changes)
+      || Array.isArray(message.todos)
+      || Array.isArray(message.subagents)
+    ) {
+      updateComposerState();
+    }
   } else {
     // A tab behind another keeps streaming into its message objects; its DOM
     // is painted when the reader switches to it, not on every hidden batch.
     pane.renderQueued = true;
+    renderChatTabs();
   }
-  renderChatTabs();
 }
 
 function handleDone(message) {
@@ -6333,6 +6830,10 @@ function handleDone(message) {
   const target = pane.messages.find((m) => m.id === message.messageId);
   if (target) {
     target.status = message.status || "done";
+    // Stamp the turn's completion before the next snapshot replaces the live
+    // object: the folded control reports `finishedAt - startedAt`, the whole
+    // turn, not just the time until the first reply text.
+    if (!target.finishedAt) target.finishedAt = Date.now();
     if (message.error) target.error = message.error;
     if (message.usage) {
       target.usage = normalizeUsage(message.usage);
@@ -6405,8 +6906,7 @@ function updateComposerState() {
   // markup's `hidden` attribute never changes. Toggle the attribute itself.
   els.sendIcon.toggleAttribute("hidden", running);
   els.stopIcon.toggleAttribute("hidden", !running);
-  els.send.title = running ? t("composer.stop") : t("composer.send");
-  els.send.setAttribute("aria-label", els.send.title);
+  els.send.setAttribute("aria-label", running ? t("composer.stop") : t("composer.send"));
   // While this tab's turn runs, Enter queues the draft instead of sending it;
   // the field's hint says so so the reader knows they can keep editing.
   const placeholder = t(running ? "composer.placeholderRunning" : "composer.placeholder");
@@ -6503,7 +7003,6 @@ function updateUsage() {
       }));
     }
     els.usagePillText.textContent = parts.join(" · ");
-    els.usagePill.title = t("usage.pillTitle");
   }
   const { speed, estimated } = currentSpeed();
   const showSpeed = speed > 0;
@@ -6513,7 +7012,6 @@ function updateUsage() {
       els.speedPillText.textContent = t(estimated ? "usage.speedEstimate" : "usage.speed", {
         speed: formatSpeed(speed),
       });
-      els.speedPill.title = t(estimated ? "usage.speedEstimateLabel" : "usage.speedTitle");
       els.speedPill.dataset.estimated = estimated ? "1" : "";
     } else {
       els.speedPill.dataset.estimated = "";
@@ -6807,7 +7305,6 @@ function renderStatusPanel(pane = shownPane) {
       button.className = `status-tab${selected ? " active" : ""}`;
       button.setAttribute("role", "tab");
       button.setAttribute("aria-selected", String(selected));
-      button.title = tab.title;
       const icon = document.createElement("span");
       icon.className = "status-tab-icon";
       icon.setAttribute("aria-hidden", "true");
@@ -6875,14 +7372,12 @@ function renderQueueList(queue, pane) {
     const text = document.createElement("span");
     text.className = "queue-text";
     text.textContent = item.display || item.text;
-    text.title = item.display || item.text;
     const actions = document.createElement("div");
     actions.className = "queue-actions";
 
     const edit = document.createElement("button");
     edit.type = "button";
     edit.className = "icon-btn";
-    edit.title = t("queue.edit");
     edit.setAttribute("aria-label", t("queue.edit"));
     edit.innerHTML = ICONS.edit;
     edit.addEventListener("click", () => editQueued(pane, index));
@@ -6891,7 +7386,6 @@ function renderQueueList(queue, pane) {
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "icon-btn";
-    remove.title = t("queue.delete");
     remove.setAttribute("aria-label", t("queue.delete"));
     remove.innerHTML = ICONS.cross;
     remove.addEventListener("click", () => deleteQueued(pane, index));
@@ -6927,7 +7421,6 @@ function renderTodoList(todos, streaming) {
       const blocked = document.createElement("span");
       blocked.className = "todo-blocked";
       blocked.textContent = `#${todo.blockedBy.join(", #")}`;
-      blocked.title = t("todo.blockedBy", { ids: todo.blockedBy.join(", ") });
       row.appendChild(blocked);
     }
     list.appendChild(row);
@@ -6956,8 +7449,6 @@ function renderSubagentList(subagents, streaming) {
     const status = subagent.status || "running";
     row.className = `subagent-row status-${status}`;
     row.setAttribute("role", "listitem");
-    const tip = [subagent.prompt, subagent.result].filter((text) => text && text.trim()).join("\n\n");
-    if (tip) row.title = tip;
     row.appendChild(activityStatusIcon("subagent", status, streaming && status === "running"));
     const main = document.createElement("div");
     main.className = "subagent-main";
@@ -6969,7 +7460,6 @@ function renderSubagentList(subagents, streaming) {
     const desc = document.createElement("span");
     desc.className = "subagent-desc";
     desc.textContent = subagent.description || ((subagent.prompt || "").split("\n").find((line) => line.trim()) || "").slice(0, 120);
-    desc.title = subagent.prompt || subagent.description || "";
     const state = document.createElement("span");
     state.className = `subagent-state ${status}`;
     state.textContent =
@@ -7389,7 +7879,6 @@ function setComposerExpanded(expanded) {
   els.composer.classList.toggle("expanded", expanded);
   els.expandBtn.setAttribute("aria-expanded", String(expanded));
   const label = expanded ? t("composer.collapse") : t("composer.expand");
-  els.expandBtn.title = label;
   els.expandBtn.setAttribute("aria-label", label);
   // SVG elements have no `hidden` property; toggle the attribute itself.
   els.expandIcon.toggleAttribute("hidden", expanded);
@@ -7439,9 +7928,11 @@ function sendMessage() {
   renderFilebar();
   setComposerExpanded(false);
   autoGrow();
-  if (!pane.activeChatId) {
-    // The tab's chat is still on its way (a tab opened a moment ago). Keep the
-    // turn until that answer arrives; `applyTabChat` sends it then.
+  if (!pane.activeChatId || pane.expectChat) {
+    // The tab's chat is still on its way (a tab opened a moment ago, or a
+    // restored tab whose `tab-chat` answer has not arrived yet). Keep the turn
+    // until that answer fills the chat and its own picks; `applyTabChat` sends
+    // it then. Sending now would use the placeholder picks and chat id.
     pane.queued = {
       body,
       display: displayBody,
@@ -7548,7 +8039,9 @@ function addTab(chatId = "") {
     pane.provider = source.provider;
     pane.apiFormat = source.apiFormat;
     pane.model = source.model;
-    pane.permission = source.permission;
+    // A fresh conversation starts on the General default permission; a chat
+    // opened from history brings its own stored permission in applyTabChat.
+    pane.permission = chatId ? source.permission : state.defaultPermission;
     pane.thinking = source.thinking;
   }
   panes.push(pane);
@@ -7558,6 +8051,8 @@ function addTab(chatId = "") {
     pane.chat = { id: chatId, title: "" };
     pane.activeChatId = chatId;
   }
+  pane.expectChat = true;
+  pane.pendingChatId = chatId || "";
   els.chatTabsRow.hidden = panes.length < 2;
   showPane(pane);
   renderChatTabs();
@@ -7569,6 +8064,8 @@ function addTab(chatId = "") {
     op: "tab-chat",
     tab: pane.id,
     id: chatId,
+    replace: "",
+    index: panes.indexOf(pane),
     agent: pane.agent,
     permission: pane.permission,
     model: pane.model || "",
@@ -7606,8 +8103,9 @@ function rememberChatMeta(chat, messageCount, updated) {
  * would hide the work under way. Confirming stops that turn and starts a new
  * conversation; the stopped turn is saved and stays reachable in history.
  *
- * The tab keeps its picks (agent, model, permission, thinking), because they
- * are the tab's, not the chat's. */
+ * The tab keeps its picks (agent, model, thinking), because they are the tab's,
+ * not the chat's; the fresh conversation's permission starts on the General
+ * default. */
 async function resetTab(pane) {
   if (!pane) return;
   const running = paneIsRunning(pane);
@@ -7633,8 +8131,15 @@ async function resetTab(pane) {
     );
   }
   if (running && oldChatId) post({ op: "cancel", chatId: oldChatId });
-  if (oldChatId) post({ op: "tab-close", id: oldChatId });
+  // The first tab's old chat is handled by the `tab-chat` replacement below
+  // (`main: true, replace: oldChatId`), which moves it to the background or
+  // saves it. Closing it first would promote the next tab into the main slot
+  // and then drop that promoted chat from the strip.
+  if (oldChatId && pane !== panes[0]) post({ op: "tab-close", id: oldChatId });
   unloadPaneChat(pane);
+  // A fresh conversation starts on the General default permission; the tab's
+  // other picks (agent, model, thinking) stay as they were.
+  pane.permission = state.defaultPermission;
   // The queue belongs to the conversation the tab was showing; a fresh chat
   // starts with an empty one, so a queued turn does not land in a brand-new
   // conversation the reader did not queue it for.
@@ -7655,11 +8160,14 @@ async function resetTab(pane) {
     id: "",
     replace: oldChatId,
     main: pane === panes[0],
+    index: panes.indexOf(pane),
     agent: pane.agent,
     permission: pane.permission,
     model: pane.model || "",
     thinking: pane.thinking || "",
   });
+  pane.expectChat = true;
+  pane.pendingChatId = "";
   renderMessages(true, pane);
   if (pane === shownPane) {
     syncControls(pane);
@@ -7679,6 +8187,26 @@ async function resetTab(pane) {
  * all belong to a conversation that is gone. The old delete paths only sent
  * `tab-close` and left the tab showing the deleted transcript until the next
  * snapshot happened to prune it. */
+/** Asks the plugin for a fresh conversation in an extra tab that lost its chat
+ * (a deleted chat, or a tab that needs a replacement). The first tab's fresh
+ * chat is created by the backend's delete path and arrives in its snapshot. */
+function requestFreshTabChat(pane) {
+  if (!pane || pane === panes[0] || !panes.includes(pane)) return;
+  pane.expectChat = true;
+  pane.pendingChatId = "";
+  post({
+    op: "tab-chat",
+    tab: pane.id,
+    id: "",
+    replace: "",
+    index: panes.indexOf(pane),
+    agent: pane.agent,
+    permission: pane.permission,
+    model: pane.model || "",
+    thinking: pane.thinking || "",
+  });
+}
+
 function unloadPaneChat(pane) {
   pane.chat = null;
   pane.activeChatId = null;
@@ -7701,6 +8229,8 @@ function unloadPaneChat(pane) {
   pane.queue = [];
   pane.pendingRewrite = null;
   pane.permissionRequests = [];
+  pane.expectChat = false;
+  pane.pendingChatId = "";
   if (pane === shownPane) {
     els.input.value = "";
     syncInputMirror();
@@ -7824,7 +8354,6 @@ function renderChatTabs() {
     const title = single?.messages.length ? single.chat?.title?.trim() || "" : "";
     els.appTitle.hidden = !title;
     if (els.appTitle.textContent !== title) els.appTitle.textContent = title;
-    if (els.appTitle.title !== title) els.appTitle.title = title;
   }
   if (panes.length < 2) {
     els.chatTabsRow.hidden = true;
@@ -7863,13 +8392,11 @@ function renderChatTabs() {
     button.type = "button";
     button.className = "chat-tab-label";
     button.textContent = label;
-    button.title = label;
     tab.appendChild(button);
     // A turn still running in the conversation behind its tab says so here.
     if (pane.runningMessageId || runningChats.has(pane.activeChatId)) {
       const dot = document.createElement("span");
       dot.className = "history-working";
-      dot.title = t("chat.working");
       dot.setAttribute("aria-label", t("chat.working"));
       dot.innerHTML = ICONS.spinner;
       tab.insertBefore(dot, button);
@@ -7877,7 +8404,6 @@ function renderChatTabs() {
     const close = document.createElement("button");
     close.type = "button";
     close.className = "chat-tab-close";
-    close.title = t("chat.closeTab");
     close.setAttribute("aria-label", t("chat.closeTab"));
     close.innerHTML = ICONS.cross;
     close.addEventListener("click", (event) => {
@@ -7890,7 +8416,6 @@ function renderChatTabs() {
   const add = document.createElement("button");
   add.type = "button";
   add.className = "chat-tab chat-tab-add";
-  add.title = t("chat.newTab");
   add.setAttribute("aria-label", t("chat.newTab"));
   add.innerHTML = ICONS.plus;
   add.addEventListener("click", () => addTab());
@@ -7899,6 +8424,15 @@ function renderChatTabs() {
 
 /** Shows the chat the plugin answered for a tab, with its transcript. */
 function applyTabChat(pane, chat) {
+  // A rapid sequence of picks keeps only the newest request's expectation;
+  // a stale earlier answer still paints, but must not clear the pending state
+  // or dispatch a turn queued for the newer chat.
+  const pendingId = pane.pendingChatId || "";
+  const matchesPending = !pendingId || pendingId === (chat?.id || "");
+  if (matchesPending) {
+    pane.expectChat = false;
+    pane.pendingChatId = "";
+  }
   pane.chat = chatMeta(chat);
   pane.activeChatId = chat?.id || null;
   // A chat opened in a tab joins the history list immediately: the plugin added
@@ -7950,7 +8484,7 @@ function applyTabChat(pane, chat) {
   }
   renderChatTabs();
   // A send pressed before this answer arrived now has a chat to go into.
-  if (pane.queued && pane.activeChatId) {
+  if (pane.queued && pane.activeChatId && !pane.expectChat) {
     const queued = pane.queued;
     pane.queued = null;
     if (typeof queued === "string") dispatchTurn(pane, queued);
@@ -8267,7 +8801,6 @@ function openImagePreview(item) {
   const close = document.createElement("button");
   close.type = "button";
   close.className = "image-preview-close";
-  close.title = t("attachments.closePreview");
   close.setAttribute("aria-label", t("attachments.closePreview"));
   close.innerHTML = ICONS.cross;
   overlay.append(img, close);
@@ -8312,7 +8845,6 @@ function renderFilebar() {
       const preview = document.createElement("button");
       preview.type = "button";
       preview.className = "file-chip-preview";
-      preview.title = t("attachments.preview");
       preview.setAttribute("aria-label", t("attachments.preview"));
       const thumb = document.createElement("img");
       thumb.className = "file-chip-thumb";
@@ -8323,19 +8855,16 @@ function renderFilebar() {
       chip.appendChild(preview);
       const label = document.createElement("span");
       label.textContent = item.name || t("attachments.image");
-      label.title = item.name || "";
       chip.appendChild(label);
     } else {
       chip.classList.add("file");
       const label = document.createElement("span");
       label.textContent = item.name || t("attachments.file");
-      label.title = item.name || "";
       chip.appendChild(label);
     }
     const remove = document.createElement("button");
     remove.type = "button";
     remove.textContent = "×";
-    remove.title = t("attachments.remove");
     remove.setAttribute("aria-label", t("attachments.remove"));
     remove.addEventListener("click", () => {
       attached.splice(index, 1);
@@ -8589,7 +9118,6 @@ function toast(level, text) {
   close.className = "toast-close";
   close.type = "button";
   close.setAttribute("aria-label", t("banner.close"));
-  close.title = t("banner.close");
   close.innerHTML = ICONS.cross;
   el.appendChild(close);
   let timer = 0;
@@ -8692,7 +9220,6 @@ function renderAgentMenu() {
   refresh.type = "button";
   refresh.className = "mini-btn";
   refresh.textContent = t("agent.refresh");
-  refresh.title = t("agent.refreshHint");
   refresh.addEventListener("click", (event) => {
     event.stopPropagation();
     post({ op: "refresh-agents" });
@@ -8732,7 +9259,6 @@ function renderAgentMenu() {
       : entry.installed
         ? agentVersionText(entry)
         : t("agent.needsApproval");
-    meta.title = meta.textContent;
     item.append(icon, label, meta);
     item.addEventListener("click", () => {
       closeAgentMenu();
@@ -9171,6 +9697,38 @@ els.commitModelPicker.replaceWith(commitModelPicker.el);
 els.commitAgentPicker = commitAgentPicker;
 els.commitProviderPicker = commitProviderPicker;
 els.commitModelPicker = commitModelPicker;
+// Settings › General pickers: the default permission for new sessions and the
+// work-details rendering level.
+const generalPermissionPicker = createDropdown({ id: "general-permission-picker" });
+const generalWorkDetailsPicker = createDropdown({ id: "general-work-details-picker" });
+els.generalPermissionPicker = generalPermissionPicker;
+els.generalWorkDetailsPicker = generalWorkDetailsPicker;
+generalPermissionPicker.onChange = async (next) => {
+  // Full access bypasses every approval: choosing it as the default asks
+  // first, exactly like the composer's permission picker. Cancelling keeps
+  // the previous default selected.
+  if (next === "full" && state.defaultPermission !== "full") {
+    const ok = await confirmDialog({
+      title: t("permission.fullConfirmTitle"),
+      body: t("permission.fullConfirmBody"),
+      confirm: t("permission.fullConfirm"),
+      danger: true,
+    });
+    if (!ok) {
+      generalPermissionPicker.value = state.defaultPermission;
+      return;
+    }
+  }
+  state.defaultPermission = next;
+  post({ op: "set-default-permission", permission: next });
+};
+generalWorkDetailsPicker.onChange = (next) => {
+  if (next !== "standard" && next !== "detailed") return;
+  if (state.workDetails === next) return;
+  state.workDetails = next;
+  post({ op: "set-work-details", mode: next });
+  applyWorkDetails();
+};
 commitAgentPicker.onChange = (next) => {
   state.commitConfig.agent = next;
   state.commitConfig.provider = "";
@@ -9596,11 +10154,13 @@ if (window.openidea) {
         break;
       case "config-imported":
         // The snapshot sent just before this message has already refreshed the
-        // provider list and commit config; repaint whichever settings section
-        // is on screen, then report what the import changed.
+        // provider list, commit config and General preferences; repaint
+        // whichever settings section is on screen, then report what the import
+        // changed.
+        if (state.settingsOpen && state.settingsSection === "general") renderGeneral();
         if (state.settingsOpen && state.settingsSection === "commit") renderCommitSettings();
         if (state.settingsOpen && state.settingsSection === "config") renderConfigTransfer();
-        toast("info", t("config.imported", {
+        toast("info", t(message.general ? "config.importedGeneral" : "config.imported", {
           providers: message.providers ?? 0,
           models: message.models ?? 0,
         }));
@@ -9616,10 +10176,10 @@ if (window.openidea) {
         const error = typeof message.error === "string" ? message.error : "";
         if (!dataUrl) {
           attachmentDataCache.delete(path);
-          attachmentDataErrors.set(path, error);
+          rememberAttachmentError(path, error);
         } else {
           attachmentDataErrors.delete(path);
-          attachmentDataCache.set(path, dataUrl);
+          rememberAttachmentData(path, dataUrl);
         }
         for (const pane of panes) {
           let changed = false;
@@ -9707,6 +10267,7 @@ if (window.openidea) {
           if (state.settingsOpen && state.settingsSection === "commit") renderCommitSettings();
           if (state.settingsOpen && state.settingsSection === "config") renderConfigTransfer();
           if (state.settingsOpen && state.settingsSection === "providers") renderProviders();
+          if (state.settingsOpen && state.settingsSection === "general") renderGeneral();
           // The panel's tab labels (and bulk actions) are built from `t()` in
           // the signature-guarded renderer, so its cached signature is stale now.
           els.statusPanel.dataset.signature = "";

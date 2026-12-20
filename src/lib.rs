@@ -1390,19 +1390,36 @@ impl AgentGui {
         self.send_to_page(&json!({ "op": "project-closed" }));
     }
 
-    /// Records a chat in the project's list. The chat a turn belongs to is
-    /// normally the open one, but the panel's second window shows a chat of its
-    /// own: a turn there must not make that chat the main panel's open one.
+    /// Releases the main chat slot before a different chat takes it: a turn
+    /// still running stays in `background` so the pump can finish it, an idle
+    /// chat is saved to storage (with any unsaved deltas) and dropped.
+    fn park_main_chat(&mut self, project: &str, keep_id: &str) {
+        let Some(mut old) = self.chat.take() else { return };
+        if old.id == keep_id {
+            self.chat = Some(old);
+            return;
+        }
+        if self.runs.contains_key(&old.id) {
+            self.background.insert(old.id.clone(), old);
+        } else {
+            let _ = store::save_chat(project, &mut old);
+        }
+    }
+
     /// Records a chat in the project's list. Only the chat the main panel is
-    /// showing (`main`) may move the project's `active` pointer; a tab's chat
-    /// and a running chat the reader switched away from update only their list
-    /// entry.
+    /// showing (`main`) may move the project's `active` pointer, and only when
+    /// no other open tab is focused; a tab's chat and a running chat the reader
+    /// switched away from update only their list entry.
     fn record_chat(&mut self, project: &str, chat: &Chat, main: bool) {
         let state = self.ensure_state(project);
+        state.touch_meta(chat);
         if main {
-            state.touch(chat);
-        } else {
-            state.touch_meta(chat);
+            let other_tab_focused = state.active.as_deref().is_some_and(|active| {
+                active != chat.id && state.tabs.iter().any(|tab| tab == active)
+            });
+            if !other_tab_focused {
+                state.active = Some(chat.id.clone());
+            }
         }
     }
 
@@ -1416,6 +1433,12 @@ impl AgentGui {
     /// can put the chat in the tab that asked even when it has several open.
     fn op_tab_chat(&mut self, msg: &Value) -> Result<(), Error> {
         let project = self.project.clone().ok_or_else(|| Error::Invalid("no project".into()))?;
+        // Main chat must exist before the tab strip is edited: a fresh project
+        // has no persisted `tabs`, and an extra tab inserted first would
+        // otherwise take slot 0 and be restored as the panel's main chat.
+        if self.chat.is_none() {
+            let _ = self.ensure_chat(&project);
+        }
         let tab = msg.get("tab").and_then(Value::as_str).unwrap_or_default();
         let wanted = msg.get("id").and_then(Value::as_str).unwrap_or_default();
         // The first tab is the panel's own open chat, so resetting it replaces
@@ -1424,6 +1447,13 @@ impl AgentGui {
         // if its turn is still running, keeps running from `background`.
         let main = msg.get("main").and_then(Value::as_bool).unwrap_or(false);
         let replace = msg.get("replace").and_then(Value::as_str).unwrap_or_default();
+        // The tab's position in the strip, so a replacement keeps its slot and
+        // a new tab lands where the page shows it.
+        let index = msg
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|index| index as usize);
+        let old_main = self.chat.as_ref().map(|chat| chat.id.clone());
         let mut chat = if !wanted.is_empty() {
             // A tab may name a chat the history list showed: take it wherever it
             // is (on screen, held for a turn, or in storage).
@@ -1449,7 +1479,6 @@ impl AgentGui {
                         let _ = store::save_chat(&project, &mut old);
                     }
                 }
-                self.tabs.remove(replace);
             }
             // The tab starts a fresh conversation, copying the picks the panel
             // sent for it: its agent, permission, model and thinking level are
@@ -1465,8 +1494,9 @@ impl AgentGui {
             let permission = msg
                 .get("permission")
                 .and_then(Value::as_str)
-                .unwrap_or(&state.permission)
-                .to_owned();
+                .filter(|permission| !permission.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(store::default_permission);
             let mut chat = Chat::new(new_id("chat"), &agent, &permission);
             chat.model = msg
                 .get("model")
@@ -1483,8 +1513,21 @@ impl AgentGui {
                 // The panel's open conversation: it moves to `self.chat` and
                 // becomes the active chat so a reopen restores it. A fresh chat
                 // on the first tab must not be mistaken for an extra tab chat.
+                let chat_id = chat.id.clone();
+                // Even when the page sent no/stale `replace`, the previous main
+                // chat must not vanish from memory: keep a running one in
+                // `background`, save an idle one.
+                self.park_main_chat(&project, &chat_id);
                 self.ensure_state(&project).touch(&chat);
                 self.chat = Some(chat);
+                self.remember_tab(
+                    &project,
+                    &chat_id,
+                    Some(0),
+                    replace,
+                    true,
+                    old_main.as_deref(),
+                );
                 self.save_state(&project);
                 let chat = self.chat.as_ref().expect("just inserted");
                 self.send_to_page(&json!({
@@ -1499,17 +1542,50 @@ impl AgentGui {
             self.ensure_state(&project).touch_meta(&chat);
             chat
         };
-        self.tabs.insert(chat.id.clone());
+        if main {
+            // A tab filled with an existing chat on the first tab (the page
+            // normally uses `open-chat` for that, but keep the main slot right).
+            self.park_main_chat(&project, &chat.id);
+            let id = chat.id.clone();
+            self.ensure_state(&project).touch(&chat);
+            self.chat = Some(chat);
+            self.remember_tab(&project, &id, Some(0), replace, true, old_main.as_deref());
+            self.save_state(&project);
+            let chat = self.chat.as_ref().expect("just inserted");
+            self.send_to_page(&json!({
+                "op": "tab-chat",
+                "tab": tab,
+                "chat": chat,
+            }));
+            return Ok(());
+        }
         // The tab's chat is not the panel's open one; it is kept with the
         // background chats so the pump can write to it between polls. It is
         // moved in first and serialized straight from there, so the reply does
         // not need a second full copy of the transcript (a fresh chat is small,
         // but a tab reopened on a long one is not).
         let id = chat.id.clone();
+        // Opening an existing chat in a tab must keep its list metadata even if
+        // it had fallen off the capped history list; otherwise the tab would be
+        // pruned by the next normalize_tabs.
+        if !wanted.is_empty() {
+            self.ensure_state(&project).touch_meta(&chat);
+        }
+        // The conversation the tab used to show is replaced: release an idle
+        // copy held only for it (it is already in storage), while a running
+        // turn stays in `background` so the pump can finish it.
+        if !replace.is_empty()
+            && replace != id
+            && !self.runs.contains_key(replace)
+            && let Some(mut old) = self.background.remove(replace)
+        {
+            let _ = store::save_chat(&project, &mut old);
+        }
         if !self.runs.contains_key(&id) && settle_idle_chat(&mut chat) {
             let _ = store::save_chat(&project, &mut chat);
         }
         self.background.insert(id.clone(), chat);
+        self.remember_tab(&project, &id, index, replace, false, None);
         self.save_state(&project);
         let chat = self.background.get(&id).expect("just inserted");
         self.send_to_page(&json!({
@@ -1528,15 +1604,33 @@ impl AgentGui {
         if id.is_empty() {
             return;
         }
+        if self.chat.is_none() {
+            let _ = self.ensure_chat(&project);
+        }
         // The panel's first tab holds the main chat; focusing it must not mark
         // that chat as a background tab chat, or later updates would stop
         // recording it as the project's active conversation.
-        let is_main = self.chat.as_ref().is_some_and(|chat| chat.id == id);
-        if !is_main {
-            self.tabs.insert(id.to_owned());
-        }
+        let main_id = self.chat.as_ref().map(|chat| chat.id.clone());
+        let is_main = main_id.as_deref() == Some(id);
         let state = self.ensure_state(&project);
+        if !is_main {
+            // An empty persisted strip must still start with the main chat;
+            // otherwise the focused extra tab would be loaded as the main one
+            // on the next restore.
+            if state.tabs.is_empty()
+                && let Some(main_id) = main_id
+                && main_id != id
+            {
+                state.tabs.push(main_id);
+            }
+            if !state.tabs.iter().any(|tab| tab == id) {
+                state.tabs.push(id.to_owned());
+            }
+        }
         state.active = Some(id.to_owned());
+        let extras: std::collections::BTreeSet<String> =
+            state.tabs.iter().skip(1).cloned().collect();
+        self.tabs = extras;
         self.save_state(&project);
     }
 
@@ -1547,6 +1641,10 @@ impl AgentGui {
         if id.is_empty() {
             return;
         }
+        let Some(project) = self.project.clone() else {
+            self.tabs.remove(id);
+            return;
+        };
         self.tabs.remove(id);
         // A chat held only so a tab's turn could keep writing is no longer
         // needed once the tab is gone. Leaving it in `background` grew that map
@@ -1556,6 +1654,50 @@ impl AgentGui {
         if !self.runs.contains_key(id) {
             self.background.remove(id);
         }
+        let mut next_main = None;
+        {
+            let state = self.ensure_state(&project);
+            state.tabs.retain(|tab| tab != id);
+            if state.active.as_deref() == Some(id) {
+                state.active = state.tabs.first().cloned();
+            }
+            if state.tabs.first().is_some() {
+                next_main = state.tabs.first().cloned();
+            }
+        }
+        // Closing the first tab makes the next tab the panel's first tab: its
+        // chat moves into the main slot so the page's remaining first pane and
+        // the stored state agree. With no next tab the closed chat stays in the
+        // main slot for the `tab-chat` replacement that follows, which moves a
+        // still-running chat into `background` instead of dropping it.
+        if self.chat.as_ref().is_some_and(|chat| chat.id == id)
+            && let Some(next) = next_main
+        {
+            // The closed chat leaves the main slot: a turn still running stays
+            // in `background` so the pump finishes and saves it, while an idle
+            // one is saved first so deltas since the last periodic save are not
+            // lost.
+            if let Some(mut old) = self.chat.take() {
+                if self.runs.contains_key(&old.id) {
+                    self.background.insert(old.id.clone(), old);
+                } else {
+                    let _ = store::save_chat(&project, &mut old);
+                }
+            }
+            if let Some(mut chat) = self.take_chat(&project, &next) {
+                if !self.runs.contains_key(&chat.id) {
+                    settle_idle_chat(&mut chat);
+                }
+                self.chat = Some(chat);
+            }
+        }
+        let extras: std::collections::BTreeSet<String> = self
+            .states
+            .get(&project)
+            .map(|state| state.tabs.iter().skip(1).cloned().collect())
+            .unwrap_or_default();
+        self.tabs = extras;
+        self.save_state(&project);
     }
 
     fn ensure_state(&mut self, project: &str) -> &mut ProjectState {
@@ -1617,9 +1759,25 @@ impl AgentGui {
 
     fn ensure_chat(&mut self, project: &str) -> &mut Chat {
         if self.chat.is_none() {
-            let state = self.ensure_state(project);
-            let id = state.active.clone();
-            self.chat = id.and_then(|id| store::load_chat(project, &id));
+            let (tabs, active) = {
+                let state = self.ensure_state(project);
+                (state.tabs.clone(), state.active.clone())
+            };
+            // The first persisted tab is the panel's first tab. A project
+            // saved before tabs were persisted only has `active`; load that
+            // as the single tab instead.
+            let mut candidates = tabs;
+            if let Some(active) = active
+                && !candidates.contains(&active)
+            {
+                candidates.push(active);
+            }
+            for id in candidates {
+                if let Some(chat) = store::load_chat(project, &id) {
+                    self.chat = Some(chat);
+                    break;
+                }
+            }
             // A chat read back from storage has no live turn unless this
             // instance is still pumping it: a streaming reply and a subagent
             // row left "running" by a reclaimed plugin are settled here, before
@@ -1635,14 +1793,18 @@ impl AgentGui {
             }
         }
         if self.chat.is_none() {
+            let default_permission = store::default_permission();
             let state = self.ensure_state(project);
             let mut chat = Chat::new(
                 new_id("chat"),
                 &state.agent.clone(),
-                &state.permission.clone(),
+                &default_permission,
             );
             let _ = store::save_chat(project, &mut chat);
-            self.ensure_state(project).touch(&chat);
+            let state = self.ensure_state(project);
+            state.permission = default_permission;
+            state.touch(&chat);
+            state.tabs = vec![chat.id.clone()];
             self.chat = Some(chat);
         }
         // A chat saved before an agent was selected adopts the project's
@@ -1655,7 +1817,104 @@ impl AgentGui {
             chat.agent = state_agent;
             let _ = store::save_chat(project, chat);
         }
+        self.normalize_tabs(project);
         self.chat.as_mut().expect("chat just created")
+    }
+
+    /// Keeps the persisted tab order and the in-memory extra-tab set aligned
+    /// with the chat the panel's first tab shows. Tabs whose chat was deleted
+    /// or can no longer be found are dropped, and a project saved before tabs
+    /// were persisted starts with just its open chat.
+    fn normalize_tabs(&mut self, project: &str) {
+        let Some(main_id) = self.chat.as_ref().map(|chat| chat.id.clone()) else {
+            return;
+        };
+        let mut tabs = vec![main_id.clone()];
+        let mut changed = false;
+        {
+            let state = self.ensure_state(project);
+            let known: std::collections::HashSet<String> =
+                state.chats.iter().map(|chat| chat.id.clone()).collect();
+            // A tab's chat may be missing from the capped history list while
+            // still existing in storage; recover it instead of silently dropping
+            // the tab (and later letting a send in that pane overwrite main).
+            // Checking existence uses the storage key list, so known tabs do
+            // not deserialize their whole transcript on every snapshot; only a
+            // tab whose metadata fell off needs its record read back.
+            let mut recovered = Vec::new();
+            for id in state.tabs.iter() {
+                if id != &main_id && !tabs.contains(id) && store::chat_exists(project, id) {
+                    if known.contains(id) {
+                        tabs.push(id.clone());
+                    } else if let Some(chat) = store::load_chat(project, id) {
+                        recovered.push(chat);
+                        tabs.push(id.clone());
+                    }
+                }
+            }
+            for chat in &recovered {
+                state.touch_meta(chat);
+                changed = true;
+            }
+            if tabs != state.tabs {
+                state.tabs = tabs.clone();
+                changed = true;
+            }
+        }
+        self.tabs = tabs.iter().skip(1).cloned().collect();
+        if changed {
+            self.save_state(project);
+        }
+    }
+
+    /// Updates the persisted tab strip after a tab was filled or replaced:
+    /// `chat_id` lands at `index` (clamped), the tab it replaces and the chat
+    /// it used to show leave the strip, and a main-tab change always sits at
+    /// slot 0. The in-memory extra-tab set follows the stored order.
+    fn remember_tab(
+        &mut self,
+        project: &str,
+        chat_id: &str,
+        index: Option<usize>,
+        replace: &str,
+        main: bool,
+        old_main: Option<&str>,
+    ) {
+        let main_id = self.chat.as_ref().map(|chat| chat.id.clone());
+        let state = self.ensure_state(project);
+        // An extra tab must never take slot 0: the first persisted tab is the
+        // panel's main chat on restore.
+        if !main && state.tabs.is_empty()
+            && let Some(main_id) = main_id
+            && main_id != chat_id
+        {
+            state.tabs.push(main_id);
+        }
+        state.tabs.retain(|id| {
+            if id == chat_id {
+                return false;
+            }
+            if !replace.is_empty() && id == replace {
+                return false;
+            }
+            if main && old_main.is_some_and(|old| id == old) {
+                return false;
+            }
+            true
+        });
+        let mut at = if main {
+            0
+        } else {
+            index.unwrap_or(state.tabs.len())
+        };
+        if at > state.tabs.len() {
+            at = state.tabs.len();
+        }
+        if !main && at == 0 && !state.tabs.is_empty() {
+            at = 1;
+        }
+        state.tabs.insert(at, chat_id.to_owned());
+        self.tabs = state.tabs.iter().skip(1).cloned().collect();
     }
 
     fn save_state(&mut self, project: &str) {
@@ -1677,6 +1936,10 @@ impl AgentGui {
         };
         self.ensure_detection();
         self.ensure_default_agent(&project);
+        // Load (or create) the open chat and normalize the tab strip first, so
+        // the snapshot's `tabs` never carries a chat that was deleted or cannot
+        // be found.
+        let _ = self.ensure_chat(&project);
         let mut payload = store::state_json(&project, self.ensure_state(&project));
         let object = payload.as_object_mut().expect("state is an object");
         object.insert("op".into(), json!("snapshot"));
@@ -1685,14 +1948,19 @@ impl AgentGui {
         // a second full transcript (up to 300 messages) per send.
         let chat = self.ensure_chat(&project);
         object.insert("chat".into(), serde_json::to_value(&*chat).unwrap_or(Value::Null));
-        self.ensure_detection();
         object.insert("agents".into(), self.agents_json());
         object.insert("detecting".into(), json!(self.probe_busy()));
         object.insert("locale".into(), json!(detect_locale()));
         object.insert("providerList".into(), store::providers_json());
-        // The panel's global toggles (not per project): the page shows them on
-        // the About section and mirrors them back with `set-notify`.
+        // The panel's global preferences (not per project): the page shows
+        // them on the General section and mirrors them back with `set-notify`,
+        // `set-default-permission` and `set-work-details`.
         object.insert("notifyOnFinish".into(), json!(store::notify_on_finish()));
+        object.insert(
+            "defaultPermission".into(),
+            json!(store::default_permission()),
+        );
+        object.insert("workDetails".into(), json!(store::work_details()));
         object.insert("commitConfig".into(), store::commit_config_json());
         // The version cache is one storage record; reading it once for both
         // fields keeps a snapshot from parsing the same JSON twice.
@@ -1718,6 +1986,7 @@ impl AgentGui {
         };
         self.ensure_detection();
         self.ensure_default_agent(&project);
+        self.normalize_tabs(&project);
         let mut payload = store::state_json(&project, self.ensure_state(&project));
         let object = payload.as_object_mut().expect("state is an object");
         object.insert("op".into(), json!("snapshot"));
@@ -1725,6 +1994,11 @@ impl AgentGui {
         object.insert("locale".into(), json!(detect_locale()));
         object.insert("providerList".into(), store::providers_json());
         object.insert("notifyOnFinish".into(), json!(store::notify_on_finish()));
+        object.insert(
+            "defaultPermission".into(),
+            json!(store::default_permission()),
+        );
+        object.insert("workDetails".into(), json!(store::work_details()));
         object.insert("commitConfig".into(), store::commit_config_json());
         let (version_cache, version_errors) = store::version_cache_jsons();
         object.insert("versionCache".into(), version_cache);
@@ -2138,7 +2412,7 @@ impl AgentGui {
         } else {
             String::new()
         };
-        let mut user = Message::user(new_id("msg"), text.clone());
+        let mut user = Message::user(new_id("msg"), text);
         if has_attachments {
             user.display_text = Some(original_text.clone());
             user.attachments = materialized
@@ -2157,15 +2431,19 @@ impl AgentGui {
         // is what the *next* turn uses; switching it must not relabel replies
         // that an earlier agent produced, so each message carries its author.
         assistant.agent = agent.id.into();
-        chat.messages.push(user.clone());
-        chat.messages.push(assistant.clone());
+        // Keep the ids (small) and move the messages into the transcript instead
+        // of cloning the user turn's text and attachments.
+        let user_id = user.id.clone();
+        let assistant_id = assistant.id.clone();
+        chat.messages.push(user);
+        chat.messages.push(assistant);
         let state = self.ensure_state(&project);
         state.agent = agent.id.into();
         state.permission = permission.id().into();
         // The transcript is used below for the prompt and the run's ids; a full
         // clone of it here was a second copy of up to 300 messages per send, so
         // the live chat is borrowed until the run takes it.
-        let main_chat = !self.tabs.contains(&chat.id);
+        let main_chat = !self.tabs.contains(&chat.id) && self.chat.is_none();
         self.record_chat(&project, &chat, main_chat);
         self.save_state(&project);
         let _ = store::save_chat(&project, &mut chat);
@@ -2180,7 +2458,7 @@ impl AgentGui {
         let mut resolved = with_chat_instruction(
             agent.id,
             permission,
-            resolve_prompt(&chat, &assistant.id, agent.native_history),
+            resolve_prompt(&chat, &assistant_id, agent.native_history),
         );
         if !attachment_note.is_empty() {
             resolved.push_str("\n\n");
@@ -2224,7 +2502,7 @@ impl AgentGui {
             // The level travels dsh's way (`off` for "off"), resolved the same
             // way `args` would have resolved a flag for another CLI.
             let effort = agents::resolve_thinking(agent, thinking.as_deref());
-            self.write_dsh_turn_patch(&program, model.as_deref(), effort, &assistant.id)
+            self.write_dsh_turn_patch(&program, model.as_deref(), effort, &assistant_id)
         } else {
             None
         };
@@ -2269,8 +2547,10 @@ impl AgentGui {
         };
         let (cmd, mut stdin_prompt) = build(&resolved);
         // The text actually handed to the CLI: the retry swaps in a flattened
-        // copy, and a stdin prompt must carry that same copy.
-        let mut sent = resolved.clone();
+        // copy, and a stdin prompt must carry that same copy. Normally the
+        // resolved prompt is used directly instead of cloning the whole
+        // conversation prompt (which can be hundreds of KB).
+        let mut sent_retry: Option<String> = None;
         let child = match shell::start(platform, &cmd, ctx.project().as_ref()) {
             Ok(child) => child,
             // The host only rejects a `.cmd` argument after `cmd.exe` refused
@@ -2278,9 +2558,10 @@ impl AgentGui {
             // sniff above missed. Flattening the prompt and retrying once
             // keeps a turn alive instead of failing on a technicality.
             Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
-                sent = agents::one_line(&resolved);
-                let (retry_cmd, retry_stdin) = build(&sent);
+                let flattened = agents::one_line(&resolved);
+                let (retry_cmd, retry_stdin) = build(&flattened);
                 stdin_prompt = retry_stdin;
+                sent_retry = Some(flattened);
                 match shell::start(platform, &retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(error) => {
@@ -2288,8 +2569,8 @@ impl AgentGui {
                             agent,
                             &project,
                             chat,
-                            &user.id,
-                            &assistant.id,
+                            &user_id,
+                            &assistant_id,
                             permission,
                             &error,
                         );
@@ -2301,13 +2582,14 @@ impl AgentGui {
                     agent,
                     &project,
                     chat,
-                    &user.id,
-                    &assistant.id,
+                    &user_id,
+                    &assistant_id,
                     permission,
                     &error,
                 );
             }
         };
+        let sent = sent_retry.as_deref().unwrap_or(resolved.as_str());
         if stdin_prompt {
             if stream_input {
                 // Claude Code's stream-json control protocol: initialize, then
@@ -2335,7 +2617,7 @@ impl AgentGui {
                 // A CLI that exits before reading (a bad flag, a missing login)
                 // closes the pipe; that must not abandon the turn before its
                 // output is read. The pump reports the exit and its stderr.
-                let _ = child.write(&sent).and_then(|()| child.close_stdin());
+                let _ = child.write(sent).and_then(|()| child.close_stdin());
             }
         }
         self.runs.insert(
@@ -2343,7 +2625,7 @@ impl AgentGui {
             Run {
                 project: project.clone(),
                 chat_id: chat_id.clone(),
-                message_id: assistant.id.clone(),
+                message_id: assistant_id.clone(),
                 child,
                 dialect: agent.dialect,
                 pending: String::new(),
@@ -2375,7 +2657,9 @@ impl AgentGui {
         // from `chat` when it is the visible one. A turn in one of the panel's
         // extra tabs belongs to that tab: it is kept with the background chats
         // so the panel's first tab keeps its own conversation.
-        if self.tabs.contains(&chat_id) {
+        if self.tabs.contains(&chat_id)
+            || self.chat.as_ref().is_some_and(|open| open.id != chat_id)
+        {
             self.background.insert(chat_id.clone(), chat);
         } else {
             self.chat = Some(chat);
@@ -2383,8 +2667,8 @@ impl AgentGui {
         self.send_to_page(&json!({
             "op": "accepted",
             "chatId": chat_id,
-            "userId": user.id,
-            "messageId": assistant.id,
+            "userId": user_id,
+            "messageId": assistant_id,
             "agent": agent.id,
             "permission": permission.id(),
             // The conversation's current title ("New chat" until the AI title
@@ -2755,10 +3039,10 @@ impl AgentGui {
             done["subagents"] = subagents;
         }
         self.send_to_page(&done);
-        // The host notification is the panel's own preference (Settings › About,
-        // on by default). A disabled preference silences the "finished" nudge
-        // only; an internal poll error (`notify: false`) already suppresses its
-        // own notification and is unaffected.
+        // The host notification is the panel's own preference (Settings ›
+        // General, on by default). A disabled preference silences the "finished"
+        // nudge only; an internal poll error (`notify: false`) already
+        // suppresses its own notification and is unaffected.
         if notify && store::notify_on_finish() {
             let title = match final_status.as_str() {
                 "error" => "Agent failed",
@@ -2939,6 +3223,17 @@ impl AgentGui {
             }
         }
 
+        // Nothing arrived this wake and the child is still running: put the
+        // chat back and return. The code below trims every message, rebuilds
+        // the change payload, migrates the side lists and re-clones the session
+        // id; doing all of that on an empty poll (the common case while a tool
+        // or the model is working) was pure overhead.
+        if events.is_empty() && !ended {
+            self.runs.insert(chat_id.to_owned(), run);
+            self.restore_chat(&project, chat);
+            return;
+        }
+
         let (project, chat_id, message_id) = (
             run.project.clone(),
             run.chat_id.clone(),
@@ -2952,10 +3247,7 @@ impl AgentGui {
         let mut tool_events = Vec::new();
         let mut change_events = Vec::new();
         let mut usage_touched = false;
-        // The chat's task list and subagent list, updated from the events of
-        // this batch and written back to the chat once the message borrow ends.
-        let mut todos = chat.todos.clone();
-        let mut subagents = chat.subagents.clone();
+        let mut subagent_usage_touched = false;
         let mut activity_changed = activity::Changed::default();
         let mut subagent_live_changed = false;
 
@@ -2964,6 +3256,12 @@ impl AgentGui {
             self.restore_chat(&project, chat);
             return;
         };
+        // Move the side lists out instead of cloning them on every poll: a
+        // subagent row carries prompt and result text (up to 4 KB each), so
+        // cloning both lists four times a second wasted memory and copies even
+        // when the chunk held no activity events. They are moved back below.
+        let mut todos = std::mem::take(&mut chat.todos);
+        let mut subagents = std::mem::take(&mut chat.subagents);
         let poll_at = epoch_ms();
         let reply_limit = store::max_message_text();
         for event in events {
@@ -2971,10 +3269,10 @@ impl AgentGui {
                 AgentEvent::Text(text) => {
                     let chunk = append_reply_chunk(message, "text", &text, reply_limit);
                     if !chunk.is_empty() {
-                        delta_events.push(json!({ "kind": "text", "text": chunk.clone() }));
                         run.note_output(poll_at);
                         run.text_since_tool +=
                             chunk.chars().filter(|c| !c.is_whitespace()).count();
+                        delta_events.push(json!({ "kind": "text", "text": chunk }));
                     }
                 }
                 // A whole assistant block repeats the deltas already appended
@@ -2989,10 +3287,10 @@ impl AgentGui {
                             let chunk =
                                 append_reply_chunk(message, "text", &rest.0, reply_limit);
                             if !chunk.is_empty() {
-                                delta_events.push(json!({ "kind": "text", "text": chunk.clone() }));
                                 run.note_output(poll_at);
                                 run.text_since_tool +=
                                     chunk.chars().filter(|c| !c.is_whitespace()).count();
+                                delta_events.push(json!({ "kind": "text", "text": chunk }));
                             }
                         }
                         run.text_covered = rest.1;
@@ -3085,8 +3383,8 @@ impl AgentGui {
                         let key = change_key(&message_id, &change.path);
                         let had_prior_change = self.change_content.contains_key(&key)
                             || message.changes.iter().any(|c| c.path == change.path);
-                        let content = capture_change_content_from(
-                            observed_text.clone(),
+                        let content = capture_change_content_ref(
+                            observed_text.as_deref(),
                             &hints,
                             &change.status,
                         );
@@ -3117,22 +3415,20 @@ impl AgentGui {
                                     }
                                 }
                             }
-                            self.change_content.insert(key.clone(), merged.clone());
                             flags = change_flags(Some(&merged));
                             // The text is stored beside the chat, not in it:
                             // the transcript goes to the page on every snapshot,
                             // and a reloaded chat still needs its before/after
                             // to compare and revert (the ledger does not survive
                             // a rebuild).
-                            store::save_change_text(
+                            store::save_change_text_refs(
                                 &project,
                                 &chat_id,
                                 &key,
-                                &store::ChangeText {
-                                    before: merged.before.clone(),
-                                    after: merged.after.clone(),
-                                },
+                                merged.before.as_deref(),
+                                merged.after.as_deref(),
                             );
+                            self.change_content.insert(key.clone(), merged);
                         }
                         run.change_observations.insert(
                             id.clone(),
@@ -3218,12 +3514,13 @@ impl AgentGui {
                     // call is handled from the tool record alone.
                     if let Some(obs) = run.change_observations.remove(&id) {
                         let key = change_key(&message_id, &obs.path);
-                        let existing = self.change_content.get(&key).cloned();
                         let after_now = read_project_text(&obs.path);
-                        if let Some(settled) =
-                            settle_change_content(&obs, existing.as_ref(), after_now)
-                        {
-                            self.change_content.insert(key.clone(), settled.clone());
+                        let settled = settle_change_content(
+                            &obs,
+                            self.change_content.get(&key),
+                            after_now,
+                        );
+                        if let Some(settled) = settled {
                             let (can_diff, can_revert) = change_flags(Some(&settled));
                             if let Some(record) =
                                 message.changes.iter_mut().find(|c| c.path == obs.path)
@@ -3231,15 +3528,14 @@ impl AgentGui {
                                 record.can_diff = can_diff;
                                 record.can_revert = can_revert;
                             }
-                            store::save_change_text(
+                            store::save_change_text_refs(
                                 &project,
                                 &chat_id,
                                 &key,
-                                &store::ChangeText {
-                                    before: settled.before.clone(),
-                                    after: settled.after.clone(),
-                                },
+                                settled.before.as_deref(),
+                                settled.after.as_deref(),
                             );
+                            self.change_content.insert(key, settled);
                             change_events.push(json!({
                                 "op": "changes",
                                 "messageId": message_id,
@@ -3250,21 +3546,19 @@ impl AgentGui {
                         && let Some((change, hints)) = change_of_call(&tool.name, &tool.input)
                     {
                         let key = change_key(&message_id, &change.path);
-                        let existing = self.change_content.get(&key).cloned();
-                        let had_prior_change = existing.is_some();
+                        let had_prior_change = self.change_content.contains_key(&key);
                         let after_now = read_project_text(&change.path);
-                        let content = capture_change_content_from(
-                            after_now.or_else(|| hints.content.clone()),
+                        let content = capture_change_content_ref(
+                            after_now.as_deref().or(hints.content.as_deref()),
                             &hints,
                             "modified",
                         );
                         if let Some(content) = content {
                             let merged = merge_change_content(
-                                existing.as_ref(),
+                                self.change_content.get(&key),
                                 had_prior_change,
                                 content,
                             );
-                            self.change_content.insert(key.clone(), merged.clone());
                             let (can_diff, can_revert) = change_flags(Some(&merged));
                             if let Some(record) =
                                 message.changes.iter_mut().find(|c| c.path == change.path)
@@ -3272,15 +3566,14 @@ impl AgentGui {
                                 record.can_diff = can_diff;
                                 record.can_revert = can_revert;
                             }
-                            store::save_change_text(
+                            store::save_change_text_refs(
                                 &project,
                                 &chat_id,
                                 &key,
-                                &store::ChangeText {
-                                    before: merged.before.clone(),
-                                    after: merged.after.clone(),
-                                },
+                                merged.before.as_deref(),
+                                merged.after.as_deref(),
                             );
+                            self.change_content.insert(key, merged);
                             change_events.push(json!({
                                 "op": "changes",
                                 "messageId": message_id,
@@ -3352,8 +3645,13 @@ impl AgentGui {
                     if let Some(tokens) = tokens {
                         let row_id = subagent_live_row_id(&subagents, &id)
                             .or_else(|| subagent_live_row_id(&subagents, &agent_id));
-                        if let Some(row_id) = row_id {
-                            run.subagent_live.entry(row_id).or_default().report_tokens(tokens);
+                        if let Some(row_id) = row_id
+                            && run
+                                .subagent_live
+                                .entry(row_id)
+                                .or_default()
+                                .report_tokens(tokens)
+                        {
                             subagent_live_changed = true;
                         }
                     }
@@ -3365,10 +3663,13 @@ impl AgentGui {
                         subagent_live_changed = true;
                     }
                 }
-                AgentEvent::SubagentUsage { id, usage } => {
+                AgentEvent::SubagentUsage { id, message_id, usage } => {
                     if let Some(row_id) = subagent_live_row_id(&subagents, &id) {
-                        run.subagent_live.entry(row_id).or_default().note_usage(usage);
-                        subagent_live_changed = true;
+                        let live = run.subagent_live.entry(row_id).or_default();
+                        if live.note_usage(&message_id, usage) {
+                            subagent_live_changed = true;
+                            subagent_usage_touched = true;
+                        }
                     }
                 }
                 AgentEvent::SubagentPause { id } => {
@@ -3491,11 +3792,24 @@ impl AgentGui {
             run.close_output();
         }
         message.trim();
+        // Subagents belong to the same turn: fold the provider-reported tokens
+        // of every subagent's finished model calls into the turn's usage so the
+        // panel's session totals and breakdown include them. Only spend fields
+        // are added; the main conversation's context occupancy stays its own.
+        let subagent_usage = {
+            let mut total = parsers::Usage::default();
+            for live in run.subagent_live.values() {
+                add_usage_spend(&mut total, &live.provider_usage());
+            }
+            total
+        };
+        let has_subagent_usage = usage_has_spend(&subagent_usage);
         // The turn's usage travels with the message so a reopened chat shows
         // it. The elapsed clock keeps ticking until the process exits.
-        if !run.usage.is_empty() || usage_touched {
+        if !run.usage.is_empty() || usage_touched || has_subagent_usage {
             let now_ms = epoch_ms();
             let mut usage = run.usage;
+            merge_subagent_usage(&mut usage, &subagent_usage);
             usage.elapsed_ms = now_ms.saturating_sub(run.started_at);
             usage.decode_ms = run.decode_ms_now(now_ms);
             usage.ttft_ms = run.ttft_ms;
@@ -3508,7 +3822,8 @@ impl AgentGui {
         // clock on every delta batch made the page read stale output tokens
         // against the new stretch's time, so the live speed collapsed to a
         // handful of tokens per second during thinking after a tool call.
-        let report_usage = usage_touched || ended || error.is_some();
+        let report_usage =
+            usage_touched || subagent_usage_touched || ended || error.is_some();
         let usage_json = report_usage
             .then(|| message.usage.map(|usage| json!(usage)))
             .flatten();
@@ -3527,13 +3842,10 @@ impl AgentGui {
                 subagent_live_changed |= live.apply(row);
             }
         }
-        if activity_changed.todos {
-            chat.todos = todos;
-        }
+        // Put the side lists back (moved out above) before saving or sending.
+        chat.todos = todos;
+        chat.subagents = subagents;
         let subagents_updated = activity_changed.subagents || subagent_live_changed;
-        if subagents_updated {
-            chat.subagents = subagents;
-        }
         chat.updated = now();
         if let Some(id) = &session {
             chat.native_session = Some(id.clone());
@@ -3584,11 +3896,11 @@ impl AgentGui {
             if !tool_events.is_empty() {
                 payload["tools"] = json!(tool_events);
             }
-            if let Some(changes) = &changes_json {
-                payload["changes"] = changes.clone();
+            if let Some(changes) = changes_json {
+                payload["changes"] = changes;
             }
-            if let Some(usage) = &usage_json {
-                payload["usage"] = usage.clone();
+            if let Some(usage) = usage_json {
+                payload["usage"] = usage;
             }
             if activity_changed.todos {
                 payload["todos"] = json!(&chat.todos);
@@ -3623,13 +3935,15 @@ impl AgentGui {
         // Re-opening the chat already on screen is a no-op: reloading it from
         // storage would replace the live transcript (and lose unsaved deltas).
         if self.chat.as_ref().is_some_and(|open| open.id == id) {
-            self.tabs.remove(id);
+            let old_main = self.chat.as_ref().map(|chat| chat.id.clone());
+            self.remember_tab(&project, id, Some(0), "", true, old_main.as_deref());
             let state = self.ensure_state(&project);
             state.active = Some(id.to_owned());
             self.save_state(&project);
             self.snapshot(json!({}));
             return Ok(());
         }
+        let old_main = self.chat.as_ref().map(|chat| chat.id.clone());
         // Switching chats never stops a turn. The visible chat goes back to
         // `background` when its turn still runs, and the requested one comes
         // from there or from storage, so several conversations can be visited
@@ -3663,7 +3977,7 @@ impl AgentGui {
             let _ = store::save_chat(&project, &mut chat);
         }
         self.chat = Some(chat);
-        self.tabs.remove(id);
+        self.remember_tab(&project, id, Some(0), "", true, old_main.as_deref());
         let state = self.ensure_state(&project);
         state.active = Some(id.to_owned());
         self.save_state(&project);
@@ -3675,13 +3989,15 @@ impl AgentGui {
         let Some(project) = self.project.clone() else {
             return;
         };
+        let old_main = self.chat.as_ref().map(|chat| chat.id.clone());
         let state = self.ensure_state(&project);
         let mut chat = Chat::new(
             new_id("chat"),
             &state.agent.clone(),
-            &state.permission.clone(),
+            &store::default_permission(),
         );
         let _ = store::save_chat(&project, &mut chat);
+        let chat_id = chat.id.clone();
         self.ensure_state(&project).touch(&chat);
         // The chat being left stays reachable when its turn still runs; an
         // idle one is already in storage and must not pile up in memory.
@@ -3691,6 +4007,7 @@ impl AgentGui {
             }
         }
         self.chat = Some(chat);
+        self.remember_tab(&project, &chat_id, Some(0), "", true, old_main.as_deref());
         self.save_state(&project);
         self.snapshot(json!({}));
     }
@@ -3730,8 +4047,14 @@ impl AgentGui {
         if deleted == 0 {
             return;
         }
+        let main_deleted = self
+            .chat
+            .as_ref()
+            .is_some_and(|open| ids.iter().any(|id| id == &open.id));
         let state = self.ensure_state(&project);
         state.chats.retain(|c| !ids.iter().any(|id| id == &c.id));
+        // Deleted chats leave the tab strip too.
+        state.tabs.retain(|tab| !ids.iter().any(|id| id == tab));
         // The open chat may be one of the removed ones; fall back to the newest
         // remaining chat, or to a fresh one when the list empties.
         let active_gone = state
@@ -3742,12 +4065,24 @@ impl AgentGui {
             state.active = state.chats.first().map(|c| c.id.clone());
         }
         self.save_state(&project);
-        if self
-            .chat
-            .as_ref()
-            .is_some_and(|open| ids.iter().any(|id| id == &open.id))
-        {
+        if main_deleted {
             self.chat = None;
+            // Other tabs still open keep their panes; the first tab starts a
+            // fresh conversation rather than stealing a chat another tab shows.
+            if self.states.get(&project).is_some_and(|state| !state.tabs.is_empty()) {
+                let state = self.ensure_state(&project);
+                let mut chat = Chat::new(
+                    new_id("chat"),
+                    &state.agent.clone(),
+                    &store::default_permission(),
+                );
+                let _ = store::save_chat(&project, &mut chat);
+                let id = chat.id.clone();
+                let state = self.ensure_state(&project);
+                state.touch(&chat);
+                state.tabs.insert(0, id);
+                self.chat = Some(chat);
+            }
         }
         self.ensure_chat(&project);
         self.snapshot(json!({}));
@@ -4241,11 +4576,15 @@ impl AgentGui {
         let chat_id = chat.id.clone();
         let title = chat.title.clone();
         let _ = store::save_chat(project, &mut chat);
-        let main_chat = !self.tabs.contains(&chat_id);
+        let main_chat = !self.tabs.contains(&chat_id) && self.chat.is_none();
         self.record_chat(project, &chat, main_chat);
-        if self.project.as_deref() == Some(project) && self.tabs.contains(&chat_id) {
+        let active = self.project.as_deref() == Some(project);
+        if active
+            && (self.tabs.contains(&chat_id)
+                || self.chat.as_ref().is_some_and(|open| open.id != chat_id))
+        {
             self.background.insert(chat_id.clone(), chat);
-        } else {
+        } else if active {
             self.chat = Some(chat);
         }
         self.save_state(project);
@@ -5373,13 +5712,14 @@ impl AgentGui {
             (cmd, stdin_prompt)
         };
         let (cmd, mut stdin_prompt) = build(&prompt);
-        let mut sent = prompt.clone();
+        let mut sent_retry: Option<String> = None;
         let child = match shell::start(platform, &cmd, ctx.project().as_ref()) {
             Ok(child) => child,
             Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
-                sent = agents::one_line(&prompt);
-                let (retry_cmd, retry_stdin) = build(&sent);
+                let flattened = agents::one_line(&prompt);
+                let (retry_cmd, retry_stdin) = build(&flattened);
                 stdin_prompt = retry_stdin;
+                sent_retry = Some(flattened);
                 match shell::start(platform, &retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(error) => {
@@ -5401,7 +5741,8 @@ impl AgentGui {
                 return Ok(());
             }
         };
-        if stdin_prompt && let Err(error) = child.write(&sent).and_then(|()| child.close_stdin()) {
+        let sent = sent_retry.as_deref().unwrap_or(prompt.as_str());
+        if stdin_prompt && let Err(error) = child.write(sent).and_then(|()| child.close_stdin()) {
             let _ = child.kill();
             host::notify(
                 NotificationLevel::Error,
@@ -5663,13 +6004,14 @@ impl AgentGui {
             (cmd, stdin_prompt)
         };
         let (cmd, mut stdin_prompt) = build(&prompt);
-        let mut sent = prompt.clone();
+        let mut sent_retry: Option<String> = None;
         let child = match shell::start(platform, &cmd, ctx.project().as_ref()) {
             Ok(child) => child,
             Err(error) if !flatten && agents::batch_argument_rejection(&error) => {
-                sent = agents::one_line(&prompt);
-                let (retry_cmd, retry_stdin) = build(&sent);
+                let flattened = agents::one_line(&prompt);
+                let (retry_cmd, retry_stdin) = build(&flattened);
                 stdin_prompt = retry_stdin;
+                sent_retry = Some(flattened);
                 match shell::start(platform, &retry_cmd, ctx.project().as_ref()) {
                     Ok(child) => child,
                     Err(_) => return false,
@@ -5678,7 +6020,8 @@ impl AgentGui {
             Err(_) => return false,
         };
         if stdin_prompt {
-            let _ = child.write(&sent).and_then(|()| child.close_stdin());
+            let sent = sent_retry.as_deref().unwrap_or(prompt.as_str());
+            let _ = child.write(sent).and_then(|()| child.close_stdin());
         }
         self.title_cli = Some(TitleCliRun {
             cli: CliRun {
@@ -6554,30 +6897,44 @@ impl AgentGui {
                             // Only a version-listing step is parsed later; build
                             // output is streamed and dropped instead of kept.
                             let keep = job.kind == "versions" || job.resolving;
-                            while let Some(index) = job.pending.find('\n') {
-                                let line: String = job.pending.drain(..=index).collect();
-                                let line = line.trim().to_owned();
-                                if !line.is_empty() {
-                                    if keep {
-                                        job.lines.push(line.clone());
-                                    }
-                                    // npm's "your .npmrc allow-scripts setting is
-                                    // ignored" notice is about the flag the panel
-                                    // deliberately passes; it is not output the
-                                    // user should read, and never a failure.
-                                    if !install::is_benign_warning(&line) {
-                                        fresh.push(line);
-                                    }
+                            // Split the batch once: draining one line at a time
+                            // shifted the rest of the buffer per line, making a
+                            // chunk holding many lines quadratic.
+                            let complete = match job.pending.rfind('\n') {
+                                Some(index) => index + 1,
+                                None => 0,
+                            };
+                            let rest = job.pending.split_off(complete);
+                            let buffer = std::mem::replace(&mut job.pending, rest);
+                            for line in buffer.split_inclusive('\n') {
+                                let line = line.trim();
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if keep {
+                                    job.lines.push(line.to_owned());
+                                }
+                                // npm's "your .npmrc allow-scripts setting is
+                                // ignored" notice is about the flag the panel
+                                // deliberately passes; it is not output the
+                                // user should read, and never a failure.
+                                if !install::is_benign_warning(line) {
+                                    fresh.push(line.to_owned());
                                 }
                             }
                         }
                         if !chunk.stderr.is_empty() {
                             job.pending_err.push_str(&chunk.stderr);
-                            while let Some(index) = job.pending_err.find('\n') {
-                                let line: String = job.pending_err.drain(..=index).collect();
-                                let line = line.trim().to_owned();
-                                if !line.is_empty() && !install::is_benign_warning(&line) {
-                                    fresh.push(line);
+                            let complete = match job.pending_err.rfind('\n') {
+                                Some(index) => index + 1,
+                                None => 0,
+                            };
+                            let rest = job.pending_err.split_off(complete);
+                            let buffer = std::mem::replace(&mut job.pending_err, rest);
+                            for line in buffer.split_inclusive('\n') {
+                                let line = line.trim();
+                                if !line.is_empty() && !install::is_benign_warning(line) {
+                                    fresh.push(line.to_owned());
                                 }
                             }
                         }
@@ -7275,6 +7632,27 @@ impl AgentGui {
                 self.snapshot(json!({}));
                 Ok(())
             }
+            // Settings › General session preferences: the default permission
+            // for new conversations and the work-details display level.
+            "set-default-permission" => {
+                let permission = msg
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Err(error) = store::set_default_permission(permission) {
+                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+                }
+                self.snapshot(json!({}));
+                Ok(())
+            }
+            "set-work-details" => {
+                let mode = msg.get("mode").and_then(Value::as_str).unwrap_or_default();
+                if let Err(error) = store::set_work_details(mode) {
+                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+                }
+                self.snapshot(json!({}));
+                Ok(())
+            }
             // The Settings › Commit form: the agent/provider/model and extra
             // instructions used by Generate Commit Message.
             "set-commit-config" => {
@@ -7300,9 +7678,10 @@ impl AgentGui {
                 Ok(())
             }
             // One-click configuration transfer (Settings › Import & Export):
-            // every API provider and its models, plus the commit-message
-            // settings. Export goes back to the page as JSON text, which the
-            // page copies/downloads; import replaces those two configurations.
+            // every API provider and its models, the commit-message settings
+            // and the General settings. Export goes back to the page as JSON
+            // text, which the page copies/downloads; import replaces those
+            // configurations.
             "export-config" => self.ensure_project(ctx).map(|_| {
                 let text = serde_json::to_string_pretty(&store::export_config_json())
                     .unwrap_or_else(|_| "{}".into());
@@ -7342,6 +7721,7 @@ impl AgentGui {
                             "providers": result.providers,
                             "models": result.models,
                             "commit": result.commit,
+                            "general": result.general,
                             "networkHosts": host_names,
                         }));
                         if !new_hosts.is_empty() {
@@ -8504,18 +8884,16 @@ fn edit_produces(text: &str, hints: &EditHints) -> Option<String> {
 /// the new string swapped back for the old — only when the new string occurs
 /// exactly once. For a whole-file `write`, the "before" could not be read, so
 /// it is left `None`; the whole new text is the "after".
-fn capture_change_content_from(
-    current: Option<String>,
+fn capture_change_content_ref(
+    current: Option<&str>,
     hints: &EditHints,
     status: &str,
 ) -> Option<ChangeContent> {
-    let after = current.clone().or_else(|| hints.content.clone());
+    let after = current.map(str::to_owned).or_else(|| hints.content.clone());
     let before = if status == "added" {
         None
     } else {
-        current
-            .as_deref()
-            .and_then(|current| reconstruct_before(current, hints))
+        current.and_then(|current| reconstruct_before(current, hints))
     };
     if before.is_none() && after.is_none() {
         return None;
@@ -8524,8 +8902,17 @@ fn capture_change_content_from(
 }
 
 #[cfg(test)]
+fn capture_change_content_from(
+    current: Option<String>,
+    hints: &EditHints,
+    status: &str,
+) -> Option<ChangeContent> {
+    capture_change_content_ref(current.as_deref(), hints, status)
+}
+
+#[cfg(test)]
 fn capture_change_content(path: &str, hints: &EditHints, status: &str) -> Option<ChangeContent> {
-    capture_change_content_from(read_project_text(path), hints, status)
+    capture_change_content_ref(read_project_text(path).as_deref(), hints, status)
 }
 
 /// Combines a new capture with an existing ledger entry. An earlier edit in
@@ -10072,6 +10459,37 @@ fn settle_idle_chat(chat: &mut Chat) -> bool {
 /// prompt as the context made a five-step turn report five prompts (20M tokens
 /// for a 128K window) — so the per-step level wins, and the aggregate only
 /// supplies the context for a turn that never reported per step.
+/// Adds a token record's spend fields to a running total, ignoring the
+/// request-level context/window fields.
+fn add_usage_spend(total: &mut parsers::Usage, usage: &parsers::Usage) {
+    total.input = total.input.saturating_add(usage.input);
+    total.output = total.output.saturating_add(usage.output);
+    total.cache_read = total.cache_read.saturating_add(usage.cache_read);
+    total.cache_write = total.cache_write.saturating_add(usage.cache_write);
+    total.reasoning = total.reasoning.saturating_add(usage.reasoning);
+    total.prompt = total.prompt.saturating_add(usage.prompt);
+}
+
+fn usage_has_spend(usage: &parsers::Usage) -> bool {
+    usage.input > 0
+        || usage.output > 0
+        || usage.cache_read > 0
+        || usage.cache_write > 0
+        || usage.reasoning > 0
+        || usage.prompt > 0
+}
+
+/// Folds subagent token spend into the outer turn's usage. Context occupancy
+/// and timing remain the main conversation's own.
+fn merge_subagent_usage(totals: &mut store::TurnUsage, subagent: &parsers::Usage) {
+    totals.input = totals.input.saturating_add(subagent.input);
+    totals.output = totals.output.saturating_add(subagent.output);
+    totals.cache_read = totals.cache_read.saturating_add(subagent.cache_read);
+    totals.cache_write = totals.cache_write.saturating_add(subagent.cache_write);
+    totals.reasoning = totals.reasoning.saturating_add(subagent.reasoning);
+    totals.prompt = totals.prompt.saturating_add(subagent.prompt);
+}
+
 fn accumulate_usage(
     totals: &mut store::TurnUsage,
     window: &mut Option<u64>,
@@ -10427,6 +10845,59 @@ mod tests {
         assert_eq!(totals.context_window, Some(200_000));
         assert_eq!(totals.input, 30_000, "spend totals are preserved");
         assert_eq!(totals.output, 800);
+    }
+
+    #[test]
+    fn subagent_tokens_fold_into_the_turns_usage_without_changing_context() {
+        use parsers::Usage;
+        let mut live = activity::SubagentLive::default();
+        let first = Usage {
+            input: 10,
+            output: 5,
+            cache_read: 100,
+            cache_write: 10,
+            reasoning: 2,
+            prompt: 120,
+            context: 120,
+            ..Usage::default()
+        };
+        live.note_usage("msg_1", first);
+        // The same API response repeated per content block counts once.
+        live.note_usage("msg_1", first);
+        live.note_usage(
+            "msg_2",
+            Usage {
+                input: 4,
+                output: 3,
+                prompt: 4,
+                ..Usage::default()
+            },
+        );
+        let subagent = live.provider_usage();
+
+        let mut totals = store::TurnUsage::default();
+        let mut window = Some(200_000);
+        accumulate_usage(
+            &mut totals,
+            &mut window,
+            Usage {
+                input: 1_000,
+                output: 50,
+                prompt: 1_000,
+                context: 1_000,
+                context_window: Some(200_000),
+                ..Usage::default()
+            },
+        );
+        merge_subagent_usage(&mut totals, &subagent);
+        assert_eq!(totals.input, 1_014);
+        assert_eq!(totals.output, 58);
+        assert_eq!(totals.cache_read, 100);
+        assert_eq!(totals.cache_write, 10);
+        assert_eq!(totals.reasoning, 2);
+        assert_eq!(totals.prompt, 1_124, "the pill's prompt side includes subagents");
+        assert_eq!(totals.context, 1_000, "the main context stays its own");
+        assert_eq!(totals.context_window, Some(200_000));
     }
 
     #[test]
@@ -10984,6 +11455,240 @@ mod tests {
         );
     }
 
+    /// The open tab strip and the focused tab survive a plugin restart (an
+    /// idle reclaim or a reinstall that keeps storage): the first persisted
+    /// tab is restored as the panel's main chat, every extra tab is listed in
+    /// order, and `active` still names the tab that was on screen.
+    #[test]
+    fn open_tabs_and_their_focus_survive_a_plugin_restart() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+                .expect("the view accepts its own messages")
+        };
+        let last_snapshot = || -> Value {
+            mock.view_messages()
+                .iter()
+                .rev()
+                .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+                .filter(|value: &Value| value["op"] == json!("snapshot"))
+                .expect("a snapshot")
+        };
+        let mut gui = AgentGui::default();
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-1","id":"","index":1}"#);
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-2","id":"","index":2}"#);
+        let tabs = gui.states.get("/project").expect("project state").tabs.clone();
+        assert_eq!(tabs.len(), 3, "the main tab and two extra tabs: {tabs:?}");
+        assert_eq!(tabs[0], main_chat);
+        let (first, second) = (tabs[1].clone(), tabs[2].clone());
+        drive(&mut gui, &format!(r#"{{"op":"tab-focus","id":"{second}"}}"#));
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let snapshot = last_snapshot();
+        assert_eq!(snapshot["tabs"], json!([main_chat, first, second]));
+        assert_eq!(snapshot["active"], json!(second));
+        drop(gui);
+
+        // A fresh instance has no in-memory tabs; storage brings the strip back.
+        let mut restored = AgentGui::default();
+        drive(&mut restored, r#"{"op":"ready"}"#);
+        let snapshot = last_snapshot();
+        assert_eq!(snapshot["tabs"], json!([main_chat, first, second]));
+        assert_eq!(snapshot["chat"]["id"], json!(main_chat), "the first tab is the main chat");
+        assert_eq!(snapshot["active"], json!(second), "the focused tab is still active");
+
+        // The page rebuilds the extra panes by asking for each chat in order;
+        // asking again must keep each tab in its original slot.
+        drive(&mut restored, &format!(r#"{{"op":"tab-chat","tab":"tab-1","id":"{first}","index":1}}"#));
+        drive(&mut restored, &format!(r#"{{"op":"tab-chat","tab":"tab-2","id":"{second}","index":2}}"#));
+        let state = restored.states.get("/project").expect("project state");
+        assert_eq!(state.tabs, vec![main_chat, first.clone(), second.clone()]);
+        assert!(restored.tabs.contains(&first) && restored.tabs.contains(&second));
+        assert!(restored.background.contains_key(&first));
+        assert!(restored.background.contains_key(&second));
+    }
+
+    #[test]
+    fn an_empty_tab_strip_still_starts_with_the_main_chat() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+                .expect("the view accepts its own messages")
+        };
+        let mut gui = AgentGui::default();
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+
+        // Simulate a legacy/fresh state with no persisted strip yet.
+        gui.ensure_state("/project").tabs.clear();
+        drive(
+            &mut gui,
+            r#"{"op":"tab-chat","tab":"tab-1","id":"","index":1}"#,
+        );
+        let state = gui.ensure_state("/project");
+        assert_eq!(state.tabs[0], main_chat, "the main chat keeps slot 0");
+        assert_eq!(state.tabs.len(), 2);
+        let extra = state.tabs[1].clone();
+        assert!(gui.tabs.contains(&extra));
+
+        // Focusing a tab on an empty strip must also seed the main chat first.
+        gui.ensure_state("/project").tabs.clear();
+        drive(&mut gui, &format!(r#"{{"op":"tab-focus","id":"{extra}"}}"#));
+        let (tabs, active) = {
+            let state = gui.ensure_state("/project");
+            (state.tabs.clone(), state.active.clone())
+        };
+        assert_eq!(tabs, vec![main_chat, extra.clone()]);
+        assert!(gui.tabs.contains(&extra));
+        assert_eq!(active.as_deref(), Some(extra.as_str()));
+    }
+
+    #[test]
+    fn a_fresh_main_tab_without_replace_parks_the_previous_main() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+                .expect("the view accepts its own messages")
+        };
+        let mut gui = AgentGui::default();
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let old_main = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"send","text":"long task","agent":"opencode","chatId":"{old_main}"}}"#),
+        );
+        assert!(gui.runs.contains_key(&old_main));
+
+        // The page sends a fresh main chat with no `replace` (its active chat
+        // id was empty): the running old main must stay in background instead
+        // of being dropped from memory.
+        drive(
+            &mut gui,
+            r#"{"op":"tab-chat","tab":"tab-0","id":"","replace":"","main":true,"agent":"opencode","permission":"ask"}"#,
+        );
+        let new_main = gui.chat.as_ref().expect("new main chat").id.clone();
+        assert_ne!(new_main, old_main);
+        assert!(gui.background.contains_key(&old_main), "the old main task is parked");
+        assert_eq!(
+            gui.states.get("/project").and_then(|state| state.tabs.first().cloned()),
+            Some(new_main.clone()),
+            "the new chat takes the main slot"
+        );
+    }
+
+    #[test]
+    fn a_failed_background_launch_leaves_the_main_chat_alone() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .expect("ready");
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        let mut other = Chat::new("other-chat".into(), "opencode", "ask");
+        other.messages.push(Message::assistant("msg-1".into()));
+        gui.fail_turn(
+            agents::spec("opencode").expect("opencode"),
+            "/project",
+            other,
+            "user-1",
+            "msg-1",
+            Permission::Ask,
+            &Error::Failed("cannot start".into()),
+        )
+        .expect("failure is reported");
+        assert_eq!(
+            gui.chat.as_ref().map(|chat| chat.id.as_str()),
+            Some(main_chat.as_str()),
+            "the failed background chat must not replace the main chat"
+        );
+        assert!(gui.background.contains_key("other-chat"));
+        assert_eq!(
+            gui.states.get("/project").and_then(|state| state.active.as_deref()),
+            Some(main_chat.as_str()),
+            "the main chat stays active"
+        );
+    }
+
+    #[test]
+    fn normalize_tabs_drops_a_tab_whose_chat_record_is_gone() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        Views::handle(
+            &mut gui,
+            VIEW,
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &mock.invocation(),
+        )
+        .expect("ready");
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        {
+            let state = gui.ensure_state("/project");
+            state.chats.push(store::ChatMeta {
+                id: "gone-chat".into(),
+                title: "gone".into(),
+                agent: "opencode".into(),
+                updated: 1,
+                messages: 1,
+            });
+            state.tabs.push("gone-chat".into());
+        }
+        gui.normalize_tabs("/project");
+        let state = gui.ensure_state("/project");
+        assert_eq!(state.tabs, vec![main_chat]);
+        assert!(!gui.tabs.contains("gone-chat"));
+    }
+
+    #[test]
+    fn a_finished_main_turn_keeps_a_focused_extra_tab_active() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+                .expect("the view accepts its own messages")
+        };
+        let mut gui = AgentGui::default();
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-1","id":""}"#);
+        let extra = gui.ensure_state("/project").tabs[1].clone();
+        drive(&mut gui, &format!(r#"{{"op":"tab-focus","id":"{extra}"}}"#));
+
+        // The main chat's turn finishes while the user is on the extra tab.
+        let main = gui.chat.as_ref().expect("main chat").clone();
+        gui.record_chat("/project", &main, true);
+        let state = gui.ensure_state("/project");
+        assert_eq!(
+            state.active.as_deref(),
+            Some(extra.as_str()),
+            "finishing the main turn must not steal focus from another tab"
+        );
+        assert_eq!(state.tabs[0], main_chat);
+    }
+
     #[test]
     fn closing_a_tab_forgets_a_chat_held_only_for_it() {
         use openidea_plugin::mock::MockHost;
@@ -11005,6 +11710,157 @@ mod tests {
         // the instance: one transcript per tab ever opened.
         assert!(gui.tabs.is_empty(), "the tab membership is gone");
         assert!(!gui.background.contains_key(&chat), "its idle chat is released too");
+    }
+
+    #[test]
+    fn closing_the_first_tab_keeps_its_running_chat_in_background() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let main_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-1","id":"","index":1}"#);
+        let extra = gui.tabs.iter().next().cloned().expect("a tab chat id");
+        drive(
+            &mut gui,
+            &format!(r#"{{"op":"send","text":"long task","agent":"opencode","chatId":"{main_chat}"}}"#),
+        );
+        assert!(gui.runs.contains_key(&main_chat), "the main task is running");
+
+        drive(&mut gui, &format!(r#"{{"op":"tab-close","id":"{main_chat}"}}"#));
+        assert_eq!(
+            gui.chat.as_ref().map(|chat| chat.id.clone()),
+            Some(extra.clone()),
+            "the next tab moves into the main slot"
+        );
+        assert!(gui.runs.contains_key(&main_chat), "the closed tab's turn keeps running");
+        assert!(
+            gui.background.contains_key(&main_chat),
+            "the running chat is kept so the pump can finish and save it"
+        );
+        assert_eq!(
+            gui.states.get("/project").expect("project state").tabs,
+            vec![extra],
+            "only the remaining tab stays in the strip"
+        );
+    }
+
+    #[test]
+    fn replacing_an_extra_tab_releases_its_idle_chat() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-1","id":"","index":1}"#);
+        let old = gui.tabs.iter().next().cloned().expect("a tab chat id");
+        assert!(gui.background.contains_key(&old), "the tab's idle chat is held");
+
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"tab-chat","tab":"tab-1","id":"","replace":"{old}","index":1}}"#
+            ),
+        );
+        let new = gui.tabs.iter().next().cloned().expect("the replacement chat id");
+        assert_ne!(new, old);
+        assert!(
+            !gui.background.contains_key(&old),
+            "the replaced idle chat is released instead of lingering"
+        );
+        assert!(gui.background.contains_key(&new), "the new tab chat is held");
+    }
+
+    #[test]
+    fn snapshot_recovers_a_tab_whose_metadata_fell_off_the_history_list() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(&mut gui, r#"{"op":"tab-chat","tab":"tab-1","id":"","index":1}"#);
+        let extra = gui.tabs.iter().next().cloned().expect("a tab chat id");
+        // Simulate the capped history list having dropped the open tab's entry.
+        gui.states
+            .get_mut("/project")
+            .expect("project state")
+            .chats
+            .retain(|chat| chat.id != extra);
+
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let snapshot = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("snapshot"))
+            .expect("a snapshot");
+        assert!(
+            snapshot["tabs"].as_array().unwrap().iter().any(|id| id == &json!(extra)),
+            "the open tab is still listed: {}",
+            snapshot["tabs"]
+        );
+        let state = gui.states.get("/project").expect("project state");
+        assert!(
+            state.chats.iter().any(|chat| chat.id == extra),
+            "its metadata is recovered from storage"
+        );
+        assert!(gui.tabs.contains(&extra), "the in-memory tab set keeps it");
+    }
+
+    #[test]
+    fn upsert_meta_keeps_chats_open_in_tabs_past_the_cap() {
+        let mut state = store::ProjectState::default();
+        state.tabs = vec!["main".into(), "tab".into()];
+        let mut tab_chat = store::Chat::new("tab".into(), "opencode", "ask");
+        tab_chat.updated = 1;
+        state.touch_meta(&tab_chat);
+        for index in 0..45 {
+            let mut chat = store::Chat::new(format!("chat-{index}"), "opencode", "ask");
+            chat.updated = 100 + index as u64;
+            state.touch_meta(&chat);
+        }
+        assert!(state.chats.iter().any(|chat| chat.id == "tab"), "the open tab's entry survives the cap");
+        assert!(state.chats.len() >= 40, "the history cap still applies");
+    }
+
+    #[test]
+    fn ensure_chat_fallback_uses_the_general_default_permission() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        store::set_default_permission("full").expect("write the preference");
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let old_chat = gui.chat.as_ref().expect("the panel opens a chat").id.clone();
+        // The project still remembers an older last-used permission.
+        gui.states.get_mut("/project").expect("project state").permission = "ask".into();
+        drive(&mut gui, &format!(r#"{{"op":"delete-chat","id":"{old_chat}"}}"#));
+        let fresh = gui.chat.as_ref().expect("a replacement chat is created");
+        assert_eq!(fresh.permission, "full", "the fallback chat follows the General default");
+        assert_eq!(
+            gui.states.get("/project").expect("project state").permission,
+            "full",
+            "the project records the default the new chat uses"
+        );
     }
 
     /// Resetting the first tab while its turn runs must not lose the original
@@ -12809,6 +13665,66 @@ mod provider_tests {
         store::set_notify_on_finish(true).expect("write the preference");
         assert!(store::notify_on_finish());
         drop(mock);
+    }
+
+    #[test]
+    fn general_preferences_default_and_round_trip() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        // Before the panel preference is set, the plugin setting still seeds
+        // the permission default.
+        mock.set_setting("permissionMode", r#""ask""#);
+        assert_eq!(store::default_permission(), "ask");
+        // The General choice wins and is validated.
+        store::set_default_permission("full").expect("write the preference");
+        assert_eq!(store::default_permission(), "full");
+        assert!(store::set_default_permission("bogus").is_err());
+        assert_eq!(store::default_permission(), "full");
+        // Work details default to the original detailed rendering; Standard
+        // round-trips and unknown values are refused.
+        assert_eq!(store::work_details(), "detailed");
+        store::set_work_details("standard").expect("write the preference");
+        assert_eq!(store::work_details(), "standard");
+        assert!(store::set_work_details("bogus").is_err());
+        assert_eq!(store::work_details(), "standard");
+        // A fresh project starts on the General default permission.
+        let state = store::load_state("/project");
+        assert_eq!(state.permission, "full");
+        drop(mock);
+    }
+
+    #[test]
+    fn general_preferences_round_trip_through_snapshots_and_ops() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        let last_snapshot = || {
+            mock.view_messages()
+                .iter()
+                .rev()
+                .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+                .filter(|value: &Value| value["op"] == json!("snapshot"))
+                .expect("a snapshot")
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let snapshot = last_snapshot();
+        assert_eq!(snapshot["defaultPermission"], json!("workspace-write"));
+        assert_eq!(snapshot["workDetails"], json!("detailed"));
+
+        drive(&mut gui, r#"{"op":"set-default-permission","permission":"ask"}"#);
+        assert_eq!(last_snapshot()["defaultPermission"], json!("ask"));
+        drive(&mut gui, r#"{"op":"set-work-details","mode":"standard"}"#);
+        assert_eq!(last_snapshot()["workDetails"], json!("standard"));
+
+        // An invalid value is refused; the stored preference stays as it was.
+        drive(&mut gui, r#"{"op":"set-work-details","mode":"bogus"}"#);
+        assert_eq!(store::work_details(), "standard");
+        assert_eq!(last_snapshot()["workDetails"], json!("standard"));
     }
 
     #[test]

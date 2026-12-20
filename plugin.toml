@@ -1,10 +1,10 @@
 id = "sillage-sun.agent-gui"
 name = "Agent GUI"
-version = "0.2.2"
+version = "0.3.0"
 description = """A GUI version for terminal coding agents — Claude Code CLI, CodeBuddy CLI, Codex CLI, DeepSeek Harness (`dsh`), OpenCode, Pi CLI and ZCode — inside OpenIDEA: pick an installed agent CLI, type a task, and chat with streamed replies, tool calls, permission modes, resumable per-project sessions and `@file` references. It also manages agent installs and versions, API providers and models, and generates commit messages. ZCode runs the community `zcode-app-cli` package, not the official build."""
 authors = ["Agent GUI contributors"]
 license = "MIT"
-change-notes = """0.2.2 — Adds a modal dialog flow for API host permissions (including selecting hosts added by a configuration import), parallel agent version probing, clearer Restricted Mode guidance, more reliable npm install/update/uninstall handling (asynchronous npm prefix resolution and post-install verification), and assorted UI and localization fixes."""
+change-notes = """0.3.0 — Adds Settings › General (default session permission, work-details display level, task-end notifications and a shortcut to the plugin permissions page), includes General settings in configuration import/export, persists open conversation tabs across restarts, folds subagent token usage into turn totals with duplicate-response deduplication, measures turn duration to completion, and improves streaming/Markdown and tool-card performance."""
 categories = ["ai", "tools"]
 icon = "icons/plugin.svg"
 engines.openidea = "^1.21"

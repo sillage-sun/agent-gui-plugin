@@ -114,9 +114,11 @@ pub enum Event {
         text: String,
     },
     /// Token counts of one model call of a running subagent (Claude Code's
-    /// parented `assistant` message).
+    /// parented `assistant` message). `message_id` identifies the API response
+    /// so repeated records for the same response are counted once.
     SubagentUsage {
         id: String,
+        message_id: String,
         usage: Usage,
     },
     /// A running subagent's model step ended or is waiting on a tool, so its
@@ -154,7 +156,14 @@ pub enum Event {
 /// stderr as if a human were watching a TTY (painting "not logged in" red)
 /// would otherwise leave `\x1b[31m…\x1b[0m` inside a panel message.
 pub fn parse_line(dialect: Dialect, line: &str) -> Vec<Event> {
-    let line = strip_ansi(line);
+    // Most lines carry no terminal escape; avoid allocating a copy for them.
+    let stripped;
+    let line = if line.contains('\u{1b}') {
+        stripped = strip_ansi(line);
+        stripped.as_str()
+    } else {
+        line
+    };
     let line = line.trim();
     if line.is_empty() {
         return Vec::new();
@@ -818,8 +827,14 @@ fn parse_claude(v: &Value) -> Vec<Event> {
                     .and_then(|message| message.get("usage"))
                     .and_then(|usage| read_usage(usage, false))
                 {
+                    let message_id = message
+                        .and_then(|message| s(message, "id"))
+                        .or_else(|| s(v, "requestId"))
+                        .or_else(|| s(v, "request_id"))
+                        .unwrap_or_default();
                     events.push(Event::SubagentUsage {
                         id: parent.to_owned(),
+                        message_id,
                         usage,
                     });
                 }
@@ -2445,13 +2460,14 @@ mod tests {
         );
         let child_assistant = parse_line(
             Dialect::Claude,
-            r#"{"type":"assistant","parent_tool_use_id":"task_1","message":{"content":[{"type":"text","text":"child done"},{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"task_1","message":{"id":"msg_sub_1","content":[{"type":"text","text":"child done"},{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":7,"output_tokens":3}}}"#,
         );
         assert_eq!(
             child_assistant,
             vec![
                 Event::SubagentUsage {
                     id: "task_1".into(),
+                    message_id: "msg_sub_1".into(),
                     usage: Usage {
                         input: 7,
                         output: 3,

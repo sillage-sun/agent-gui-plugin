@@ -17,6 +17,7 @@
     --focus-ring: var(--openidea-focus-ring, var(--accent));
     --font-ui: var(--openidea-font-ui, system-ui, -apple-system, "Segoe UI", sans-serif);
     --font-size: var(--openidea-font-size, 13px);
+    --radius-control: 4px;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
@@ -50,7 +51,7 @@
     max-height: 220px;
     overflow: auto;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius-control);
   }
   .host-list li + li { border-top: 1px solid var(--border); }
   .host-item {
@@ -79,7 +80,7 @@
     height: 30px;
     padding: 0 14px;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius-control);
     background: transparent;
     color: var(--fg);
     font: inherit;

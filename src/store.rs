@@ -1037,6 +1037,11 @@ pub struct ProjectState {
     /// The thinking effort last chosen (low / medium / high).
     #[serde(default)]
     pub thinking: Option<String>,
+    /// The panel's open conversation tabs in strip order, as chat ids. The
+    /// first entry is the panel's own first tab; the rest are the extra tabs.
+    /// Empty for a project saved before tabs were persisted.
+    #[serde(default)]
+    pub tabs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1063,6 +1068,7 @@ impl Default for ProjectState {
             providers: std::collections::BTreeMap::new(),
             api_formats: std::collections::BTreeMap::new(),
             thinking: None,
+            tabs: Vec::new(),
         }
     }
 }
@@ -1096,10 +1102,19 @@ impl ProjectState {
             None => self.chats.push(meta),
         }
         // Sort after replacing, so a chat that just received a turn moves to
-        // the top and the cap always drops the genuinely oldest entry.
+        // the top and the cap always drops the genuinely oldest entry. A chat
+        // still open in a tab is kept even past the cap: dropping its metadata
+        // would make the tab look deleted on the next restore.
         self.chats.sort_by(|a, b| b.updated.cmp(&a.updated));
         if self.chats.len() > MAX_CHATS_PER_PROJECT {
-            self.chats.truncate(MAX_CHATS_PER_PROJECT);
+            let tabs = &self.tabs;
+            let mut kept = Vec::with_capacity(self.chats.len());
+            for (index, meta) in self.chats.drain(..).enumerate() {
+                if index < MAX_CHATS_PER_PROJECT || tabs.iter().any(|tab| tab == &meta.id) {
+                    kept.push(meta);
+                }
+            }
+            self.chats = kept;
         }
     }
 }
@@ -1136,6 +1151,16 @@ fn chat_key(project: &str, chat: &str) -> String {
     format!("agent-gui/chat/{project}/{chat}")
 }
 
+/// Permission modes the General preference accepts, least to most access.
+pub const PERMISSION_MODES: [&str; 4] = ["chat", "ask", "workspace-write", "full"];
+
+/// Work-details display modes the General preference accepts.
+pub const WORK_DETAILS_MODES: [&str; 2] = ["standard", "detailed"];
+
+/// The original rendering level, kept as the default unless the user picks
+/// Standard in Settings › General.
+pub const DEFAULT_WORK_DETAILS: &str = "detailed";
+
 fn default_permission_from_setting() -> String {
     match crate::host::setting_string("permissionMode")
         .as_deref()
@@ -1158,7 +1183,7 @@ pub fn load_state(project: &str) -> ProjectState {
         Some(state) => state,
         None => {
             let mut state = ProjectState::default();
-            state.permission = default_permission_from_setting();
+            state.permission = default_permission();
             state
         }
     }
@@ -1177,6 +1202,18 @@ pub fn load_chat(project: &str, chat: &str) -> Option<Chat> {
         .ok()
         .flatten()
         .and_then(|json| serde_json::from_str(&json).ok())
+}
+
+/// Whether a chat record exists in storage, checked from the host's key list
+/// without reading and deserializing the transcript itself.
+pub fn chat_exists(project: &str, chat: &str) -> bool {
+    if !valid_storage_id(chat) {
+        return false;
+    }
+    let key = chat_key(project, chat);
+    crate::host::storage::keys(&key)
+        .ok()
+        .is_some_and(|keys| keys.iter().any(|stored| stored == &key))
 }
 
 pub fn save_chat(project: &str, chat: &mut Chat) -> Result<(), crate::Error> {
@@ -1255,19 +1292,37 @@ fn change_text_key(project: &str, chat: &str, key: &(String, String)) -> String 
 
 /// Adds or replaces one change's text. A side over the cap is dropped, and the
 /// entry removed when nothing is left to store.
+#[allow(dead_code)]
 pub fn save_change_text(project: &str, chat: &str, key: &(String, String), text: &ChangeText) {
+    save_change_text_refs(project, chat, key, text.before.as_deref(), text.after.as_deref());
+}
+
+/// Borrowed form of [`save_change_text`]: callers holding the live ledger entry
+/// avoid cloning both sides (up to 64 KB each) just to pass them in.
+pub fn save_change_text_refs(
+    project: &str,
+    chat: &str,
+    key: &(String, String),
+    before: Option<&str>,
+    after: Option<&str>,
+) {
     if !valid_storage_id(chat) || !valid_storage_id(&key.0) {
         return;
     }
-    let fits = |side: &Option<String>| {
-        side.as_ref().filter(|text| text.len() <= MAX_CHANGE_TEXT).cloned()
-    };
-    let entry = ChangeText { before: fits(&text.before), after: fits(&text.after) };
+    fn fits(side: Option<&str>) -> Option<&str> {
+        side.filter(|text| text.len() <= MAX_CHANGE_TEXT)
+    }
+    let before = fits(before);
+    let after = fits(after);
     let storage_key = change_text_key(project, chat, key);
-    if entry.before.is_none() && entry.after.is_none() {
+    if before.is_none() && after.is_none() {
         let _ = crate::host::storage::delete(&storage_key);
         return;
     }
+    let entry = ChangeText {
+        before: before.map(str::to_owned),
+        after: after.map(str::to_owned),
+    };
     if let Ok(json) = serde_json::to_string(&entry) {
         let _ = crate::host::storage::set(&storage_key, &json);
     }
@@ -1307,12 +1362,44 @@ pub fn state_json(project: &str, state: &ProjectState) -> serde_json::Value {
         "providers": state.providers,
         "apiFormats": state.api_formats,
         "chats": state.chats,
+        // The open tabs in strip order, so a reopened panel (or a reinstalled
+        // plugin instance) rebuilds every tab instead of only the first one.
+        "tabs": state.tabs,
     })
 }
 
 /// Trims each text/thinking stretch so the concatenated segments never exceed
 /// the message's own cap, mirroring `truncate` on `text` and `thinking`.
+///
+/// The common case — a message that already fits — returns without draining
+/// and rebuilding the segment vector. `Message::trim` runs on every pump tick
+/// and every chat save, so that scan used to reallocate every settled
+/// message's segments several times a second.
 fn trim_segments(segments: &mut Vec<Segment>, max: usize) {
+    let mut totals = [0usize; 2];
+    let mut needs_trim = false;
+    for segment in segments.iter() {
+        let slot = match segment.kind.as_str() {
+            "text" => 0,
+            "thinking" => 1,
+            _ => continue,
+        };
+        // An empty text/thinking segment is dropped by the sweep below.
+        if segment.text.is_empty() {
+            needs_trim = true;
+            break;
+        }
+        match totals[slot].checked_add(segment.text.len()) {
+            Some(total) if total <= max => totals[slot] = total,
+            _ => {
+                needs_trim = true;
+                break;
+            }
+        }
+    }
+    if !needs_trim {
+        return;
+    }
     let mut used = [0usize; 2];
     let mut kept = Vec::with_capacity(segments.len());
     for mut segment in segments.drain(..) {
@@ -1821,8 +1908,10 @@ mod tests {
             "Write in Chinese".into(),
         )
         .unwrap();
-        // A non-default global toggle must survive an import untouched.
+        // Non-default General preferences travel in the export too.
         set_notify_on_finish(false).unwrap();
+        set_default_permission("ask").unwrap();
+        set_work_details("standard").unwrap();
 
         let exported = export_config_json();
         assert_eq!(exported["format"], CONFIG_FORMAT);
@@ -1830,14 +1919,20 @@ mod tests {
         assert_eq!(exported["providers"][0]["apiKey"], "sk-secret");
         assert_eq!(exported["providers"][0]["models"][0]["thinking"][0], "low");
         assert_eq!(exported["commitConfig"]["prompt"], "Write in Chinese");
+        assert_eq!(exported["generalConfig"]["notifyOnFinish"], false);
+        assert_eq!(exported["generalConfig"]["defaultPermission"], "ask");
+        assert_eq!(exported["generalConfig"]["workDetails"], "standard");
 
         // Wipe and import the exported text: every field comes back.
         save_providers(&[]).unwrap();
         set_commit_config(String::new(), String::new(), String::new(), String::new()).unwrap();
+        set_notify_on_finish(true).unwrap();
+        set_default_permission("full").unwrap();
+        set_work_details("detailed").unwrap();
         let result = import_config_text(&exported.to_string()).unwrap();
         assert_eq!(
             result,
-            ImportResult { providers: 1, models: 1, commit: true }
+            ImportResult { providers: 1, models: 1, commit: true, general: true }
         );
         let providers = load_providers();
         assert_eq!(providers.len(), 1);
@@ -1860,7 +1955,9 @@ mod tests {
         assert_eq!(settings.commit_provider, "p1");
         assert_eq!(settings.commit_model, "claude-x");
         assert_eq!(settings.commit_prompt, "Write in Chinese");
-        assert!(!settings.notify_on_finish, "an unrelated preference is kept");
+        assert!(!settings.notify_on_finish);
+        assert_eq!(settings.default_permission.as_deref(), Some("ask"));
+        assert_eq!(settings.work_details, "standard");
     }
 
     #[test]
@@ -1883,8 +1980,31 @@ mod tests {
         assert!(import_config_value(&json!({ "format": "other", "providers": [] })).is_err());
         assert!(import_config_value(&json!({ "providers": "nope" })).is_err());
         assert!(import_config_value(&json!({ "commitConfig": 5 })).is_err());
+        assert!(import_config_value(&json!({ "generalConfig": 5 })).is_err());
+        assert!(import_config_value(&json!({
+            "generalConfig": { "notifyOnFinish": "yes" }
+        }))
+        .is_err());
+        assert!(import_config_value(&json!({
+            "generalConfig": { "defaultPermission": "bogus" }
+        }))
+        .is_err());
+        assert!(import_config_value(&json!({
+            "generalConfig": { "workDetails": "bogus" }
+        }))
+        .is_err());
+        // A bad General section rejects the whole document before providers change.
+        assert!(import_config_value(&json!({
+            "providers": [],
+            "generalConfig": { "workDetails": "bogus" }
+        }))
+        .is_err());
         assert_eq!(load_providers().len(), 1);
         assert_eq!(load_providers()[0].id, "keep");
+
+        // An export from before General settings existed leaves them untouched.
+        set_default_permission("chat").unwrap();
+        set_work_details("standard").unwrap();
 
         // A valid document with two providers sharing an id: the second gets a
         // fresh id, unknown formats fall back, old string models still load.
@@ -1896,7 +2016,10 @@ mod tests {
             "commitConfig": { "agent": " codex ", "provider": "a", "model": "m2", "prompt": "Keep spacing" }
         }"#;
         let result = import_config_text(text).unwrap();
-        assert_eq!(result, ImportResult { providers: 2, models: 2, commit: true });
+        assert_eq!(
+            result,
+            ImportResult { providers: 2, models: 2, commit: true, general: false }
+        );
         let providers = load_providers();
         assert_eq!(providers.len(), 2);
         assert_eq!(providers[0].id, "a");
@@ -1910,6 +2033,26 @@ mod tests {
         let settings = load_panel_settings();
         assert_eq!(settings.commit_agent, "codex");
         assert_eq!(settings.commit_prompt, "Keep spacing");
+        assert_eq!(settings.default_permission.as_deref(), Some("chat"));
+        assert_eq!(settings.work_details, "standard");
+
+        // A General-only document applies the General settings on its own.
+        let general_only = json!({
+            "generalConfig": {
+                "notifyOnFinish": false,
+                "defaultPermission": "full",
+                "workDetails": "detailed"
+            }
+        });
+        let result = import_config_value(&general_only).unwrap();
+        assert_eq!(
+            result,
+            ImportResult { providers: 0, models: 0, commit: false, general: true }
+        );
+        let settings = load_panel_settings();
+        assert!(!settings.notify_on_finish);
+        assert_eq!(settings.default_permission.as_deref(), Some("full"));
+        assert_eq!(settings.work_details, "detailed");
     }
 }
 
@@ -1954,6 +2097,16 @@ pub struct PanelSettings {
     /// Extra instructions appended to the built-in commit-message prompt.
     #[serde(default)]
     pub commit_prompt: String,
+    /// The permission mode new conversations start with, chosen in
+    /// Settings › General. `None` keeps the plugin setting (`permissionMode`)
+    /// as the fallback, so existing installations are unchanged.
+    #[serde(default)]
+    pub default_permission: Option<String>,
+    /// How much detail the transcript shows for work steps: "detailed" keeps
+    /// the panel's original rendering; "standard" folds a running group's
+    /// rows behind its live header.
+    #[serde(default = "default_work_details")]
+    pub work_details: String,
 }
 
 impl Default for PanelSettings {
@@ -1964,6 +2117,8 @@ impl Default for PanelSettings {
             commit_provider: String::new(),
             commit_model: String::new(),
             commit_prompt: String::new(),
+            default_permission: None,
+            work_details: DEFAULT_WORK_DETAILS.to_owned(),
         }
     }
 }
@@ -2028,6 +2183,58 @@ pub fn set_notify_on_finish(enabled: bool) -> Result<(), crate::Error> {
     save_panel_settings(&settings)
 }
 
+fn default_work_details() -> String {
+    DEFAULT_WORK_DETAILS.to_owned()
+}
+
+/// The permission mode new conversations start with: the General preference
+/// when the user picked one, else the plugin's `permissionMode` setting, else
+/// the built-in workspace-write.
+pub fn default_permission() -> String {
+    if let Some(mode) = load_panel_settings().default_permission {
+        let mode = mode.trim();
+        if PERMISSION_MODES.contains(&mode) {
+            return mode.to_owned();
+        }
+    }
+    default_permission_from_setting()
+}
+
+pub fn set_default_permission(permission: &str) -> Result<(), crate::Error> {
+    let permission = permission.trim();
+    if !PERMISSION_MODES.contains(&permission) {
+        return Err(crate::Error::Invalid(format!(
+            "unknown permission mode: {permission}"
+        )));
+    }
+    let mut settings = load_panel_settings();
+    settings.default_permission = Some(permission.to_owned());
+    save_panel_settings(&settings)
+}
+
+/// The work-details level: "detailed" or "standard". An unknown stored value
+/// falls back to the original detailed rendering.
+pub fn work_details() -> String {
+    let mode = load_panel_settings().work_details;
+    if WORK_DETAILS_MODES.contains(&mode.as_str()) {
+        mode
+    } else {
+        DEFAULT_WORK_DETAILS.to_owned()
+    }
+}
+
+pub fn set_work_details(mode: &str) -> Result<(), crate::Error> {
+    let mode = mode.trim();
+    if !WORK_DETAILS_MODES.contains(&mode) {
+        return Err(crate::Error::Invalid(format!(
+            "unknown work details mode: {mode}"
+        )));
+    }
+    let mut settings = load_panel_settings();
+    settings.work_details = mode.to_owned();
+    save_panel_settings(&settings)
+}
+
 /// The commit-message configuration as the page sees it.
 pub fn commit_config_json() -> serde_json::Value {
     let settings = load_panel_settings();
@@ -2070,12 +2277,13 @@ pub struct ImportResult {
     pub providers: usize,
     pub models: usize,
     pub commit: bool,
+    pub general: bool,
 }
 
 /// The portable configuration: every API provider with its complete record
-/// (including the API key and model list) and the commit-message settings.
-/// API keys are included on purpose — an import on another machine would
-/// otherwise restore endpoints that cannot authenticate.
+/// (including the API key and model list), the commit-message settings and
+/// the General settings. API keys are included on purpose — an import on
+/// another machine would otherwise restore endpoints that cannot authenticate.
 pub fn export_config_json() -> Value {
     let providers = load_providers();
     let settings = load_panel_settings();
@@ -2090,13 +2298,20 @@ pub fn export_config_json() -> Value {
             "model": settings.commit_model,
             "prompt": settings.commit_prompt,
         },
+        "generalConfig": {
+            "notifyOnFinish": settings.notify_on_finish,
+            "defaultPermission": default_permission(),
+            "workDetails": work_details(),
+        },
     })
 }
 
-/// Parses an exported configuration and replaces the API/model and
-/// commit-message configuration with it. A file without a `providers` or
-/// `commitConfig` field changes nothing and is an error; when one of them is
-/// present the corresponding configuration is replaced whole.
+/// Parses an exported configuration and replaces the API/model,
+/// commit-message and General configuration with it. A file without a
+/// `providers`, `commitConfig` or `generalConfig` field changes nothing and
+/// is an error; when one of them is present the corresponding configuration
+/// is replaced whole. Older files without `generalConfig` leave the General
+/// preferences untouched.
 pub fn import_config_text(text: &str) -> Result<ImportResult, String> {
     if text.len() > MAX_CONFIG_BYTES {
         return Err("the configuration file is too large".into());
@@ -2127,8 +2342,9 @@ pub fn import_config_value(value: &Value) -> Result<ImportResult, String> {
     }
     let providers_present = object.contains_key("providers");
     let commit_present = object.contains_key("commitConfig");
-    if !providers_present && !commit_present {
-        return Err("the configuration contains no providers or commitConfig".into());
+    let general_present = object.contains_key("generalConfig");
+    if !providers_present && !commit_present && !general_present {
+        return Err("the configuration contains no providers, commitConfig or generalConfig".into());
     }
 
     // Parse and validate everything before writing, so a malformed file
@@ -2157,7 +2373,7 @@ pub fn import_config_value(value: &Value) -> Result<ImportResult, String> {
     } else {
         None
     };
-    let settings = if commit_present {
+    let mut settings = if commit_present {
         match object.get("commitConfig") {
             Some(Value::Null) => None,
             Some(Value::Object(commit)) => {
@@ -2175,6 +2391,45 @@ pub fn import_config_value(value: &Value) -> Result<ImportResult, String> {
     } else {
         None
     };
+    if general_present {
+        match object.get("generalConfig") {
+            Some(Value::Null) => {}
+            Some(Value::Object(general)) => {
+                let settings = settings.get_or_insert_with(load_panel_settings);
+                if let Some(value) = general.get("notifyOnFinish") {
+                    settings.notify_on_finish = value
+                        .as_bool()
+                        .ok_or_else(|| "generalConfig.notifyOnFinish must be a boolean".to_owned())?;
+                }
+                if let Some(value) = general.get("defaultPermission") {
+                    if value.is_null() {
+                        settings.default_permission = None;
+                    } else {
+                        let mode = value
+                            .as_str()
+                            .ok_or_else(|| "generalConfig.defaultPermission must be a string".to_owned())?
+                            .trim();
+                        if !PERMISSION_MODES.contains(&mode) {
+                            return Err(format!("unknown default permission: {mode}"));
+                        }
+                        settings.default_permission = Some(mode.to_owned());
+                    }
+                }
+                if let Some(value) = general.get("workDetails") {
+                    let mode = value
+                        .as_str()
+                        .ok_or_else(|| "generalConfig.workDetails must be a string".to_owned())?
+                        .trim();
+                    if !WORK_DETAILS_MODES.contains(&mode) {
+                        return Err(format!("unknown work details mode: {mode}"));
+                    }
+                    settings.work_details = mode.to_owned();
+                }
+                result.general = true;
+            }
+            _ => return Err("generalConfig must be an object".into()),
+        }
+    }
 
     if let Some(providers) = &providers {
         save_providers(providers).map_err(|e| e.to_string())?;
