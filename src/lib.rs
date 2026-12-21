@@ -2956,6 +2956,13 @@ impl AgentGui {
                 }
                 message.status = final_status.clone();
                 message.error = detail.clone();
+                // Persist the turn's span: the panel measures it live too, but
+                // page-side clocks vanish when the web view reopens, and the
+                // folded "Worked for Ns" control must survive that.
+                if message.started_at == 0 {
+                    message.started_at = run.started_at;
+                }
+                message.finished_at = epoch_ms();
                 // A turn that is over has no call still running. A CLI that
                 // exits mid-call never sends its `tool_result`, and a stopped
                 // turn stops before the result arrives, so those calls would be
@@ -4571,6 +4578,10 @@ impl AgentGui {
         if let Some(assistant) = chat.messages.iter_mut().find(|m| m.id == assistant_id) {
             assistant.status = "error".into();
             assistant.error = message.clone();
+            if assistant.started_at == 0 {
+                assistant.started_at = epoch_ms();
+            }
+            assistant.finished_at = epoch_ms();
         }
         chat.updated = now();
         let chat_id = chat.id.clone();
@@ -10401,6 +10412,9 @@ fn tool_line(group: &mut u32, text_since_tool: &mut usize) -> u32 {
 fn settle_interrupted(message: &mut store::Message, detail: &str) {
     if message.status == "streaming" {
         message.status = "cancelled".into();
+        if message.finished_at == 0 {
+            message.finished_at = epoch_ms();
+        }
     }
     if message.status == "cancelled" && message.error.is_empty() {
         message.error = detail.to_owned();
@@ -12419,6 +12433,10 @@ mod tests {
         });
         assert!(settle_idle_chat(&mut chat));
         assert_eq!(chat.messages[0].status, "cancelled");
+        assert!(
+            chat.messages[0].finished_at > 0,
+            "the interrupted turn keeps a completion stamp for its worked-for label"
+        );
         assert_eq!(chat.subagents[0].status, "completed", "a finished task must not keep a subagent spinning");
         assert_eq!(chat.subagents[1].status, "completed");
         assert!(!settle_idle_chat(&mut chat), "settling twice changes nothing");

@@ -432,6 +432,14 @@ pub struct Message {
     #[serde(default)]
     pub usage: Option<TurnUsage>,
     pub ts: u64,
+    /// Unix time (ms) the turn started. Stored so a reopened chat can still
+    /// report how long the turn worked, instead of relying on page-measured
+    /// timestamps that vanish with the web view.
+    #[serde(default)]
+    pub started_at: u64,
+    /// Unix time (ms) the turn settled (done, error or cancelled).
+    #[serde(default)]
+    pub finished_at: u64,
     /// `streaming`, `done`, `error` or `cancelled`.
     #[serde(default)]
     pub status: String,
@@ -459,6 +467,8 @@ impl Message {
             changes: Vec::new(),
             usage: None,
             ts: now(),
+            started_at: 0,
+            finished_at: 0,
             status: "done".into(),
             error: String::new(),
             agent: String::new(),
@@ -478,6 +488,8 @@ impl Message {
             changes: Vec::new(),
             usage: None,
             ts: now(),
+            started_at: now_ms(),
+            finished_at: 0,
             status: "streaming".into(),
             error: String::new(),
             agent: String::new(),
@@ -1493,6 +1505,13 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1841,6 +1860,27 @@ mod tests {
         .unwrap();
         assert_eq!(tool.group, None);
         assert!(serde_json::to_string(&tool).unwrap().find("group").is_none());
+    }
+
+    #[test]
+    fn turn_timestamps_survive_the_round_trip() {
+        // The panel reads these back as `startedAt` / `finishedAt` to label a
+        // reopened turn "Worked for Ns"; they must not be dropped by storage.
+        let mut message = Message::assistant("a1".into());
+        assert!(message.started_at > 0);
+        message.finished_at = message.started_at + 65_000;
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains("\"startedAt\""), "{json}");
+        assert!(json.contains("\"finishedAt\""), "{json}");
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.started_at, message.started_at);
+        assert_eq!(back.finished_at, message.finished_at);
+        // Records saved before the fields existed still deserialize.
+        let old: Message = serde_json::from_str(
+            r#"{"id":"a","role":"assistant","ts":5,"status":"done"}"#,
+        )
+        .unwrap();
+        assert_eq!((old.started_at, old.finished_at), (0, 0));
     }
 
     #[test]

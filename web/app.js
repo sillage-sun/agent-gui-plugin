@@ -3357,11 +3357,14 @@ function normalizeMessage(message, fallbackAgent = "") {
     // conversation), never to whichever agent is selected now — reading the
     // live selection here is what relabelled every past answer after a switch.
     agent: message.agent || fallbackAgent || "",
-    // The turn clock starts from the stored timestamp on a reload; live turns
-    // carry the page's own `startedAt` (preserved across snapshots below).
-    startedAt: message.status === "streaming" && message.ts ? message.ts * 1000 : 0,
-    // When the turn finished, measured in the page: `startedAt` -> `finishedAt`
-    // is the total working time the folded control reports.
+    // Turn timestamps are persisted by the plugin (ms), so a reopened chat keeps
+    // its "Worked for Ns" duration. A live turn still carries the page's own
+    // clock, which the snapshot merge below preserves. Older records without a
+    // stored start fall back to the message's `ts` while streaming.
+    startedAt: Number(message.startedAt)
+      || (message.status === "streaming" && message.ts ? message.ts * 1000 : 0),
+    // When the turn finished: `startedAt` -> `finishedAt` is the total working
+    // time the folded control reports.
     finishedAt: Number(message.finishedAt) || 0,
     // The reader's open/closed choice for the thinking block, when they made one.
     thinkingOpen: undefined,
@@ -3517,17 +3520,19 @@ function mergeSnapshotMessages(previous, incoming, fallbackAgent = "") {
     }
     if (old.thinkingOpen !== undefined) next.thinkingOpen = old.thinkingOpen;
     if (old.thinkingMs) next.thinkingMs = old.thinkingMs;
-    // The turn's live timestamps are measured in the page, not stored by the
-    // plugin: a snapshot arriving mid-turn must keep them or the working clock
-    // and "Worked for Ns" would reset every snapshot.
-    if (!next.startedAt && old.startedAt) next.startedAt = old.startedAt;
-    else if (old.startedAt && next.status === "streaming") next.startedAt = old.startedAt;
+    // Live timestamps are measured in the page while the turn runs; a snapshot
+    // arriving mid-turn must keep them or the working clock would reset. Once
+    // the page has measured both ends, keep that pair too so the settled
+    // "Worked for Ns" value never shifts under the reader. A snapshot's stored
+    // stamps fill in whenever the page has none of its own.
+    const keepLiveSpan = old.startedAt && (old.finishedAt || next.status === "streaming");
+    if (keepLiveSpan || (!next.startedAt && old.startedAt)) next.startedAt = old.startedAt;
     // The completion stamp survives a snapshot after the turn ends; if the
     // snapshot is the first place the page sees the turn settle (a background
     // tab, or a done that raced the local handler), stamp it now so the whole
     // turn's elapsed time is reported instead of falling back to first text.
     if (old.finishedAt) next.finishedAt = old.finishedAt;
-    else if (old.startedAt && old.status === "streaming" && next.status !== "streaming") {
+    else if (!next.finishedAt && old.startedAt && old.status === "streaming" && next.status !== "streaming") {
       next.finishedAt = Date.now();
     }
     if (old.firstTextAt) next.firstTextAt = old.firstTextAt;
