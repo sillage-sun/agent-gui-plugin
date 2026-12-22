@@ -78,6 +78,18 @@ fn yes() -> bool {
     true
 }
 
+/// Fills the context/output limits a saved or imported model left unset with
+/// the panel's defaults, so every provider model carries a usable window.
+fn model_with_defaults(mut model: ProviderModel) -> ProviderModel {
+    if model.context_window.is_none() {
+        model.context_window = Some(crate::models::DEFAULT_CONTEXT_WINDOW);
+    }
+    if model.max_output.is_none() {
+        model.max_output = Some(crate::models::DEFAULT_MAX_OUTPUT);
+    }
+    model
+}
+
 /// Old providers stored models as plain strings; accept both shapes so a
 /// saved configuration from an earlier version keeps working.
 fn deserialize_models<'de, D>(deserializer: D) -> Result<Vec<ProviderModel>, D::Error>
@@ -96,6 +108,7 @@ where
             serde_json::Value::String(_) => None,
             other => serde_json::from_value::<ProviderModel>(other).ok(),
         })
+        .map(model_with_defaults)
         .filter(|model| !model.name.trim().is_empty())
         .collect())
 }
@@ -646,6 +659,24 @@ pub fn fallback_title(question: &str) -> String {
 
 /// Accepted title cap, in UTF-8 bytes (DeepSeek's `maxTitleBytes`).
 pub const TITLE_MAX_BYTES: usize = 80;
+/// A first message at most this long already reads as a title, so it is used
+/// verbatim instead of asking a model to name the conversation.
+pub const SHORT_TITLE_MAX_CHARS: usize = 20;
+
+/// Whether a first message is short enough to serve as its own title.
+pub fn is_short_title_source(question: &str) -> bool {
+    let clean = clean_title_text(question);
+    !clean.is_empty() && clean.chars().count() <= SHORT_TITLE_MAX_CHARS
+}
+
+/// Uses the cleaned user text itself as the title for a short first message:
+/// no filler stripping, Markdown rewriting or word-count shortening, only
+/// control-character cleanup, whitespace collapsing and the same 80-byte
+/// title ceiling as generated titles.
+pub fn direct_title(question: &str) -> String {
+    let clean = clean_title_text(question);
+    truncate_title_utf8(&clean, TITLE_MAX_BYTES).trim_end().to_owned()
+}
 /// Deterministic fallback caps (DeepSeek's `fallbackMaxWords`/`fallbackMaxBytes`).
 const TITLE_FALLBACK_MAX_WORDS: usize = 5;
 const TITLE_FALLBACK_MAX_BYTES: usize = 40;
@@ -1575,6 +1606,19 @@ mod tests {
     }
 
     #[test]
+    fn short_messages_keep_their_own_text_as_title() {
+        assert!(is_short_title_source("你好"));
+        assert!(is_short_title_source("Fix the login bug"));
+        assert!(!is_short_title_source(
+            "Please explain how the title generator request is scheduled for the first question"
+        ));
+        assert!(!is_short_title_source("   "));
+        // Direct titles keep filler and wording verbatim (only cleanup applies).
+        assert_eq!(direct_title("请帮我修一下"), "请帮我修一下");
+        assert_eq!(direct_title("  help me fix it  "), "help me fix it");
+    }
+
+    #[test]
     fn trimming_keeps_the_newest_messages() {
         let mut chat = Chat::new("c1".into(), "dsh", "ask");
         for i in 0..(MAX_MESSAGES + 10) {
@@ -2069,6 +2113,16 @@ mod tests {
         assert_eq!(providers[0].models[1].name, "m2");
         assert_eq!(providers[0].models[1].thinking, vec!["low".to_owned()]);
         assert_eq!(providers[0].models[1].context_window, Some(131072));
+        assert_eq!(
+            providers[0].models[1].max_output,
+            Some(crate::models::DEFAULT_MAX_OUTPUT),
+            "a missing limit is filled while importing"
+        );
+        assert_eq!(
+            providers[0].models[0].context_window,
+            Some(crate::models::DEFAULT_CONTEXT_WINDOW),
+            "a legacy string model gets the defaults too"
+        );
         assert_ne!(providers[1].id, "a", "duplicate ids are disambiguated");
         let settings = load_panel_settings();
         assert_eq!(settings.commit_agent, "codex");
@@ -2575,6 +2629,7 @@ fn imported_model(item: &Value) -> Option<ProviderModel> {
                 enabled: true,
                 ..ProviderModel::default()
             })
+            .map(model_with_defaults)
         }
         Value::Object(map) => {
             let name = map.get("name").and_then(Value::as_str)?.trim();
@@ -2601,6 +2656,7 @@ fn imported_model(item: &Value) -> Option<ProviderModel> {
                 thinking,
                 enabled: map.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             })
+            .map(model_with_defaults)
         }
         _ => None,
     }

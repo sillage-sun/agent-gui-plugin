@@ -1846,31 +1846,19 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   50% { opacity: 0.25; }
 }
 
-/* Word reveal (markdown.js): newly arrived words fade in on a scheduled
-   `transition-delay`. The text is in the DOM from the first frame — height,
-   copy, selection and search are always whole — and only opacity animates.
-   `transition` + `@starting-style` (not `@keyframes`) is deliberate: the word
-   flips to `settled` 30ms later, and a keyframe rule would be dropped mid-fade
-   when its selector stopped matching, while a running transition completes.
-   The delay is a per-word custom property, so a batch is spread over time
-   without any timer or frame loop (a hidden web view throttles both). */
-.md-u { transition: opacity 160ms ease-out var(--reveal-delay, 0ms); }
-@starting-style { .md-u[data-reveal="new"] { opacity: 0; } }
-/* A list marker is a pseudo-element outside the word spans, so it would show
-   immediately while the item's first words are still hidden. Fade it in with
-   that first word (the delay is set on the `li` by markNewUnits). */
-.bubble .md-li-reveal::marker {
-  animation: md-marker-in 160ms ease-out var(--reveal-delay, 0ms) both;
-}
-@keyframes md-marker-in {
-  from { color: transparent; }
-  to { color: var(--fg-muted); }
+/* Streaming arrival (markdown.js): the text each batch added eases in with a
+   single short fade per text node. There is no scheduled per-word delay, so
+   already-laid-out text can never sit at `opacity: 0` waiting its turn and
+   leave a blank stretch at the bottom of the reply. The span is unwrapped once
+   the animation finishes, keeping the settled DOM plain text. */
+.md-fresh { animation: md-fresh-in 120ms ease-out; }
+@keyframes md-fresh-in {
+  from { opacity: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .caret { animation: none; opacity: 0.85; }
-  .md-u { transition: none; }
-  .bubble .md-li-reveal::marker { animation: none; }
+  .md-fresh { animation: none; }
 }
 
 .msg-foot {
@@ -2271,7 +2259,13 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   color: var(--fg);
   font-size: var(--fs-tiny);
   line-height: 1.45;
+  overflow-wrap: anywhere;
   pointer-events: none;
+}
+/* A tab's full conversation title may be longer than a one-line label; let it
+   wrap across a wider floating card instead of being truncated again. */
+.option-tip.chat-tab-tip {
+  max-width: min(360px, calc(100vw - 16px));
 }
 
 /* The agent picker's menu: a popover above the composer, shared by the

@@ -17,12 +17,15 @@
  * rebuilt per batch. A 40 KB reply therefore costs the same per update as a
  * 4 KB one, and a settled block can never flicker.
  *
- * The tail's newly arrived words fade in by scheduling `transition-delay`,
- * exactly like ZCode's reveal: the text is in the DOM on the first frame — so
- * height, copy, selection, search and screen readers always see the whole
- * reply — and only opacity animates. There is no second growing copy of the
- * text and no rAF/timer loop, because this web view throttles both when it is
- * not the focused window, which is what made the old per-frame reveal stall.
+ * Newly arrived streaming text eases in with one short opacity fade per text
+ * node (`.md-fresh`). There is deliberately no per-word/per-character delay
+ * queue: the old scheduled reveal could hold hundreds of newly laid-out words
+ * at `opacity: 0` for up to ~1.8 s, which left a large blank stretch below the
+ * visible reply while the scroll box already followed the full height, and gave
+ * CJK output a span and a timer per character. The text is in the DOM on the
+ * first frame — so height, copy, selection, search and screen readers always
+ * see the whole reply — and the fade is short enough that it never masks a
+ * batch for more than a few frames.
  */
 
 export const escapeHtml = (text) =>
@@ -990,109 +993,9 @@ function highlightInto(code, source, lang) {
 
 /* --------------------------------------------------------------- the view */
 
-/** Word boundaries: Latin by word, CJK by character (a dictionary segmenter
- * would surface 「拍板」 as one unit, which reads as a jump rather than typing). */
-const UNIT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|\s+|[\p{L}\p{N}_'’-]+|[^\s]/gu;
-const NON_SPACE = /\S/;
-const WORD_CHAR = /[\p{L}\p{N}_'’-]/u;
-const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-
-/** The start of the UNIT_RE token containing `pos`, so a partial scan from
- * `from` never splits a word/emoji and animates half of an already-shown token. */
-function unitBoundary(value, pos) {
-  if (pos <= 0) return 0;
-  if (pos >= value.length) return value.length;
-  // Never land inside a surrogate pair.
-  const previousCode = value.charCodeAt(pos - 1);
-  if (previousCode >= 0xd800 && previousCode <= 0xdbff) return pos - 1;
-  const previous = value[pos - 1];
-  if (/\s/.test(previous)) {
-    let start = pos;
-    while (start > 0 && /\s/.test(value[start - 1])) start -= 1;
-    return start;
-  }
-  if (CJK_CHAR.test(previous)) return pos;
-  if (WORD_CHAR.test(previous)) {
-    let start = pos;
-    while (start > 0 && WORD_CHAR.test(value[start - 1])) start -= 1;
-    return start;
-  }
-  return pos;
-}
-
 /** Only a pure append of a modest batch is a live delta; a restore, a retried
- * attempt or a jump to another message must not play the old text back in. */
+ * attempt or a jump to another message must not fade the old text in again. */
 const REVEAL_MAX_DELTA = 4000;
-/** Beyond this many new units a batch is a dump, not typing: skip the fade
- * rather than queue hundreds of spans. */
-const REVEAL_MAX_UNITS = 1200;
-
-/**
- * A reveal clock, after ZCode's `planRevealSchedule`: each batch is spread
- * evenly until the next one is due. Only `transition-delay` is written;
- * nothing grows and no timer runs.
- *
- * The host polls a child process at its 250 ms timer floor (this plugin polls
- * at 300 ms), so the old 80–250 ms spread finished and then sat still until
- * the next poll — text visibly arrived a small paragraph at a time. The clock
- * now spreads every batch across the measured arrival gap (300 ms by default)
- * at the measured unit rate, so the next batch starts before the previous
- * fade ends and the reply reads as one continuous stream. A long pause (a
- * tool call or a slow model) resets the measurement for the next stretch.
- */
-class RevealClock {
-  constructor() {
-    this.tail = 0;
-    this.rate = 0;
-    this.gap = 0;
-    this.arrival = 0;
-  }
-
-  plan(count) {
-    const units = Math.max(1, count);
-    const now = performance.now();
-    const gap = this.arrival ? now - this.arrival : 0;
-    // A long pause is not typing speed: start a fresh measurement for the
-    // next stretch instead of spreading its first batch over a second.
-    if (gap > 1200) {
-      this.tail = 0;
-      this.rate = 0;
-      this.gap = 0;
-    }
-    if (this.arrival && gap > 0 && gap <= 1200) {
-      const sampleGap = Math.min(600, Math.max(120, gap));
-      const sampleRate = units / sampleGap;
-      this.gap = this.gap ? this.gap * 0.6 + sampleGap * 0.4 : sampleGap;
-      this.rate = this.rate ? this.rate * 0.6 + sampleRate * 0.4 : sampleRate;
-    }
-    if (!this.rate) {
-      // First batch: assume the next one lands one poll interval away.
-      this.gap = 300;
-      this.rate = units / 300;
-    }
-    this.arrival = now;
-
-    // Cover the gap until the next poll (and at least the measured unit rate)
-    // so the fade does not finish early and leave a visible pause.
-    const duration = Math.max(units / this.rate, this.gap * 0.92);
-    let interval = Math.min(55, Math.max(2.5, duration / units));
-    const start = Math.max(now, this.tail);
-    // Bound the backlog if bursts arrive faster than the reveal can spend.
-    const ahead = start - now;
-    if (ahead + units * interval > 1800) {
-      interval = Math.max(2, (1800 - ahead) / units);
-    }
-    this.tail = start + units * interval;
-    return { now, start, interval };
-  }
-
-  reset() {
-    this.tail = 0;
-    this.rate = 0;
-    this.gap = 0;
-    this.arrival = 0;
-  }
-}
 
 /**
  * One reply's Markdown, patched in place.
@@ -1133,7 +1036,6 @@ export class MarkdownView {
     this.tailPlain = 0;
     /** Character offset where the previous tail block starts in `source`. */
     this.tailStart = 0;
-    this.clock = new RevealClock();
     this.caret = null;
   }
 
@@ -1157,7 +1059,6 @@ export class MarkdownView {
       this.hasRefDefs = false;
       this.tailPlain = 0;
       this.tailStart = 0;
-      this.clock.reset();
       this.caret = null;
       return;
     }
@@ -1195,10 +1096,10 @@ export class MarkdownView {
     const blockCount = keepPrefix + parsedBlocks.length;
     const lastIndex = blockCount - 1;
     // A new paragraph/block at the tail has no previous fade offset of its
-    // own; only a continuing tail starts after the units already revealed.
+    // own; only a continuing tail starts after the characters already shown.
     const sameTail = this.blocks.length === blockCount;
     const next = [];
-    const createdSpans = [];
+    const freshNodes = [];
     let cursor = this.el.firstChild;
     let nextTailStart = this.tailStart;
     if (parsedBlocks.length > 0) {
@@ -1259,8 +1160,8 @@ export class MarkdownView {
       if (!reuse) {
         node = renderBlock(block, { defs });
         const from = streaming && isTail && incremental ? (sameTail ? this.tailPlain : 0) : Infinity;
-        const marked = markNewUnits(node, from, this.clock);
-        for (const span of marked.created) createdSpans.push(span);
+        const marked = markFreshText(node, from);
+        for (const span of marked.created) freshNodes.push(span);
         // Only the tail's readable length is needed (for the next batch's fade
         // offset); measuring every settled block serialized its whole DOM.
         const plain = isTail
@@ -1298,15 +1199,13 @@ export class MarkdownView {
     this.hasRefDefs = hasRefDefs;
     this.tailPlain = next.length ? next[next.length - 1].plain : 0;
     this.tailStart = next.length ? nextTailStart : 0;
-    if (!incremental) this.clock.reset();
 
-    // The fade spans are visual scaffolding: once the reveal has played they
-    // are unwrapped, so a settled reply's DOM is plain text again (clean copy,
-    // clean find-in-page, no per-word layers kept alive for the rest of the
-    // conversation). During a stream they must stay, or the next batch could
-    // not tell which words are already on screen.
-    if (!streaming) unwrapRevealSpans(this.el);
-    else scheduleRevealCleanup(createdSpans);
+    // The fade spans are visual scaffolding: once a batch's short fade has
+    // played they unwrap to plain text, so a settled reply holds no extra
+    // elements (clean copy, clean find-in-page). A span still fading stays
+    // until its own timer fires or the turn settles.
+    if (!streaming) unwrapFreshSpans(this.el);
+    else scheduleFreshCleanup(freshNodes);
 
     this.setCaret(caretVisible);
   }
@@ -1382,210 +1281,72 @@ function sameReply(previous, next) {
 }
 
 /**
- * Wraps the words of `node` whose readable offset is at or after `from` in
- * spans that fade in. Everything before them stays a plain text node, so a
- * long block costs nothing to re-render, and `@starting-style` plays the fade
- * only for elements that are newly mounted (an already-revealed word that is
- * re-rendered during the same batch therefore cannot flash twice).
+ * Wraps the fresh suffix of each text node at or after readable offset `from`
+ * in one `.md-fresh` span, so only the text this batch added eases in. Text
+ * before `from` stays plain (already visible), and one span per text node
+ * replaces the old per-word/per-character spans: CJK streaming no longer
+ * creates a DOM element and a delayed transition per character.
  *
- * Inline code chips fade as one element (so their background does not appear
- * alone while the surrounding prose is still hidden); only block code and
- * tables are left out of the word reveal.
+ * Block code (`pre`) and tables are skipped: they grow as whole structural
+ * cells/blocks and should appear at once rather than flash inside.
  */
-function markNewUnits(node, from, clock) {
+function markFreshText(node, from) {
   if (from === Infinity) return { created: [], plain: 0, walked: false };
 
-  /** @type {Array<{text: Text, start: number, value: string, li: Element | null}>} */
-  const texts = [];
-  /** @type {Array<{element: Element, start: number, li: Element | null}>} */
-  const inlineCodes = [];
-  const seenCodes = new Set();
-  const animatedCodes = new Set();
-  /** First readable offset of each list item's own text, so a freshly arrived
-   * item's marker can wait for its first word instead of showing ahead of it. */
-  const firstVisible = new Map();
-  /** Repeated `closest()` walks per text node dominated a long tail; most text
-   * nodes share one parent, so its ancestor flags are cached once. */
-  const parentCache = new Map();
-  const emptyInfo = { skip: false, li: null, inlineCode: null };
-  const infoFor = (parent) => {
-    if (!parent) return emptyInfo;
-    let info = parentCache.get(parent);
-    if (!info) {
-      const skip = parent.closest("pre, .md-table") !== null;
-      info = skip
-        ? { skip: true, li: null, inlineCode: null }
-        : { skip: false, li: parent.closest("li.md-li"), inlineCode: parent.closest("code.md-code") };
-      parentCache.set(parent, info);
-    }
-    return info;
-  };
+  /** @type {Array<{text: Text, value: string, localFrom: number}>} */
+  const targets = [];
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   let offset = 0;
   while (walker.nextNode()) {
     const text = walker.currentNode;
     const value = text.nodeValue || "";
     const nodeEnd = offset + value.length;
-    // `textContent` order is the readable order (this offset accumulates over
-    // every node, skipped or not), so an offset taken from the previous render's
-    // `textContent.length` stays comparable even though block code and table
-    // text is skipped for animation. Text entirely before `from` is already on
-    // screen: no rule needs to scan it again.
-    if (nodeEnd <= from) {
-      offset = nodeEnd;
-      continue;
-    }
-    const info = infoFor(text.parentElement);
-    if (info.skip) {
-      offset = nodeEnd;
-      continue;
-    }
-    const li = info.li;
-    if (li && NON_SPACE.test(value)) {
-      const first = offset + value.search(NON_SPACE);
-      const known = firstVisible.get(li);
-      if (known === undefined || first < known) firstVisible.set(li, first);
-    }
-    const inlineCode = info.inlineCode;
-    if (inlineCode) {
-      if (!seenCodes.has(inlineCode)) {
-        seenCodes.add(inlineCode);
-        // A whole code chip arriving after `from` fades as one element. A chip
-        // already partly revealed (streaming inside an existing span) lets its
-        // new words be wrapped by the normal text path below instead.
-        if (NON_SPACE.test(value) && offset >= from) {
-          inlineCodes.push({ element: inlineCode, start: offset, li });
-          animatedCodes.add(inlineCode);
-          offset = nodeEnd;
-          continue;
-        }
-      } else if (animatedCodes.has(inlineCode)) {
-        offset = nodeEnd;
-        continue;
+    // `textContent` order is readable order; offsets include skipped code and
+    // table text so the previous render's `textContent.length` stays
+    // comparable across a rebuild of the same block.
+    if (nodeEnd > from) {
+      const skip = text.parentElement?.closest("pre, .md-table") !== null;
+      const localFrom = Math.max(0, from - offset);
+      if (!skip && localFrom < value.length && /\S/.test(value.slice(localFrom))) {
+        targets.push({ text, value, localFrom });
       }
     }
-    if (NON_SPACE.test(value) && nodeEnd > from) texts.push({ text, start: offset, value, li });
     offset = nodeEnd;
   }
   const plain = offset;
+  if (!targets.length) return { created: [], plain, walked: true };
 
-  const units = [];
-  for (const code of inlineCodes) units.push({ code, at: code.start, li: code.li });
-  for (const { text, start, value, li } of texts) {
-    // Only tokenize from the boundary at or before this batch's start; a 40 KB
-    // paragraph with 20 new characters no longer runs the word regex over the
-    // whole settled prefix on every delta.
-    const localFrom = Math.max(0, from - start);
-    if (localFrom >= value.length) continue;
-    const sliceStart = localFrom <= 0 ? 0 : unitBoundary(value, localFrom);
-    const slice = sliceStart === 0 ? value : value.slice(sliceStart);
-    for (const match of slice.matchAll(UNIT_RE)) {
-      if (!NON_SPACE.test(match[0])) continue;
-      const index = sliceStart + match.index;
-      const at = start + index;
-      if (at < from) continue;
-      units.push({ text, index, value: match[0], at, li });
-    }
-  }
-  if (!units.length || units.length > REVEAL_MAX_UNITS) return { created: [], plain, walked: true };
-  units.sort((a, b) => a.at - b.at);
-
-  const { start, interval, now } = clock.plan(units.length);
-  const byText = new Map();
-  const markerLis = new Map();
   const created = [];
-  let order = 0;
-  for (const unit of units) {
-    const delay = Math.max(0, start + order * interval - now);
-    order += 1;
-    // A list marker is a pseudo-element outside the word spans, so it would
-    // otherwise render immediately while the item's first words are still
-    // hidden by their reveal delay. Only the first unit of a wholly new item
-    // (not one whose earlier words are already settled) schedules its marker.
-    const li = unit.li;
-    if (li && !markerLis.has(li) && !li.classList.contains("md-li-task")) {
-      const first = firstVisible.get(li);
-      if (first !== undefined && first >= from) markerLis.set(li, delay);
-    }
-    if (unit.code) {
-      const code = unit.code.element;
-      code.classList.add("md-u");
-      code.dataset.reveal = "new";
-      code.style.setProperty("--reveal-delay", `${delay.toFixed(1)}ms`);
-      created.push(code);
-      continue;
-    }
-    if (!byText.has(unit.text)) byText.set(unit.text, []);
-    byText.get(unit.text).push({ ...unit, delay });
-  }
-
-  for (const [li, delay] of markerLis) {
-    li.classList.add("md-li-reveal");
-    li.style.setProperty("--reveal-delay", `${delay.toFixed(1)}ms`);
-    created.push(li);
-  }
-
-  for (const [text, list] of byText) {
-    const value = text.nodeValue || "";
+  for (const { text, value, localFrom } of targets) {
     const fragment = document.createDocumentFragment();
-    let cursor = 0;
-    for (const unit of list) {
-      if (unit.index > cursor) fragment.appendChild(document.createTextNode(value.slice(cursor, unit.index)));
-      const span = el("span", { class: "md-u", dataset: { reveal: "new", revealWrap: "1" } });
-      span.style.setProperty("--reveal-delay", `${unit.delay.toFixed(1)}ms`);
-      span.textContent = unit.value;
-      fragment.appendChild(span);
-      created.push(span);
-      cursor = unit.index + unit.value.length;
-    }
-    if (cursor < value.length) fragment.appendChild(document.createTextNode(value.slice(cursor)));
+    if (localFrom > 0) fragment.appendChild(document.createTextNode(value.slice(0, localFrom)));
+    const span = el("span", { class: "md-fresh" });
+    span.textContent = value.slice(localFrom);
+    fragment.appendChild(span);
     text.parentNode.replaceChild(fragment, text);
+    created.push(span);
   }
   return { created, plain, walked: true };
 }
 
-/** Clears one reveal marker: word spans collapse back to plain text, an
- * inline code chip keeps its element and only loses the fade class, and a
- * list item drops the marker animation class. */
-function clearRevealNode(node) {
+/** Collapses one fade span back to plain text once its short fade has played. */
+function clearFreshNode(node) {
   if (!node?.parentNode) return;
-  if (node.classList?.contains("md-li-reveal")) {
-    node.classList.remove("md-li-reveal");
-    node.style.removeProperty("--reveal-delay");
-    return;
-  }
-  if (node.dataset?.revealWrap === "1") {
-    node.replaceWith(document.createTextNode(node.textContent || ""));
-    return;
-  }
-  node.classList.remove("md-u");
-  delete node.dataset.reveal;
-  node.style.removeProperty("--reveal-delay");
+  node.replaceWith(document.createTextNode(node.textContent || ""));
 }
 
-/** Replaces each fade span with its text, so a settled reply holds no extra
- * elements. Called when `streaming` turns false and, during a stream, once a
- * batch's transition has played. */
-function unwrapRevealSpans(root) {
-  for (const node of root.querySelectorAll(".md-u, .md-li-reveal")) clearRevealNode(node);
+/** Removes every fade span in a settled reply, keeping its DOM plain text. */
+function unwrapFreshSpans(root) {
+  for (const node of root.querySelectorAll(".md-fresh")) clearFreshNode(node);
 }
 
-/** Unwraps only the spans one batch created, once that batch's fade has
- * played. Unwrapping every span in the reply from an earlier batch's timer
- * dropped the next batch's still-waiting spans to full opacity at once, which
- * made streamed text jump a paragraph at a time. */
-function scheduleRevealCleanup(nodes) {
+/** Unwraps the spans one batch created after its short fade has played. Each
+ * span still carries its own text, so a later batch's spans are never touched. */
+function scheduleFreshCleanup(nodes) {
   if (!nodes.length) return;
-  let longest = 0;
-  for (const node of nodes) {
-    // The delay was written inline by markNewUnits; reading it from the style
-    // declaration avoids a getComputedStyle style flush for every node.
-    const delay = parseFloat(node.style.getPropertyValue("--reveal-delay")) || 0;
-    if (delay > longest) longest = delay;
-  }
   setTimeout(() => {
-    for (const node of nodes) clearRevealNode(node);
-  }, longest + 220);
+    for (const node of nodes) clearFreshNode(node);
+  }, 200);
 }
 
 /** Renders a whole reply into `container` in one go. Used for user messages,

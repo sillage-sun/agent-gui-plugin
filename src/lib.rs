@@ -84,6 +84,9 @@ struct Run {
     project: String,
     chat_id: String,
     message_id: String,
+    /// Which agent owns this turn, so an update for that agent can be refused
+    /// while its conversation is still in progress.
+    agent: String,
     child: host::Child,
     dialect: agents::Dialect,
     /// Bytes of an unfinished line from the last poll.
@@ -2015,6 +2018,7 @@ impl AgentGui {
             json!(self.runs.values().map(|r| json!({
                 "chatId": r.chat_id,
                 "messageId": r.message_id,
+                "agent": r.agent,
             })).collect::<Vec<_>>()),
         );
         // Which chats have a turn in flight. The page marks those in its list
@@ -2407,8 +2411,17 @@ impl AgentGui {
             original_text.as_str()
         };
         let fresh_title = chat.messages.is_empty() && chat.title == "New chat";
+        // A short first message is already a good title: keep the user's own
+        // words and skip the model request entirely.
+        let short_title = fresh_title
+            && !title_source.trim().is_empty()
+            && store::is_short_title_source(title_source);
         let title_fallback = if fresh_title {
-            store::fallback_title(title_source)
+            if short_title {
+                store::direct_title(title_source)
+            } else {
+                store::fallback_title(title_source)
+            }
         } else {
             String::new()
         };
@@ -2626,6 +2639,7 @@ impl AgentGui {
                 project: project.clone(),
                 chat_id: chat_id.clone(),
                 message_id: assistant_id.clone(),
+                agent: agent.id.into(),
                 child,
                 dialect: agent.dialect,
                 pending: String::new(),
@@ -2692,8 +2706,11 @@ impl AgentGui {
             if !title_fallback.is_empty() {
                 self.apply_generated_title(&project, &chat_id, "New chat", &title_fallback);
             }
+            // A short message already carries its final title; only a longer
+            // first question asks a model for one. Either way this work runs
+            // beside the agent turn whose child was started above.
             let mut title_started = false;
-            if self.title_fetch.is_none() && self.title_cli.is_none() {
+            if !short_title && self.title_fetch.is_none() && self.title_cli.is_none() {
                 if let Some(route) = turn_provider.as_ref() {
                     let title_model = model.clone().or_else(|| {
                         route
@@ -2774,14 +2791,81 @@ impl AgentGui {
         // from the composer could kill the one in another tab.
         let visible = self.chat.as_ref().map(|chat| chat.id.clone());
         let chat_id = visible
+            .clone()
             .filter(|id| self.runs.contains_key(id))
             .or_else(|| self.runs.keys().next().cloned());
-        let Some(chat_id) = chat_id else { return };
+        let Some(chat_id) = chat_id else {
+            if let Some(visible) = visible {
+                let _ = self.settle_stale_turn(&visible, "");
+            }
+            return;
+        };
         self.op_cancel_chat(&chat_id);
     }
 
+    /// Stops a turn identified by its chat, falling back to the assistant
+    /// message id. The page sends both, so a stale chat id still kills the
+    /// right process; when the turn already finished (or the finish event was
+    /// lost on the way to the page), the chat is settled and a fresh `done` is
+    /// sent so the panel cannot stay stuck on a finished answer.
+    fn op_cancel_turn(&mut self, chat_id: &str, message_id: &str) {
+        // Prefer the named chat: a stale message id must not kill another
+        // chat's turn, while a stale chat id still finds its run by message.
+        let running_chat = if !chat_id.is_empty() {
+            self.runs
+                .values()
+                .find(|run| run.chat_id == chat_id)
+                .map(|run| run.chat_id.clone())
+        } else {
+            None
+        }
+        .or_else(|| {
+            (!message_id.is_empty())
+                .then(|| {
+                    self.runs
+                        .values()
+                        .find(|run| run.message_id == message_id)
+                        .map(|run| run.chat_id.clone())
+                })
+                .flatten()
+        });
+        if let Some(id) = running_chat {
+            self.op_cancel_chat(&id);
+            return;
+        }
+        // A non-empty chat id may be stale. Try it first (it can also be a
+        // chat that exists only in storage), then fall back to the chat that
+        // actually holds the named assistant message.
+        if !chat_id.is_empty() && self.settle_stale_turn(chat_id, message_id) {
+            return;
+        }
+        if message_id.is_empty() {
+            return;
+        }
+        let found = self
+            .chat
+            .as_ref()
+            .filter(|chat| chat.messages.iter().any(|m| m.id == message_id))
+            .map(|chat| chat.id.clone())
+            .or_else(|| {
+                self.background
+                    .iter()
+                    .find(|(_, chat)| chat.messages.iter().any(|m| m.id == message_id))
+                    .map(|(id, _)| id.clone())
+            });
+        if let Some(id) = found
+            && (chat_id.is_empty() || id != chat_id)
+        {
+            self.settle_stale_turn(&id, message_id);
+        }
+    }
+
     fn op_cancel_chat(&mut self, chat_id: &str) {
-        let Some(run) = self.runs.get(chat_id) else { return };
+        self.cancel_title_for_chat(chat_id);
+        let Some(run) = self.runs.get(chat_id) else {
+            let _ = self.settle_stale_turn(chat_id, "");
+            return;
+        };
         let _ = run.child.kill();
         let (project, chat_id, message_id) = (
             run.project.clone(),
@@ -2796,6 +2880,157 @@ impl AgentGui {
             "Stopped.",
             true,
         );
+    }
+
+    /// Stops the auxiliary title work started for a chat: a still-running CLI
+    /// title run is killed, a pending API title fetch is dropped, and queued
+    /// title jobs for that chat are forgotten.
+    fn cancel_title_for_chat(&mut self, chat_id: &str) {
+        self.deferred_title_jobs.retain(|job| {
+            !matches!(
+                job,
+                PendingHostJob::Title { chat_id: id, .. } if id == chat_id
+            )
+        });
+        if self
+            .title_cli
+            .as_ref()
+            .is_some_and(|run| run.chat_id == chat_id)
+            && let Some(run) = self.title_cli.take()
+        {
+            let _ = run.cli.child.kill();
+        }
+        if self
+            .title_fetch
+            .as_ref()
+            .is_some_and(|fetch| fetch.chat_id == chat_id)
+        {
+            self.title_fetch = None;
+            self.start_next_deferred_title_job();
+        }
+        // A title request parked behind a host `net:ask` prompt is not in
+        // `deferred_title_jobs` yet; drop it too so the permission notice does
+        // not linger and an approval cannot title a stopped/deleted chat.
+        let mut pending_changed = false;
+        let mut emptied = Vec::new();
+        for (token, pending) in self.pending_host_request.iter_mut() {
+            let before = pending.jobs.len();
+            pending.jobs.retain(|job| {
+                !matches!(
+                    job,
+                    PendingHostJob::Title { chat_id: id, .. } if id == chat_id
+                )
+            });
+            if pending.jobs.len() != before {
+                pending_changed = true;
+                if pending.jobs.is_empty() {
+                    emptied.push(token.clone());
+                }
+            }
+        }
+        for token in emptied {
+            self.pending_host_request.remove(&token);
+            self.pending_host_order.retain(|entry| entry != &token);
+        }
+        if pending_changed {
+            if self.pending_host_request.is_empty() {
+                self.clear_host_request_status();
+            } else {
+                self.refresh_host_request_status();
+            }
+        }
+    }
+
+    /// Settles a chat whose turn has no live process any more. The page's Stop
+    /// button reaches this path when its `done` was missed (or when a stale
+    /// streaming record survived a restart): a streaming assistant message is
+    /// marked stopped, saved, and a `done` is sent so the tab leaves its
+    /// running state even if the original finish event never arrived.
+    fn settle_stale_turn(&mut self, chat_id: &str, message_id: &str) -> bool {
+        let Some(project) = self.project.clone() else { return false };
+        let main = self.chat.as_ref().is_some_and(|chat| chat.id == chat_id);
+        let from_background = !main && self.background.contains_key(chat_id);
+        let mut chat = if main {
+            self.chat.take()
+        } else if from_background {
+            self.background.remove(chat_id)
+        } else {
+            store::load_chat(&project, chat_id)
+        };
+        let Some(mut chat) = chat.take() else { return false };
+        let mut found: Option<(String, String, String)> = None;
+        {
+            let messages = &mut chat.messages;
+            let index = if !message_id.is_empty() {
+                messages
+                    .iter()
+                    .position(|message| message.id == message_id && message.role == "assistant")
+            } else {
+                messages
+                    .iter()
+                    .rposition(|message| message.role == "assistant" && message.status == "streaming")
+            };
+            if let Some(index) = index {
+                let message = &mut messages[index];
+                if message.status == "streaming" {
+                    settle_interrupted(message, "Stopped.");
+                }
+                found = Some((
+                    message.id.clone(),
+                    message.status.clone(),
+                    message.error.clone(),
+                ));
+            }
+        }
+        let Some((message_id, status, error)) = found else {
+            // Nothing to settle; put an unmodified chat back where it came from.
+            if main {
+                self.chat = Some(chat);
+            } else if from_background {
+                self.background.insert(chat_id.to_owned(), chat);
+            }
+            return false;
+        };
+        // The turn is over, so no subagent row can still be running. Settle
+        // them with the message; otherwise a later full snapshot restores
+        // spinning rows from the saved chat.
+        let settled_subagents = activity::settle_running_subagents(&mut chat.subagents, false);
+        if status == "cancelled" || settled_subagents {
+            chat.updated = now();
+            let _ = store::save_chat(&project, &mut chat);
+            self.record_chat(&project, &chat, main);
+            self.save_state(&project);
+        }
+        let chat_title = chat.title.clone();
+        let subagents_json = json!(&chat.subagents);
+        if main {
+            self.chat = Some(chat);
+        } else if from_background || self.tabs.contains(&chat.id) {
+            self.background.insert(chat_id.to_owned(), chat);
+        }
+        // Drop any permission prompt from that finished turn too.
+        let stale: Vec<String> = self
+            .permissions
+            .iter()
+            .filter(|(_, pending)| pending.chat_id == chat_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !stale.is_empty() {
+            for key in stale {
+                self.permissions.remove(&key);
+            }
+            self.send_to_page(&json!({ "op": "permission-cancel", "chatId": chat_id }));
+        }
+        self.send_to_page(&json!({
+            "op": "done",
+            "chatId": chat_id,
+            "messageId": message_id,
+            "status": status,
+            "error": error,
+            "title": chat_title,
+            "subagents": subagents_json,
+        }));
+        true
     }
 
     /// Whether a project or session rule already allows this tool call. Only
@@ -6432,6 +6667,16 @@ impl AgentGui {
             self.reject_job(agent.id, kind, &format!("invalid version {version:?}"));
             return;
         }
+        // Updating replaces the CLI's files on disk; doing that while a
+        // conversation is still running with this agent would break the turn
+        // mid-stream. Only the running agent is blocked: other agents can
+        // still update normally.
+        if matches!(kind, "update" | "downgrade" | "uninstall")
+            && self.agent_has_running_chat(agent.id)
+        {
+            self.reject_job(agent.id, kind, t_job("agent-running"));
+            return;
+        }
         if matches!(kind, "update" | "downgrade") && !version.is_empty() {
             let current = self
                 .detected
@@ -6475,6 +6720,11 @@ impl AgentGui {
             .then(|| (detected_program, package.to_owned()));
         let steps = install::npm_steps(kind, package, &version);
         self.begin_job(agent.id, kind, steps, false, version, npm_prep);
+    }
+
+    /// Whether a conversation with `agent_id` currently has a turn in flight.
+    fn agent_has_running_chat(&self, agent_id: &str) -> bool {
+        self.runs.values().any(|run| run.agent == agent_id)
     }
 
     /// Queues a fresh job and starts its first step (or its async npm-prefix
@@ -7561,10 +7811,22 @@ impl AgentGui {
             }
             "cancel" => {
                 // Stops the named chat's turn, or the visible chat's when the
-                // page did not name one (a single-turn panel).
-                match msg.get("chatId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-                    Some(id) => self.op_cancel_chat(id),
-                    None => self.op_cancel(),
+                // page did not name one (a single-turn panel). The message id
+                // lets a stale chat id still find and kill the right process.
+                let chat_id = msg
+                    .get("chatId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let message_id = msg
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                match (chat_id, message_id) {
+                    (Some(id), message_id) => {
+                        self.op_cancel_turn(id, message_id.unwrap_or_default())
+                    }
+                    (None, Some(id)) => self.op_cancel_turn("", id),
+                    (None, None) => self.op_cancel(),
                 }
                 Ok(())
             }
@@ -8117,6 +8379,8 @@ fn provider_models(list: &[Value]) -> Vec<store::ProviderModel> {
         .filter_map(|item| match item {
             Value::String(name) if !name.trim().is_empty() => Some(store::ProviderModel {
                 name: name.trim().to_owned(),
+                context_window: Some(models::DEFAULT_CONTEXT_WINDOW),
+                max_output: Some(models::DEFAULT_MAX_OUTPUT),
                 enabled: true,
                 ..store::ProviderModel::default()
             }),
@@ -8143,11 +8407,13 @@ fn provider_models(list: &[Value]) -> Vec<store::ProviderModel> {
                     context_window: map
                         .get("contextWindow")
                         .and_then(Value::as_u64)
-                        .and_then(|n| u32::try_from(n).ok()),
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or(Some(models::DEFAULT_CONTEXT_WINDOW)),
                     max_output: map
                         .get("maxOutput")
                         .and_then(Value::as_u64)
-                        .and_then(|n| u32::try_from(n).ok()),
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or(Some(models::DEFAULT_MAX_OUTPUT)),
                     thinking,
                     enabled: map.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 })
@@ -8649,6 +8915,7 @@ fn t_job(key: &str) -> &'static str {
     if detect_locale() == "zh" {
         match key {
             "busy" => "已有安装任务正在运行，请等待其完成。",
+            "agent-running" => "该智能体有对话正在进行，请等待对话结束后再更新或卸载。",
             "no-package" => "该智能体没有 npm 包，请手动安装。",
             "starting" => "正在启动…",
             "checking-npm" => "正在检查 npm 安装位置…",
@@ -8667,6 +8934,7 @@ fn t_job(key: &str) -> &'static str {
     } else {
         match key {
             "busy" => "An install is already running. Wait for it to finish.",
+            "agent-running" => "A conversation is still running with this agent. Wait for it to finish before updating or uninstalling.",
             "no-package" => "This agent has no npm package; install it by hand.",
             "starting" => "Starting…",
             "checking-npm" => "Checking the npm installation…",
@@ -10427,13 +10695,12 @@ fn settle_interrupted(message: &mut store::Message, detail: &str) {
 }
 
 /// Whether the main turn's result should end a still-running one-shot CLI now
-/// instead of waiting for the process to exit with background work attached.
-/// A CLI that emitted its result already finished the conversation's turn;
-/// anything still marked running at that point (Claude Code's background
-/// Agent subagent, or a Bash call moved to the background after its timeout)
-/// keeps the CLI process alive outside the turn, and this plugin's one turn
-/// per process can never consume it later. Ending here lets `finish_run` kill
-/// the process and settle those rows instead of leaving them spinning.
+/// instead of waiting for the process to exit. A CLI that emitted its result
+/// already finished the conversation's turn; anything still alive after that
+/// (Claude Code's background Bash/Agent work, or Codex collab) is outside the
+/// turn and this plugin runs one turn per process, so it can never be consumed
+/// later. Ending here lets `finish_run` kill the process and settle its rows
+/// instead of leaving the panel on "Thinking…" with the answer already done.
 /// Limited to the dialects known to keep living after their result (Claude
 /// Code stream-json and Codex collab): ZCode can print a trailing `result`
 /// summary after `turn.completed`, which must still be read.
@@ -10441,12 +10708,9 @@ fn result_ends_turn_with_background(
     done_seen: bool,
     has_error: bool,
     dialect: agents::Dialect,
-    subagents: &[store::Subagent],
+    _subagents: &[store::Subagent],
 ) -> bool {
-    done_seen
-        && !has_error
-        && matches!(dialect, agents::Dialect::Claude | agents::Dialect::Codex)
-        && subagents.iter().any(|row| row.status == "running")
+    done_seen && !has_error && matches!(dialect, agents::Dialect::Claude | agents::Dialect::Codex)
 }
 
 /// Settles a chat that has no live turn: a message a closed panel left
@@ -12186,6 +12450,50 @@ mod tests {
     }
 
     #[test]
+    fn updating_an_agent_is_refused_while_its_conversation_runs() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        assert!(drive(&mut gui, r#"{"op":"ready"}"#).is_ok());
+        assert!(
+            drive(
+                &mut gui,
+                r#"{"op":"send","text":"first task","agent":"opencode"}"#
+            )
+            .is_ok(),
+            "the turn starts"
+        );
+        assert!(gui.agent_has_running_chat("opencode"));
+        assert!(
+            !gui.agent_has_running_chat("claude"),
+            "only the agent with a running conversation is blocked"
+        );
+        gui.start_job("opencode", "update", "");
+        assert!(gui.job.is_none(), "the running agent must not be updated");
+        gui.start_job("opencode", "uninstall", "");
+        assert!(gui.job.is_none(), "the running agent must not be uninstalled");
+        assert!(
+            mock.view_messages()
+                .iter()
+                .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+                .any(|value| {
+                    value["op"] == "job"
+                        && value["status"] == "error"
+                        && value["line"].as_str().is_some_and(|line| {
+                            line.contains("conversation") || line.contains("对话")
+                        })
+                }),
+            "the page is told why the update was refused"
+        );
+    }
+
+    #[test]
     fn npm_prefix_lookup_starts_asynchronously_and_cancels_cleanly() {
         use openidea_plugin::mock::MockHost;
         let mock = MockHost::install().with_capabilities(&[
@@ -12473,10 +12781,14 @@ mod tests {
             &subagents
         ));
         subagents[0].status = "completed".into();
-        assert!(!result_ends_turn_with_background(
+        assert!(
+            result_ends_turn_with_background(true, false, agents::Dialect::Claude, &subagents),
+            "a lingering Claude/Codex process must not keep a finished turn streaming"
+        );
+        assert!(result_ends_turn_with_background(
             true,
             false,
-            agents::Dialect::Claude,
+            agents::Dialect::Codex,
             &subagents
         ));
     }
@@ -13920,7 +14232,7 @@ mod provider_tests {
         );
         drive(
             &mut gui,
-            r#"{"op":"send","text":"first question","agent":"opencode","provider":"p1","model":"deepseek-chat"}"#,
+            r#"{"op":"send","text":"please explain how the title generator request is scheduled for the first question","agent":"opencode","provider":"p1","model":"deepseek-chat"}"#,
         );
         let after_first = mock.requests().len();
         assert_eq!(after_first, 1, "the first question asks for a title once");
@@ -13939,6 +14251,182 @@ mod provider_tests {
             after_first,
             "a follow-up question must not request another title"
         );
+    }
+
+    #[test]
+    fn a_short_first_message_uses_its_own_text_without_a_title_request() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:bash",
+            "net:api.deepseek.com",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        drive(
+            &mut gui,
+            r#"{"op":"save-provider","id":"p1","name":"DeepSeek","baseUrl":"https://api.deepseek.com","apiKey":"sk","apiFormat":"openai-chat-completions"}"#,
+        );
+        drive(
+            &mut gui,
+            r#"{"op":"send","text":"请帮我修一下","agent":"opencode","provider":"p1","model":"deepseek-chat"}"#,
+        );
+        assert!(
+            mock.requests().is_empty(),
+            "a short first message must not call the model for a title"
+        );
+        let title = gui.chat.as_ref().map(|c| c.title.clone()).unwrap_or_default();
+        assert_eq!(title, "请帮我修一下", "the user's own text becomes the title");
+    }
+
+    #[test]
+    fn saved_models_without_limits_get_default_context_and_output() {
+        let models = provider_models(&[
+            serde_json::json!({"name":"custom-model"}),
+            serde_json::json!("plain-model"),
+            serde_json::json!({"name":"sized","contextWindow":32000,"maxOutput":4000}),
+        ]);
+        assert_eq!(models[0].context_window, Some(models::DEFAULT_CONTEXT_WINDOW));
+        assert_eq!(models[0].max_output, Some(models::DEFAULT_MAX_OUTPUT));
+        assert_eq!(models[1].context_window, Some(models::DEFAULT_CONTEXT_WINDOW));
+        assert_eq!(models[1].max_output, Some(models::DEFAULT_MAX_OUTPUT));
+        assert_eq!(models[2].context_window, Some(32_000));
+        assert_eq!(models[2].max_output, Some(4_000));
+    }
+
+    #[test]
+    fn cancelling_a_finished_or_stale_turn_settles_it_and_answers_done() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat = gui.chat.as_mut().expect("the panel opens a chat");
+        let chat_id = chat.id.clone();
+        let mut streaming = store::Message::assistant("assistant-stale".into());
+        streaming.status = "streaming".into();
+        streaming.started_at = 1;
+        chat.messages.push(streaming);
+        chat.subagents.push(store::Subagent {
+            status: "running".into(),
+            ..store::Subagent::default()
+        });
+        let _ = store::save_chat("/project", chat);
+
+        // The page still shows Stop although the plugin has no run for the chat.
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"cancel","chatId":"{chat_id}","messageId":"assistant-stale"}}"#
+            ),
+        );
+        let settled = gui
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == "assistant-stale"))
+            .expect("the stale reply is still in the transcript");
+        assert_eq!(settled.status, "cancelled");
+        assert_eq!(settled.error, "Stopped.");
+        assert!(settled.finished_at > 0);
+        assert_eq!(
+            gui.chat.as_ref().expect("chat").subagents[0].status,
+            "completed",
+            "a stale turn must not leave its subagent spinning"
+        );
+        let done = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("done"))
+            .expect("a done is sent so the page leaves its running state");
+        assert_eq!(done["chatId"], json!(chat_id));
+        assert_eq!(done["messageId"], json!("assistant-stale"));
+        assert_eq!(done["status"], json!("cancelled"));
+        assert_eq!(done["subagents"][0]["status"], json!("completed"));
+    }
+
+    #[test]
+    fn cancelling_a_finished_turn_with_a_stale_chat_id_still_settles_the_real_chat() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat = gui.chat.as_mut().expect("the panel opens a chat");
+        let chat_id = chat.id.clone();
+        let mut streaming = store::Message::assistant("assistant-stale".into());
+        streaming.status = "streaming".into();
+        streaming.started_at = 1;
+        chat.messages.push(streaming);
+        let _ = store::save_chat("/project", chat);
+        drive(
+            &mut gui,
+            r#"{"op":"cancel","chatId":"a-stale-chat-id","messageId":"assistant-stale"}"#,
+        );
+        let settled = gui
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == "assistant-stale"))
+            .expect("the stale reply is still in the transcript");
+        assert_eq!(settled.status, "cancelled");
+        let done = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|value: &Value| value["op"] == json!("done"))
+            .expect("the real chat is found by message id and answered");
+        assert_eq!(done["chatId"], json!(chat_id));
+        assert_eq!(done["messageId"], json!("assistant-stale"));
+    }
+
+    #[test]
+    fn cancelling_with_a_stale_chat_id_still_finds_the_running_message() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install()
+            .with_capabilities(&["project.read", "storage", "process:bash"]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation())
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat_id = gui.chat.as_ref().expect("chat").id.clone();
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"send","text":"a long running task for the cancel fallback","agent":"opencode","chatId":"{chat_id}"}}"#
+            ),
+        );
+        let message_id = gui
+            .runs
+            .get(&chat_id)
+            .expect("the turn is running")
+            .message_id
+            .clone();
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"cancel","chatId":"a-stale-chat-id","messageId":"{message_id}"}}"#
+            ),
+        );
+        assert!(gui.runs.is_empty(), "the process was found and killed by message id");
     }
 
     #[test]

@@ -461,6 +461,9 @@ function createPane(id) {
     activeChatId: null,
     messages: [],
     runningMessageId: null,
+    /** The turn the user just stopped: `accepted` must not flip the composer
+     * back to Stop when it lands a moment later. */
+    stopping: "",
     pending: null,
     stickToBottom: true,
     seq: 0,
@@ -569,6 +572,23 @@ function paneForChat(chatId) {
 /** Kept for the call sites that read as "the pane this event belongs to"; it is
  * the same lookup, and one function keeps the rule in one place. */
 const paneForEvent = paneForChat;
+
+/** The tab a stream/done event belongs to. Prefer the chat id, then the
+ * assistant message id: a `done` that raced a tab-chat answer or lost its
+ * `accepted` still clears the tab showing that turn instead of leaving the
+ * Stop button (and "Thinking…") stuck with no process behind it. */
+function paneForTurnEvent(message) {
+  if (message.chatId) {
+    const pane = panes.find((tab) => tab.activeChatId === message.chatId);
+    if (pane) return pane;
+  }
+  if (message.messageId) {
+    const pane = panes.find((tab) => tab.messages.some((m) => m.id === message.messageId));
+    if (pane) return pane;
+  }
+  if (!message.chatId) return shownPane || panes[0] || null;
+  return null;
+}
 
 // ---------------------------------------------------------------- icons
 
@@ -799,11 +819,15 @@ function scrollToBottom(force = false, pane = shownPane) {
  * calls this once per frame per pinned tab. The last scrolled height is kept so
  * a frame where nothing grew writes nothing at all. */
 function pinBottom(pane = shownPane) {
-  const height = pane.el.scrollHeight;
-  if (!pane.pinnedHeight) pane.pinnedHeight = 0;
-  if (pane.pinnedHeight === height && pane.el.scrollTop === height) return;
+  const el = pane.el;
+  const height = el.scrollHeight;
+  // The bottom scroll position is scrollHeight - clientHeight (scrollTop
+  // clamps to that; comparing it to scrollHeight never matched and rewrote
+  // scrollTop on every batch).
+  const top = Math.max(0, height - el.clientHeight);
+  if (pane.pinnedHeight === height && el.scrollTop === top) return;
   pane.pinnedHeight = height;
-  pane.el.scrollTop = height;
+  if (el.scrollTop !== top) el.scrollTop = top;
 }
 
 /** The "jump to latest" chip appears only while the reader is scrolled away
@@ -1417,7 +1441,7 @@ function confirmUserEdit(pane, node) {
       rewriteFrom,
     });
     if (pane === currentPane()) renderQueue();
-    post({ op: "cancel", chatId: pane.activeChatId || "" });
+    stopTurn(pane);
     return;
   }
   dispatchTurn(pane, next, [], next, rewriteFrom, carryAttachments);
@@ -3257,6 +3281,54 @@ function applySnapshot(message) {
     if (!target.stickToBottom) updateJumpBtn(target);
     else scrollToBottom(true, target);
   }
+  // Reconcile every tab's running marker with the backend's live runs. A
+  // missed `done` used to leave a tab on "Thinking…" with a Stop button that
+  // had no process behind it; the snapshot is the authoritative list.
+  const liveRuns = Array.isArray(message.running) ? message.running : [];
+  let reconciled = false;
+  for (const pane of panes) {
+    if (pane.pending) continue;
+    const run = pane.activeChatId
+      ? liveRuns.find((item) => item.chatId === pane.activeChatId)
+      : null;
+    if (pane.runningMessageId && !run) {
+      const wasLocal = String(pane.runningMessageId).startsWith("local-");
+      const runningMessage = pane.messages.find((m) => m.id === pane.runningMessageId);
+      if (runningMessage && runningMessage.status === "streaming") {
+        runningMessage.status = "done";
+        if (!runningMessage.finishedAt) runningMessage.finishedAt = Date.now();
+        for (const tool of runningMessage.tools || []) {
+          if (tool.status === "running") tool.status = "done";
+        }
+        runningMessage._renderRev = (runningMessage._renderRev || 0) + 1;
+      }
+      for (const subagent of pane.subagents || []) {
+        if (subagent.status === "running") subagent.status = "completed";
+      }
+      if (pane.permissionRequests?.length) {
+        pane.permissionRequests = [];
+        if (pane === shownPane) renderPermissionDialog();
+      }
+      pane.runningMessageId = null;
+      pane.liveUsage = null;
+      pane.stopping = "";
+      // A local placeholder id exists only on the page: a light snapshot
+      // cannot rewrite it to the backend's real transcript, so ask for one.
+      if (wasLocal) scheduleSnapshotRefresh(true);
+      reconciled = true;
+      scheduleRender(true, pane);
+    } else if (run && pane.runningMessageId && run.messageId !== pane.runningMessageId) {
+      // The tab still holds a placeholder id while the backend runs another
+      // id for this chat (a missed `accepted`): pull the real transcript.
+      scheduleSnapshotRefresh(true);
+    } else if (!pane.runningMessageId && pane.stopping) {
+      pane.stopping = "";
+    }
+  }
+  if (reconciled) {
+    updateComposerState();
+    renderChatTabs();
+  }
   // Restore the panel's open tabs once per page/project: the first snapshot
   // carries the stored strip. The first tab was just filled from `message.chat`;
   // the extra tabs are rebuilt in order and ask the plugin for their chats.
@@ -3857,17 +3929,36 @@ function clearRunningChat(chatId) {
   renderHistory();
 }
 
+/** Whether any tab or background chat currently running a turn belongs to
+ * `agentId`. Updating that agent is refused while its conversation is live. */
+function agentHasRunningTurn(agentId) {
+  if (!agentId) return false;
+  for (const pane of panes) {
+    if ((pane.chat?.agent || pane.agent) !== agentId) continue;
+    if (pane.runningMessageId || pane.pending) return true;
+    if (pane.activeChatId && runningChats.has(pane.activeChatId)) return true;
+  }
+  for (const chat of state.chats) {
+    if (chat.agent === agentId && runningChats.has(chat.id)) return true;
+  }
+  return false;
+}
+
 /** Asks for a fresh snapshot once a background turn has changed the chat list,
  * coalescing several that finish together. Marked `light`: the page already
  * holds the transcript it is showing, and a background turn only moved the
  * list — sending a whole 300-message chat for that was a few MB of JSON per
  * finished background turn. */
 let snapshotTimer = 0;
-function scheduleSnapshotRefresh() {
+let snapshotFull = false;
+function scheduleSnapshotRefresh(full = false) {
+  if (full) snapshotFull = true;
   if (snapshotTimer) return;
   snapshotTimer = setTimeout(() => {
     snapshotTimer = 0;
-    post({ op: "snapshot", light: true });
+    const wantFull = snapshotFull;
+    snapshotFull = false;
+    post(wantFull ? { op: "snapshot" } : { op: "snapshot", light: true });
   }, 400);
 }
 
@@ -4390,11 +4481,17 @@ function hideOptionTip() {
   optionTip = null;
 }
 
-function showOptionTip(anchor, text) {
+/** Hides only the conversation-tab tooltip, leaving other option hints alone
+ * (single-pane stream updates call `renderChatTabs` several times a second). */
+function hideChatTabTip() {
+  if (optionTip?.classList.contains("chat-tab-tip")) hideOptionTip();
+}
+
+function showOptionTip(anchor, text, extraClass = "") {
   if (!text) return;
   hideOptionTip();
   const tip = document.createElement("div");
-  tip.className = "option-tip";
+  tip.className = extraClass ? `option-tip ${extraClass}` : "option-tip";
   tip.setAttribute("role", "tooltip");
   tip.textContent = text;
   document.body.appendChild(tip);
@@ -5305,6 +5402,10 @@ function renderAgentList(force = false) {
           );
         }
         upd.addEventListener("click", async () => {
+          if (agentHasRunningTurn(agent.id)) {
+            toast("warning", t("install.agentRunning", { label: agent.label }));
+            return;
+          }
           if (!(await confirmCommunityInstall(agent))) return;
           if (downgrade) {
             const yes = await confirmDialog({
@@ -5400,18 +5501,21 @@ function renderAgentList(force = false) {
         if (busy && state.jobKind === "uninstall") {
           markBusyButton(uninstall, jobButtonLabel("uninstall", "install.uninstall"));
         }
-        uninstall.addEventListener("click", () => {
+        uninstall.addEventListener("click", async () => {
+          if (agentHasRunningTurn(agent.id)) {
+            toast("warning", t("install.agentRunning", { label: agent.label }));
+            return;
+          }
           const question = t("install.uninstallConfirm", { label: agent.label });
-          void confirmDialog({
+          const yes = await confirmDialog({
             title: t("install.uninstall"),
             body: question,
             confirm: t("install.uninstall"),
             danger: true,
-          }).then((yes) => {
-            if (!yes) return;
-            post({ op: "uninstall", agent: agent.id });
-            beginJobUi(agent.id, "uninstall");
           });
+          if (!yes) return;
+          post({ op: "uninstall", agent: agent.id });
+          beginJobUi(agent.id, "uninstall");
         });
         buttons.appendChild(uninstall);
       }
@@ -6131,8 +6235,8 @@ function addModelRow(name = "") {
   state.editingModels.push({
     uid: `model-${++modelRowSeq}`,
     name,
-    contextWindow: null,
-    maxOutput: null,
+    contextWindow: 1048576,
+    maxOutput: 131072,
     thinking: [],
     enabled: true,
   });
@@ -6678,14 +6782,20 @@ function timeAgo(seconds) {
 // ---------------------------------------------------------------- streaming
 
 function handleStream(message) {
-  // A turn belongs to the tab showing its chat. A turn in a chat no tab is
-  // showing (one closed while its turn ran) only marks that chat as working in
-  // the history list.
-  const pane = paneForEvent(message.chatId);
-  if (!pane || (message.chatId && message.chatId !== pane.activeChatId)) {
+  // A turn belongs to the tab showing its chat (or holding its message id).
+  // A turn in a chat no tab is showing (one closed while its turn ran) only
+  // marks that chat as working in the history list.
+  const pane = paneForTurnEvent(message);
+  if (!pane) {
     markRunningChat(message.chatId, message.messageId);
     return;
   }
+  if (message.chatId && message.chatId !== pane.activeChatId) {
+    markRunningChat(message.chatId, message.messageId);
+  }
+  // A stopped turn may still have one poll's output in flight; ignore it so
+  // the bubble does not flip back to "Thinking…" before its `done`.
+  if (message.messageId && pane.stopping === message.messageId) return;
   let target = pane.messages.find((m) => m.id === message.messageId);
   const createdTarget = !target;
   if (createdTarget) {
@@ -6825,14 +6935,37 @@ function handleStream(message) {
 }
 
 function handleDone(message) {
-  const pane = paneForEvent(message.chatId);
-  if (!pane || (message.chatId && message.chatId !== pane.activeChatId)) {
+  const pane = paneForTurnEvent(message);
+  if (!pane) {
+    // No tab owns the chat any more, but a tab may still be waiting on this
+    // exact message. Clear that marker so the Stop button cannot stay stuck.
+    let cleared = false;
+    for (const tab of panes) {
+      if (message.messageId && tab.runningMessageId === message.messageId) {
+        tab.runningMessageId = null;
+        cleared = true;
+      }
+      if (message.messageId && tab.stopping === message.messageId) tab.stopping = "";
+    }
     clearRunningChat(message.chatId);
-    // The list's entry (message count, order) moved with that turn.
     scheduleSnapshotRefresh();
+    if (cleared) {
+      updateComposerState();
+      renderChatTabs();
+    }
     return;
   }
+  if (message.chatId && message.chatId !== pane.activeChatId) {
+    clearRunningChat(message.chatId);
+    scheduleSnapshotRefresh();
+  }
   const target = pane.messages.find((m) => m.id === message.messageId);
+  if (!target && message.messageId && !String(message.messageId).startsWith("local-")) {
+    // The finish event named a message this tab does not hold (its `accepted`
+    // raced the stream, or a snapshot rewrote ids). Pull the full transcript
+    // once so the finished reply replaces any placeholder left spinning.
+    scheduleSnapshotRefresh(true);
+  }
   if (target) {
     target.status = message.status || "done";
     // Stamp the turn's completion before the next snapshot replaces the live
@@ -6840,6 +6973,7 @@ function handleDone(message) {
     // turn, not just the time until the first reply text.
     if (!target.finishedAt) target.finishedAt = Date.now();
     if (message.error) target.error = message.error;
+    else if (target.status !== "error" && target.status !== "cancelled") target.error = "";
     if (message.usage) {
       target.usage = normalizeUsage(message.usage);
       target.usageIsEmpty = false;
@@ -6875,7 +7009,16 @@ function handleDone(message) {
   if (message.title && pane.chat && pane.chat.title !== message.title) {
     pane.chat.title = message.title;
   }
-  if (pane.runningMessageId === message.messageId) pane.runningMessageId = null;
+  if (pane.runningMessageId === message.messageId) {
+    pane.runningMessageId = null;
+  } else if (pane.runningMessageId) {
+    // A placeholder id left behind by a missed `accepted` is not a live turn.
+    const running = pane.messages.find((m) => m.id === pane.runningMessageId);
+    if (!running || running.status !== "streaming") pane.runningMessageId = null;
+  }
+  if (pane.stopping && (!pane.runningMessageId || pane.stopping === message.messageId)) {
+    pane.stopping = "";
+  }
   clearRunningChat(message.chatId);
   pane.liveUsage = null;
   if (pane.permissionRequests?.length) {
@@ -7895,6 +8038,55 @@ function setComposerExpanded(expanded) {
 /** Sends from the composer into the tab on screen: that tab's chat, that tab's
  * agent, its provider, model and thinking level. The other tabs are untouched,
  * and a turn they run keeps running. */
+/** Stops the tab's running turn. The page settles the bubble at once (Stop
+ * must never look dead, even when the backend already finished and its `done`
+ * was missed) and sends both ids so the plugin can still find and kill the
+ * right process. */
+function stopTurn(pane = currentPane()) {
+  if (!pane) return;
+  const messageId = pane.runningMessageId || "";
+  const pendingId = pane.pending?.tempAssistantId || "";
+  post({
+    op: "cancel",
+    chatId: pane.activeChatId || "",
+    messageId: messageId || pendingId,
+  });
+  const targetId = messageId || pendingId;
+  if (targetId) pane.stopping = targetId;
+  if (messageId) {
+    const target = pane.messages.find((m) => m.id === messageId);
+    if (target && target.status === "streaming") {
+      target.status = "cancelled";
+      if (!target.finishedAt) target.finishedAt = Date.now();
+      if (!target.error) target.error = "Stopped.";
+      for (const tool of target.tools || []) {
+        if (tool.status === "running") tool.status = "done";
+      }
+      if (target.thinking && target.startedAt) {
+        const end = target.firstTextAt || Date.now();
+        const span = end - target.startedAt;
+        if (span >= 1000) target.thinkingMs = span;
+      }
+      target._renderRev = (target._renderRev || 0) + 1;
+    }
+  }
+  pane.runningMessageId = null;
+  pane.liveUsage = null;
+  for (const subagent of pane.subagents || []) {
+    if (subagent.status === "running") subagent.status = "completed";
+  }
+  if (pane.permissionRequests?.length) {
+    pane.permissionRequests = [];
+    if (pane === shownPane) renderPermissionDialog();
+  }
+  clearRunningChat(pane.activeChatId || "");
+  updateComposerState();
+  scheduleRender(true, pane);
+  if (pane === shownPane) flushRenderNow(pane);
+  renderChatTabs();
+  scheduleSnapshotRefresh();
+}
+
 /** Sends the composer's text as a turn in the tab on screen. A tab the plugin
  * has not answered for yet has no chat to send into: its turn waits a moment
  * for that answer (`pane.queued`) rather than falling back to another tab's
@@ -7905,7 +8097,7 @@ function sendMessage() {
   // While this tab's own turn runs, this button is Stop: sending another
   // message would put two turns in one chat.
   if (pane.runningMessageId) {
-    post({ op: "cancel", chatId: pane.activeChatId || "" });
+    stopTurn(pane);
     return;
   }
   const pendingRewrite = pane.pendingRewrite;
@@ -8361,6 +8553,7 @@ function renderChatTabs() {
     if (els.appTitle.textContent !== title) els.appTitle.textContent = title;
   }
   if (panes.length < 2) {
+    hideChatTabTip();
     els.chatTabsRow.hidden = true;
     els.chatTabList.replaceChildren();
     els.chatTabSignature = "";
@@ -8380,6 +8573,9 @@ function renderChatTabs() {
     ]),
   );
   if (signature === els.chatTabSignature) return;
+  // The anchor tab is about to be rebuilt; do not leave a stale floating tip
+  // orphaned on the body.
+  hideChatTabTip();
   els.chatTabSignature = signature;
   els.chatTabList.replaceChildren();
   for (const pane of panes) {
@@ -8397,6 +8593,13 @@ function renderChatTabs() {
     button.type = "button";
     button.className = "chat-tab-label";
     button.textContent = label;
+    // The strip ellipsizes long conversation names: hovering or focusing the
+    // tab opens a floating tip with the complete title instead of waiting for
+    // a native title tooltip (which the sandboxed page never shows promptly).
+    tab.addEventListener("mouseenter", () => showOptionTip(button, label, "chat-tab-tip"));
+    tab.addEventListener("mouseleave", hideOptionTip);
+    tab.addEventListener("focusin", () => showOptionTip(button, label, "chat-tab-tip"));
+    tab.addEventListener("focusout", hideOptionTip);
     tab.appendChild(button);
     // A turn still running in the conversation behind its tab says so here.
     if (pane.runningMessageId || runningChats.has(pane.activeChatId)) {
@@ -9426,6 +9629,9 @@ els.input.addEventListener("keydown", (event) => {
 });
 
 els.send.addEventListener("click", sendMessage);
+// Scrolling the conversation strip moves its tabs out from under the floating
+// title tip; hide it rather than leave it pointing at an old position.
+els.chatTabsRow?.addEventListener("scroll", hideChatTabTip, { passive: true });
 els.expandBtn?.addEventListener("click", () => {
   setComposerExpanded(!els.composer.classList.contains("expanded"));
 });
@@ -9885,9 +10091,10 @@ if (window.openidea) {
         // No project is open in this window yet; the poll keeps asking.
         break;
       case "accepted": {
-        // The turn started in one of the tabs: the one whose placeholder pair
-        // matches, else the tab showing this chat.
+        // The turn started in one of the tabs: prefer the tab that already
+        // owns this chat, then the placeholder pair, then the chat lookup.
         const pane =
+          (message.chatId && panes.find((p) => p.pending && p.activeChatId === message.chatId)) ||
           panes.find((p) => p.pending && p.messages.some((m) => m.id === p.pending.tempAssistantId)) ||
           paneForEvent(message.chatId);
         if (!pane) break;
@@ -9895,6 +10102,7 @@ if (window.openidea) {
         const user = pane.messages.find((m) => m.id === pending.tempUserId);
         const assistant = pane.messages.find((m) => m.id === pending.tempAssistantId);
         if (user) user.id = message.userId;
+        let stopped = false;
         if (assistant) {
           // The keyed tree is indexed by id: hand the placeholder's node to the
           // real id, or the turn would start in a freshly built node while the
@@ -9907,11 +10115,29 @@ if (window.openidea) {
             pane.nodes.delete(previousId);
           }
           if (pane.runningMessageId === previousId) pane.runningMessageId = message.messageId;
+          // The user pressed Stop before `accepted` landed: keep the bubble
+          // settled and do not turn the composer back into Stop.
+          stopped = pane.stopping === previousId || pane.stopping === message.messageId;
+          if (stopped) {
+            // Keep the real id marked until `done` arrives so an in-flight
+            // stream batch for the stopped turn is ignored.
+            pane.stopping = message.messageId;
+            assistant.status = "cancelled";
+            if (!assistant.finishedAt) assistant.finishedAt = Date.now();
+            if (!assistant.error) assistant.error = "Stopped.";
+            assistant._renderRev = (assistant._renderRev || 0) + 1;
+          }
         }
         pane.pending = null;
         pane.activeChatId = message.chatId;
-        pane.runningMessageId = message.messageId;
-        markRunningChat(message.chatId, message.messageId);
+        if (!stopped) {
+          pane.stopping = "";
+          pane.runningMessageId = message.messageId;
+          markRunningChat(message.chatId, message.messageId);
+        } else {
+          pane.runningMessageId = null;
+          clearRunningChat(message.chatId);
+        }
         // The title settled from the first user line, so the tab names the
         // conversation as soon as it starts rather than staying "New chat".
         if (message.title && pane.chat) pane.chat.title = message.title;
