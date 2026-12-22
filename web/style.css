@@ -3622,51 +3622,96 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
    where a page's primary action belongs, so no footer row is drawn. */
 
 /* Editable model rows. Line one: drag, name, context, output, enable, remove.
-   Line two: the thinking levels, as chips — a compact two-line row instead of
-   one very wide line that forced horizontal scrolling in a tool window. */
+   Line two: image support and the thinking levels as chips — a compact
+   two-line row instead of one very wide line that forced horizontal scrolling
+   in a tool window. */
 .models-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
 .models-head-actions { display: flex; align-items: center; gap: 6px; }
 .model-cols-head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-top: 8px;
-  padding: 0 7px 0 4px;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 0 9px 0 8px;
   color: var(--fg-muted);
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.04em;
 }
-.model-cols-drag { flex: none; width: 10px; }
-.model-cols-fields { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; }
-.model-cols-name { flex: 1; min-width: 0; }
-.model-cols-num { flex: 0 0 66px; padding-left: 9px; }
+.model-cols-drag { flex: none; width: 14px; }
+.model-cols-fields { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.model-cols-name { flex: 1; min-width: 0; padding-left: 1px; }
+.model-cols-num { flex: 0 0 66px; }
 .model-cols-tail { flex: none; width: 41px; }
-.model-table { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.model-table { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .model-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 7px 6px 4px;
+  gap: 6px;
+  padding: 9px 9px 9px 8px;
   border: 1px solid var(--border-soft);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-toolbar);
   background: var(--bg);
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
-.model-row.off { opacity: 0.6; }
-.model-row.dragging { opacity: 0.4; }
-.model-row.drop-before { border-top-color: var(--accent); box-shadow: inset 0 2px 0 -1px var(--accent); }
-.model-row.drop-after { border-bottom-color: var(--accent); box-shadow: inset 0 -2px 0 -1px var(--accent); }
+.model-row:hover { border-color: var(--border-strong); }
+.model-row:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.model-row.off { background: color-mix(in srgb, var(--bg) 82%, var(--bg-elev)); }
+.model-row.off .model-fields,
+.model-row.off .model-drag { opacity: 0.55; }
+/* While a row is being dragged its ghost follows the pointer, and the row
+   itself stays in the list as an empty dashed slot. Neighbours glide past it
+   as it moves, so the spot the card will land in is already open. */
+.model-row.dragging {
+  background: transparent;
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
+  box-shadow: none;
+  transition: none;
+}
+.model-row.dragging > * { visibility: hidden; }
+/* The lifted card that follows the pointer while reordering. It is a clone
+   pinned to the viewport, so the slot stays open in the list while the whole
+   card visibly travels with the cursor. */
+.model-row-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9999;
+  margin: 0;
+  opacity: 0.97;
+  pointer-events: none;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  will-change: transform;
+  transition: none;
+}
+body.model-drag-active,
+body.model-drag-active * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
 .model-drag {
   flex: none;
-  width: 10px;
+  align-self: stretch;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
   color: var(--fg-faint);
   font-size: 10px;
   line-height: 1;
   letter-spacing: -2px;
   cursor: grab;
   user-select: none;
+  touch-action: none;
+  transition: color var(--dur-fast) var(--ease);
 }
-.model-fields { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.model-drag:hover { color: var(--fg-muted); }
+.model-row.dragging .model-drag { cursor: grabbing; }
+.model-fields { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
 /* Model card actions stay pinned to the right edge, matching the provider
    cards' actions; the fields take whatever width is left. */
 .model-actions {
@@ -3676,16 +3721,40 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   gap: 7px;
   margin-left: auto;
 }
-.model-fields-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.model-name { flex: 1 1 auto; min-width: 0; height: 24px; }
-.model-num { flex: 0 0 66px; width: 66px; height: 24px; padding: 0 7px; font-size: var(--fs-tiny); }
+.model-fields-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.model-name { flex: 1 1 auto; min-width: 0; height: 26px; font-weight: 500; }
+.model-num { flex: 0 0 66px; width: 66px; height: 26px; padding: 0 7px; font-size: var(--fs-tiny); }
+.model-options-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.model-images {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-toolbar);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 10px;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.model-images:hover { color: var(--fg-strong); border-color: var(--border-strong); }
+.model-images:has(input:checked) {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border-strong));
+  color: var(--fg-strong);
+}
+.model-images input { margin: 0; width: 12px; height: 12px; }
 .model-thinking-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .model-thinking-line::before { content: attr(data-label); flex: none; color: var(--fg-faint); font-size: 10px; }
-.model-thinking { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.model-thinking { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .thinking-chip {
   flex: none;
-  height: 19px;
-  padding: 0 7px;
+  height: 20px;
+  padding: 0 8px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-toolbar);
   background: transparent;
@@ -3914,13 +3983,12 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--focus-ring); out
   .model-cols-head { display: none; }
   .model-table { margin-top: 6px; }
   .model-row { align-items: flex-start; }
-  .model-drag { padding-top: 5px; }
   .model-fields-line { flex-wrap: wrap; }
   .model-name { flex: 1 1 100%; }
   .model-num { flex: 1 1 0; width: auto; min-width: 0; }
   .model-actions { align-items: flex-start; }
-  .model-enabled { margin-top: 5px; }
-  .model-remove { margin-top: 2px; }
+  .model-enabled { margin-top: 6px; }
+  .model-remove { margin-top: 3px; }
 }
 
 /* Medium tool windows: the rail folds back to glyphs (with its hover tips) so

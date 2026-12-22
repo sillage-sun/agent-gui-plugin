@@ -138,6 +138,7 @@ export const MESSAGES = {
     "composer.responding": "Writing…",
     "composer.toolRunning": "Running a tool…",
     "composer.hint": "Type @ to reference a file · Enter to send · Shift+Enter for a new line",
+    "composer.imagesUnsupported": "Image input is off for model \"{model}\"; images in this message may not be recognized.",
 
     "msg.you": "You",
     "msg.waiting": "Waiting for the agent…",
@@ -485,6 +486,8 @@ export const MESSAGES = {
     "provider.maxContext": "Context window, in K or M tokens (128K, 1M)",
     "provider.maxOutput": "Longest output, in K or M tokens (32K)",
     "provider.modelThinking": "Thinking levels this model supports",
+    "provider.modelImages": "Images",
+    "provider.modelImagesHint": "Whether this model accepts image input",
     "provider.enableModel": "Offer this model in the picker",
     "provider.modelsEmpty": "No models yet. Fetch them from the API or add them by hand.",
     "provider.modelCount": "{count} models",
@@ -694,6 +697,7 @@ export const MESSAGES = {
     "composer.responding": "正在撰写…",
     "composer.toolRunning": "正在执行工具…",
     "composer.hint": "输入 @ 引用文件 · Enter 发送 · Shift+Enter 换行",
+    "composer.imagesUnsupported": "模型「{model}」未开启图片支持，发送内容中的图片可能无法识别。",
 
     "msg.you": "你",
     "msg.waiting": "等待智能体响应…",
@@ -1040,6 +1044,8 @@ export const MESSAGES = {
     "provider.maxContext": "最大上下文，用 K 或 M 表示（128K、1M）",
     "provider.maxOutput": "最大输出，用 K 或 M 表示（32K）",
     "provider.modelThinking": "该模型支持的思考强度",
+    "provider.modelImages": "图片",
+    "provider.modelImagesHint": "该模型是否支持图片输入",
     "provider.enableModel": "在选择器中提供该模型",
     "provider.modelsEmpty": "暂无模型。可从 API 一键获取，或手动添加。",
     "provider.modelCount": "{count} 个模型",

@@ -1921,8 +1921,34 @@ impl AgentGui {
     }
 
     fn save_state(&mut self, project: &str) {
+        self.reconcile_evicted_chats();
         if let Some(state) = self.states.get(project) {
             let _ = store::save_state(project, state);
+        }
+    }
+
+    /// Drops history entries whose stored transcript was evicted to keep the
+    /// plugin inside the host's storage quota. Storage updates the stored
+    /// project state itself; this keeps the cached copy (and the tab set) from
+    /// writing the metadata back on the next save or snapshot.
+    fn reconcile_evicted_chats(&mut self) {
+        let evicted = store::take_evicted_chats();
+        if evicted.is_empty() {
+            return;
+        }
+        for (project, id) in evicted {
+            if let Some(state) = self.states.get_mut(&project) {
+                state.chats.retain(|chat| chat.id != id);
+                state.tabs.retain(|tab| tab != &id);
+                if state.active.as_deref() == Some(id.as_str()) {
+                    state.active = state
+                        .tabs
+                        .first()
+                        .cloned()
+                        .or_else(|| state.chats.first().map(|chat| chat.id.clone()));
+                }
+            }
+            self.tabs.remove(&id);
         }
     }
 
@@ -1943,6 +1969,7 @@ impl AgentGui {
         // the snapshot's `tabs` never carries a chat that was deleted or cannot
         // be found.
         let _ = self.ensure_chat(&project);
+        self.reconcile_evicted_chats();
         let mut payload = store::state_json(&project, self.ensure_state(&project));
         let object = payload.as_object_mut().expect("state is an object");
         object.insert("op".into(), json!("snapshot"));
@@ -1989,7 +2016,9 @@ impl AgentGui {
         };
         self.ensure_detection();
         self.ensure_default_agent(&project);
+        self.reconcile_evicted_chats();
         self.normalize_tabs(&project);
+        self.reconcile_evicted_chats();
         let mut payload = store::state_json(&project, self.ensure_state(&project));
         let object = payload.as_object_mut().expect("state is an object");
         object.insert("op".into(), json!("snapshot"));
@@ -2146,6 +2175,13 @@ impl AgentGui {
             .trim()
             .to_owned();
         let original_text = text.clone();
+        // UTF-16 offset of the composer caret (what a textarea's selectionStart
+        // reports): generated attachment reference lines are spliced there so an
+        // image reference lands where the reader placed the cursor.
+        let cursor = msg
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize);
         let msg_chat_id = msg
             .get("chatId")
             .and_then(Value::as_str)
@@ -2192,14 +2228,6 @@ impl AgentGui {
         for (index, path) in file_paths.iter().enumerate() {
             reference_lines.push(format!("[File #{}: `{}`]", index + 1, path));
         }
-        let display_text = if reference_lines.is_empty() {
-            text.clone()
-        } else if text.is_empty() {
-            reference_lines.join("\n")
-        } else {
-            format!("{text}\n\n{}", reference_lines.join("\n"))
-        };
-        text = display_text;
         // Which chat this turn belongs to (`chatId`), defaulting to the one on
         // screen. Several chats may run a turn each: that is what lets the panel
         // work on more than one conversation at a time.
@@ -2345,27 +2373,18 @@ impl AgentGui {
             }
         }
         if !carried_attachments.is_empty() {
-            let mut carried_reference_lines = Vec::new();
             let mut image_index = materialized.iter().filter(|item| item.image).count();
             for attachment in carried_attachments.iter().filter(|item| item.image) {
                 image_index += 1;
-                carried_reference_lines
-                    .push(format!("[Image #{image_index}: `{}`]", attachment.path));
+                reference_lines.push(format!("[Image #{image_index}: `{}`]", attachment.path));
             }
             let mut file_index = materialized.iter().filter(|item| !item.image).count();
             for attachment in carried_attachments.iter().filter(|item| !item.image) {
                 file_index += 1;
-                carried_reference_lines
-                    .push(format!("[File #{file_index}: `{}`]", attachment.path));
-            }
-            if !carried_reference_lines.is_empty() {
-                if text.is_empty() {
-                    text = carried_reference_lines.join("\n");
-                } else {
-                    text = format!("{text}\n\n{}", carried_reference_lines.join("\n"));
-                }
+                reference_lines.push(format!("[File #{file_index}: `{}`]", attachment.path));
             }
         }
+        text = with_attachment_references(&original_text, &reference_lines, cursor);
         let has_attachments = !materialized.is_empty() || !carried_attachments.is_empty();
         let attachment_note = if !has_attachments {
             String::new()
@@ -2458,8 +2477,8 @@ impl AgentGui {
         // the live chat is borrowed until the run takes it.
         let main_chat = !self.tabs.contains(&chat.id) && self.chat.is_none();
         self.record_chat(&project, &chat, main_chat);
-        self.save_state(&project);
         let _ = store::save_chat(&project, &mut chat);
+        self.save_state(&project);
         // The turn's chat is now owned by the run; the page shows it when it is
         // the visible one, and lists it either way.
         if self.chat.as_ref().is_none_or(|open| open.id == chat.id) {
@@ -3312,19 +3331,46 @@ impl AgentGui {
     fn pump(&mut self) {
         let ids: Vec<String> = self.runs.keys().cloned().collect();
         for id in ids {
-            self.pump_chat(&id);
+            let _ = self.pump_chat(&id);
         }
         if !self.runs.is_empty() {
             schedule_poll();
         }
     }
 
+    /// Drains running turns as far as their processes have data ready, used
+    /// when the instance is being torn down and the poll timer will not fire
+    /// again. A finished process whose output exceeds one wake's byte budget
+    /// must still be read through its exit status instead of being killed and
+    /// marked interrupted. A genuinely running turn stops the loop on a wake
+    /// that reads nothing; the wake cap keeps a continuously writing child
+    /// from holding teardown open forever.
+    fn drain_runs_for_shutdown(&mut self) {
+        const MAX_SHUTDOWN_WAKES: usize = 64;
+        let mut wakes = 0;
+        while !self.runs.is_empty() && wakes < MAX_SHUTDOWN_WAKES {
+            let ids: Vec<String> = self.runs.keys().cloned().collect();
+            let mut progressed = false;
+            for id in ids {
+                if self.pump_chat(&id) {
+                    progressed = true;
+                }
+            }
+            wakes += 1;
+            if !progressed {
+                break;
+            }
+        }
+    }
+
     /// The chat a run is writing to: the visible one, one held for a background
     /// turn, or one loaded from storage. Left in `self.chat`/`self.background`
     /// while the run keeps its own cursor (dialect buffers, usage) in `Run`.
-    fn pump_chat(&mut self, chat_id: &str) {
+    /// Returns whether this wake read anything from the child (so a shutdown
+    /// drain can tell a still-producing process from an idle one).
+    fn pump_chat(&mut self, chat_id: &str) -> bool {
         let Some(mut run) = self.runs.remove(chat_id) else {
-            return;
+            return false;
         };
         let main_chat = self.chat.as_ref().is_some_and(|open| open.id == chat_id);
         let project = run.project.clone();
@@ -3333,10 +3379,11 @@ impl AgentGui {
         let Some(mut chat) = self.take_chat(&project, chat_id) else {
             // The chat was deleted mid-run: stop quietly.
             let _ = run.child.kill();
-            return;
+            return false;
         };
         let mut events: Vec<AgentEvent> = Vec::new();
         let mut ended = false;
+        let mut read_any = false;
         for _ in 0..MAX_POLLS_PER_WAKE {
             let chunk = match run.child.poll(MAX_POLL_BYTES) {
                 Ok(chunk) => chunk,
@@ -3352,9 +3399,12 @@ impl AgentGui {
                         &error.to_string(),
                         false,
                     );
-                    return;
+                    return true;
                 }
             };
+            if !chunk.stdout.is_empty() || !chunk.stderr.is_empty() || chunk.status.is_some() {
+                read_any = true;
+            }
             // stderr carries two different things: ordinary diagnostics, kept
             // for the turn's error detail, and the dsh stream tap's delta lines
             // (see `agents::DSH_STREAM_TAP_JS`). The tap's lines are parsed into
@@ -3473,7 +3523,7 @@ impl AgentGui {
         if events.is_empty() && !ended {
             self.runs.insert(chat_id.to_owned(), run);
             self.restore_chat(&project, chat);
-            return;
+            return read_any;
         }
 
         let (project, chat_id, message_id) = (
@@ -3496,7 +3546,7 @@ impl AgentGui {
         let Some(message) = chat.messages.iter_mut().find(|m| m.id == message_id) else {
             self.runs.insert(chat_id.to_owned(), run);
             self.restore_chat(&project, chat);
-            return;
+            return read_any;
         };
         // Move the side lists out instead of cloning them on every poll: a
         // subagent row carries prompt and result text (up to 4 KB each), so
@@ -4101,6 +4151,7 @@ impl AgentGui {
         let text_len = message.text.len() + message.thinking.len();
         let activity_changed_any = activity_changed.todos || activity_changed.subagents;
         let due = ended
+            || done_seen
             || !tool_events.is_empty()
             || activity_changed_any
             || (subagent_live_changed || text_len != run.saved_len)
@@ -4164,6 +4215,7 @@ impl AgentGui {
             self.runs.insert(chat_id.clone(), run);
             self.restore_chat(&project, chat);
         }
+        read_any
     }
 
     fn op_open_chat(&mut self, id: &str) -> Result<(), Error> {
@@ -8269,6 +8321,106 @@ impl Plugin for AgentGui {
             }
         }
     }
+
+    /// The host is tearing the instance down (a plugin reinstall, an idle
+    /// reclaim or a closed window). Drain a turn whose process already finished
+    /// so a completed reply is persisted as done rather than reopening as an
+    /// interrupted one, flush all in-memory transcripts and project states
+    /// before the periodic save interval could swallow the last streamed
+    /// deltas, and settle any turn that is genuinely still running.
+    fn deactivate(&mut self) {
+        if !self.runs.is_empty() {
+            self.drain_runs_for_shutdown();
+        }
+        let run_projects: std::collections::HashMap<String, String> = self
+            .runs
+            .iter()
+            .map(|(id, run)| (id.clone(), run.project.clone()))
+            .collect();
+        let running_ids: std::collections::HashSet<String> = self.runs.keys().cloned().collect();
+        let mut touched_projects = std::collections::BTreeSet::new();
+        if let Some(project) = self.project.clone() {
+            touched_projects.insert(project.clone());
+            if let Some(chat) = self.chat.as_mut() {
+                // A streaming message with no live run left cannot finish any
+                // more: settle it instead of persisting a spinner.
+                if !running_ids.contains(&chat.id) {
+                    settle_idle_chat(chat);
+                }
+                let _ = store::save_chat(&project, chat);
+            }
+            for (id, chat) in self.background.iter_mut() {
+                let chat_project = run_projects.get(id).cloned().unwrap_or_else(|| project.clone());
+                touched_projects.insert(chat_project.clone());
+                if !running_ids.contains(id) {
+                    settle_idle_chat(chat);
+                }
+                let _ = store::save_chat(&chat_project, chat);
+            }
+        }
+        let running: Vec<String> = self.runs.keys().cloned().collect();
+        for chat_id in running {
+            let Some(run) = self.runs.remove(&chat_id) else {
+                continue;
+            };
+            let _ = run.child.kill();
+            let project = run.project;
+            touched_projects.insert(project.clone());
+            if let Some(mut chat) = self.take_chat(&project, &chat_id) {
+                for message in &mut chat.messages {
+                    settle_interrupted(message, "Interrupted when the panel closed.");
+                }
+                activity::settle_running_subagents(&mut chat.subagents, false);
+                chat.updated = now();
+                // Keep the list metadata in step with the settled transcript
+                // before the state itself is flushed below.
+                self.ensure_state(&project).touch_meta(&chat);
+                let _ = store::save_chat(&project, &mut chat);
+                self.restore_chat(&project, chat);
+            }
+        }
+        // Flush the project states too: a turn interrupted here settled its
+        // transcript, and history metadata (updated time, title, count) must
+        // not stay at the value from the last periodic save.
+        for project in touched_projects {
+            let _ = self.ensure_state(&project);
+            self.save_state(&project);
+        }
+        self.reconcile_evicted_chats();
+        // Stop every background child and timer so nothing outlives the
+        // instance the host is about to drop.
+        host::cancel_schedule(POLL_TIMER);
+        host::cancel_schedule(JOB_TIMER);
+        host::cancel_schedule(PROBE_TIMER);
+        host::cancel_schedule(VERSION_TIMER);
+        for task in self.probes.values_mut() {
+            if let Some(child) = task.child.take() {
+                let _ = child.kill();
+            }
+        }
+        self.probes.clear();
+        self.probe_queue.clear();
+        if let Some(run) = self.version_run.take() {
+            let _ = run.child.kill();
+        }
+        self.version_queue.clear();
+        if let Some(mut prep) = self.job_prep.take() {
+            if let Some(child) = prep.child.take() {
+                let _ = child.kill();
+            }
+        }
+        if let Some(mut job) = self.job.take() {
+            if let Some(child) = job.child.take() {
+                let _ = child.kill();
+            }
+        }
+        self.model_fetch = None;
+        self.title_fetch = None;
+        self.deferred_title_jobs.clear();
+        if let Some(run) = self.title_cli.take() {
+            let _ = run.cli.child.kill();
+        }
+    }
 }
 
 impl Views for AgentGui {
@@ -8373,7 +8525,7 @@ fn commit_diff(changes: &[CommitChange]) -> String {
 }
 
 /// The models a save form sent: objects with name/contextWindow/maxOutput/
-/// thinking/enabled. A bare string is accepted as a model name.
+/// thinking/images/enabled. A bare string is accepted as a model name.
 fn provider_models(list: &[Value]) -> Vec<store::ProviderModel> {
     list.iter()
         .filter_map(|item| match item {
@@ -8415,6 +8567,7 @@ fn provider_models(list: &[Value]) -> Vec<store::ProviderModel> {
                         .and_then(|n| u32::try_from(n).ok())
                         .or(Some(models::DEFAULT_MAX_OUTPUT)),
                     thinking,
+                    images: map.get("images").and_then(Value::as_bool).unwrap_or(true),
                     enabled: map.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 })
             }
@@ -10285,6 +10438,47 @@ struct MaterializedAttachment {
 
 const MAX_ATTACHMENT_BYTES: usize = 8 << 20;
 const MAX_ATTACHMENTS_TOTAL: usize = 16 << 20;
+
+/// Turns a UTF-16 code-unit offset (a textarea's `selectionStart`) into a byte
+/// index in `text`, clamped to its end so a stale caret can never panic.
+fn utf16_offset_to_byte(text: &str, offset: usize) -> usize {
+    let mut units = 0usize;
+    for (index, ch) in text.char_indices() {
+        if units >= offset {
+            return index;
+        }
+        units += ch.len_utf16();
+        if units >= offset {
+            return index + ch.len_utf8();
+        }
+    }
+    text.len()
+}
+
+/// Places the generated attachment reference lines at the caret the page sent.
+/// An absent caret, or a caret at the end of the text, keeps the original
+/// trailing block shape; a caret inside the text splices the references there.
+fn with_attachment_references(
+    text: &str,
+    lines: &[String],
+    cursor: Option<usize>,
+) -> String {
+    if lines.is_empty() {
+        return text.to_owned();
+    }
+    let block = lines.join("\n");
+    if text.is_empty() {
+        return block;
+    }
+    let Some(cursor) = cursor else {
+        return format!("{text}\n\n{block}");
+    };
+    let byte = utf16_offset_to_byte(text, cursor);
+    if byte >= text.len() {
+        return format!("{text}\n\n{block}");
+    }
+    format!("{}{}{}", &text[..byte], block, &text[byte..])
+}
 
 fn incoming_attachments(msg: &Value) -> Vec<IncomingAttachment> {
     let list = msg
@@ -12447,6 +12641,111 @@ mod tests {
         assert_eq!(path_parent(r"C:\zcode.cmd").as_deref(), Some(r"C:\"));
         assert_eq!(path_parent("/zcode").as_deref(), Some("/"));
         assert_eq!(path_name(r"C:\npm\zcode.cmd"), "zcode.cmd");
+    }
+
+    #[test]
+    fn attachment_references_splice_at_the_composer_cursor() {
+        assert_eq!(
+            with_attachment_references("look", &["[Image #1: `a.png`]".into()], None),
+            "look\n\n[Image #1: `a.png`]"
+        );
+        assert_eq!(
+            with_attachment_references("look", &["[Image #1: `a.png`]".into()], Some(4)),
+            "look\n\n[Image #1: `a.png`]"
+        );
+        assert_eq!(
+            with_attachment_references("看看 这个", &["[Image #1: `a.png`]".into()], Some(3)),
+            "看看 [Image #1: `a.png`]这个"
+        );
+        // A UTF-16 caret after an astral character maps to the right byte.
+        assert_eq!(
+            with_attachment_references("😀x", &["[Image #1: `a.png`]".into()], Some(2)),
+            "😀[Image #1: `a.png`]x"
+        );
+        assert_eq!(
+            with_attachment_references("", &["[Image #1: `a.png`]".into()], Some(0)),
+            "[Image #1: `a.png`]"
+        );
+    }
+
+    #[test]
+    fn sending_an_image_splices_its_reference_at_the_caret() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:bash",
+            "fs.write:/openidea/plugin-data/mock/files",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            let _ = Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation());
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat_id = gui.chat.as_ref().expect("chat").id.clone();
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"send","text":"看看 这个","cursor":3,"agent":"opencode","chatId":"{chat_id}","attachments":[{{"name":"shot.png","mime":"image/png","data":"aGk="}}]}}"#
+            ),
+        );
+        let chat = gui.chat.as_ref().expect("chat");
+        let user = &chat.messages[0];
+        assert!(
+            user.text.starts_with("看看 [Image #1: `") && user.text.ends_with("`]这个"),
+            "the reference lands at the caret: {}",
+            user.text
+        );
+        assert_eq!(user.display_text.as_deref(), Some("看看 这个"));
+        assert_eq!(user.attachments.len(), 1);
+        drive(&mut gui, &format!(r#"{{"op":"cancel","chatId":"{chat_id}"}}"#));
+    }
+
+    #[test]
+    fn deactivate_flushes_unsaved_transcript_and_settles_running_turns() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:bash",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        let drive = |gui: &mut AgentGui, text: &str| {
+            let _ = Views::handle(gui, VIEW, ViewEvent::Message(text.into()), &mock.invocation());
+        };
+        drive(&mut gui, r#"{"op":"ready"}"#);
+        let chat_id = gui.chat.as_ref().expect("chat").id.clone();
+        drive(
+            &mut gui,
+            &format!(
+                r#"{{"op":"send","text":"latest streamed text","agent":"opencode","chatId":"{chat_id}"}}"#
+            ),
+        );
+        if let Some(chat) = gui.chat.as_mut() {
+            if let Some(message) = chat
+                .messages
+                .iter_mut()
+                .find(|message| message.role == "assistant")
+            {
+                message.text = "latest streamed text".into();
+                message.status = "streaming".into();
+            }
+        }
+        gui.deactivate();
+        let saved = store::load_chat("/project", &chat_id).expect("saved chat");
+        let message = saved
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message persisted");
+        assert_eq!(message.text, "latest streamed text");
+        assert_eq!(message.status, "cancelled");
+        assert!(!message.error.is_empty());
+        assert!(mock.timers().is_empty(), "deactivate cancels pending timers");
     }
 
     #[test]

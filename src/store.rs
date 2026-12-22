@@ -55,7 +55,7 @@ pub struct Tool {
 /// and to know what the CLI can ask of it. The model's name is the only
 /// required field; the rest may come from the API, a known-model preset, or
 /// the user.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
     pub name: String,
@@ -69,9 +69,26 @@ pub struct ProviderModel {
     /// Empty means the panel offers its default set.
     #[serde(default)]
     pub thinking: Vec<String>,
+    /// Whether the model accepts image input. On by default, including for
+    /// models saved before this flag existed.
+    #[serde(default = "yes")]
+    pub images: bool,
     /// Disabled models stay configured but are not offered in the picker.
     #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+impl Default for ProviderModel {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            context_window: None,
+            max_output: None,
+            thinking: Vec::new(),
+            images: true,
+            enabled: true,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -530,7 +547,24 @@ impl Message {
                     truncate(&mut self.text, limit);
                 }
             } else {
-                truncate(&mut self.text, limit);
+                // A reference spliced at the composer caret can sit mid-text
+                // instead of on a trailing line; preserve those too.
+                let (stripped, refs) = strip_attachment_references(&self.text);
+                if !refs.is_empty() && !stripped.trim().is_empty() {
+                    let references = refs.join("\n");
+                    let separator = "\n\n";
+                    let fixed = references.len() + separator.len();
+                    if fixed + TRUNCATION_SUFFIX.len() < limit {
+                        let mut body = stripped;
+                        truncate(&mut body, limit - fixed - TRUNCATION_SUFFIX.len());
+                        let body = body.trim_end();
+                        self.text = format!("{body}{separator}{references}");
+                    } else {
+                        truncate(&mut self.text, limit);
+                    }
+                } else {
+                    truncate(&mut self.text, limit);
+                }
             }
         }
         if let Some(display) = self.display_text.as_mut() {
@@ -1194,6 +1228,288 @@ fn chat_key(project: &str, chat: &str) -> String {
     format!("agent-gui/chat/{project}/{chat}")
 }
 
+/// The host caps one plugin's key-value store at 64 MiB. Transcripts can grow
+/// far past that across many projects and long chats, and a rejected write
+/// silently lost the newest messages while the small project state still
+/// recorded the old title and count — after a reinstall the history row opened
+/// empty. Critical writes therefore reclaim space before giving up: change
+/// diff texts first (auxiliary), then unreferenced chats, then the oldest
+/// history entries (never the chat being written or an open tab).
+const STORAGE_LIMIT_BYTES: usize = 64 << 20;
+/// Extra room freed on reclaim so the next streamed save does not immediately
+/// hit the limit again.
+const STORAGE_HEADROOM_BYTES: usize = 4 << 20;
+const STATE_PREFIX: &str = "agent-gui/state/";
+const CHAT_PREFIX: &str = "agent-gui/chat/";
+const CHANGE_TEXT_PREFIX: &str = "agent-gui/change-text/";
+
+// Chats whose stored records were evicted to make room. The plugin keeps its
+// own in-memory project states, so it drains this list before serializing
+// state or a snapshot and drops the evicted entries there too; otherwise the
+// next state save would list a history row whose transcript no longer exists.
+// Thread-local keeps parallel tests from draining each other's entries (the
+// wasm plugin itself runs on one thread).
+thread_local! {
+    static EVICTED_CHATS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drains the `(project, chat id)` pairs evicted since the last call.
+pub fn take_evicted_chats() -> Vec<(String, String)> {
+    EVICTED_CHATS.with(|list| std::mem::take(&mut *list.borrow_mut()))
+}
+
+fn record_evicted_chat(project: &str, chat: &str) {
+    EVICTED_CHATS.with(|list| {
+        list.borrow_mut()
+            .push((project.to_owned(), chat.to_owned()));
+    });
+}
+
+fn is_storage_full(error: &crate::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("storage is limited") || text.contains("64 mib")
+}
+
+/// One pass over the plugin's storage: usage totals plus the reclaim
+/// candidates sized as we go. The host has to read every stored file just to
+/// list its key, so repeating `keys(prefix)` scans would read the whole 64 MiB
+/// store several times on every quota rejection.
+struct StorageSnapshot {
+    total_usage: usize,
+    old_size: usize,
+    change_keys: Vec<(String, usize)>,
+    chat_keys: Vec<(String, usize)>,
+    chat_sizes: std::collections::HashMap<String, usize>,
+    protected: std::collections::HashSet<String>,
+    referenced: std::collections::HashSet<String>,
+    chat_ages: std::collections::HashMap<String, u64>,
+    /// `(updated, chat key, project, chat id)` for recorded history entries.
+    history: Vec<(u64, String, String, String)>,
+    unparsed_prefixes: Vec<String>,
+}
+
+fn scan_storage(protected_key: &str) -> StorageSnapshot {
+    let mut snapshot = StorageSnapshot {
+        total_usage: 0,
+        old_size: 0,
+        change_keys: Vec::new(),
+        chat_keys: Vec::new(),
+        chat_sizes: std::collections::HashMap::new(),
+        protected: std::collections::HashSet::new(),
+        referenced: std::collections::HashSet::new(),
+        chat_ages: std::collections::HashMap::new(),
+        history: Vec::new(),
+        unparsed_prefixes: Vec::new(),
+    };
+    snapshot.protected.insert(protected_key.to_owned());
+    for key in crate::host::storage::keys("").unwrap_or_default() {
+        let Some(value) = crate::host::storage::get(&key).ok().flatten() else {
+            continue;
+        };
+        let size = key.len().saturating_add(value.len());
+        snapshot.total_usage = snapshot.total_usage.saturating_add(size);
+        if key == protected_key {
+            snapshot.old_size = size;
+        }
+        if key.starts_with(STATE_PREFIX) {
+            snapshot.protected.insert(key.clone());
+            let Ok(state) = serde_json::from_str::<ProjectState>(&value) else {
+                if let Some(project) = key.strip_prefix(STATE_PREFIX) {
+                    snapshot.unparsed_prefixes.push(format!("{CHAT_PREFIX}{project}/"));
+                }
+                continue;
+            };
+            let project = key.strip_prefix(STATE_PREFIX).unwrap_or_default().to_owned();
+            for meta in &state.chats {
+                let chat_store_key = chat_key(&project, &meta.id);
+                snapshot.referenced.insert(chat_store_key.clone());
+                snapshot.chat_ages.insert(format!("{project}/{}", meta.id), meta.updated);
+                snapshot.history.push((
+                    meta.updated,
+                    chat_store_key,
+                    project.clone(),
+                    meta.id.clone(),
+                ));
+            }
+            for id in state.tabs.iter().chain(state.active.iter()) {
+                let chat_store_key = chat_key(&project, id);
+                snapshot.referenced.insert(chat_store_key.clone());
+                snapshot.protected.insert(chat_store_key);
+            }
+        } else if key.starts_with(CHANGE_TEXT_PREFIX) {
+            snapshot.change_keys.push((key, size));
+        } else if key.starts_with(CHAT_PREFIX) {
+            snapshot.chat_sizes.insert(key.clone(), size);
+            snapshot.chat_keys.push((key, size));
+        }
+    }
+    snapshot
+}
+
+fn remove_chat_from_stored_state(project: &str, chat_id: &str) {
+    let key = state_key(project);
+    let Some(json) = crate::host::storage::get(&key).ok().flatten() else {
+        return;
+    };
+    let Ok(mut state) = serde_json::from_str::<ProjectState>(&json) else {
+        return;
+    };
+    state.chats.retain(|chat| chat.id != chat_id);
+    state.tabs.retain(|tab| tab != chat_id);
+    if state.active.as_deref() == Some(chat_id) {
+        state.active = state
+            .tabs
+            .first()
+            .cloned()
+            .or_else(|| state.chats.first().map(|chat| chat.id.clone()));
+    }
+    if let Ok(json) = serde_json::to_string(&state) {
+        let _ = crate::host::storage::set(&key, &json);
+    }
+}
+
+fn remove_scanned_entry(key: &str, size: usize) -> usize {
+    if size > 0 && crate::host::storage::delete(key).is_ok() {
+        size
+    } else {
+        0
+    }
+}
+
+/// Frees at least `bytes_to_free` from the plugin's storage, returning the
+/// bytes actually removed and the history entries evicted. Only transcripts
+/// and their diff texts are touched; settings, providers, project states and
+/// the key being written stay put.
+#[cfg(test)]
+fn reclaim_storage(protected_key: &str, bytes_to_free: usize) -> (usize, Vec<(String, String)>) {
+    if bytes_to_free == 0 {
+        return (0, Vec::new());
+    }
+    let snapshot = scan_storage(protected_key);
+    reclaim_from_snapshot(snapshot, bytes_to_free)
+}
+
+fn reclaim_from_snapshot(
+    snapshot: StorageSnapshot,
+    bytes_to_free: usize,
+) -> (usize, Vec<(String, String)>) {
+    if bytes_to_free == 0 {
+        return (0, Vec::new());
+    }
+    let StorageSnapshot {
+        change_keys,
+        chat_keys,
+        chat_sizes,
+        protected,
+        referenced,
+        chat_ages,
+        mut history,
+        unparsed_prefixes,
+        ..
+    } = snapshot;
+    let mut freed = 0usize;
+    let mut evicted = Vec::new();
+
+    // 1. Change diff texts: auxiliary data, oldest chats' first.
+    let mut change_keys = change_keys;
+    change_keys.sort_by(|a, b| {
+        let age = |key: &str| -> u64 {
+            key.strip_prefix(CHANGE_TEXT_PREFIX)
+                .and_then(|rest| rest.split_once("::").map(|(chat_path, _)| chat_path))
+                .and_then(|chat_path| chat_ages.get(chat_path).copied())
+                .unwrap_or(0)
+        };
+        age(&a.0).cmp(&age(&b.0)).then_with(|| a.0.cmp(&b.0))
+    });
+    for (key, size) in change_keys {
+        if freed >= bytes_to_free {
+            break;
+        }
+        if protected.contains(&key) {
+            continue;
+        }
+        freed = freed.saturating_add(remove_scanned_entry(&key, size));
+    }
+
+    // 2. Chat records no project state references (dropped from the capped
+    //    history list, or left over from a deleted state).
+    if freed < bytes_to_free {
+        for (key, size) in chat_keys {
+            if freed >= bytes_to_free {
+                break;
+            }
+            if protected.contains(&key)
+                || referenced.contains(&key)
+                || unparsed_prefixes.iter().any(|prefix| key.starts_with(prefix))
+            {
+                continue;
+            }
+            freed = freed.saturating_add(remove_scanned_entry(&key, size));
+        }
+    }
+
+    // 3. Oldest history entries. Their metadata leaves the stored project
+    //    state with the record so history cannot show an empty chat.
+    if freed < bytes_to_free {
+        history.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, key, project, id) in history {
+            if freed >= bytes_to_free {
+                break;
+            }
+            if protected.contains(&key) {
+                continue;
+            }
+            let size = chat_sizes.get(&key).copied().unwrap_or(0);
+            if size == 0 {
+                continue;
+            }
+            let removed = remove_scanned_entry(&key, size);
+            if removed == 0 {
+                continue;
+            }
+            remove_chat_from_stored_state(&project, &id);
+            record_evicted_chat(&project, &id);
+            evicted.push((project, id));
+            freed = freed.saturating_add(removed);
+        }
+    }
+    (freed, evicted)
+}
+
+/// Writes one critical storage entry, reclaiming auxiliary/old data when the
+/// host rejects the write for exceeding its 64 MiB plugin budget. Returns the
+/// history entries evicted for the write.
+fn set_with_reclaim(key: &str, value: &str) -> Result<Vec<(String, String)>, crate::Error> {
+    match crate::host::storage::set(key, value) {
+        Ok(()) => return Ok(Vec::new()),
+        Err(error) if !is_storage_full(&error) => return Err(error),
+        Err(_) => {}
+    }
+    let value_size = key.len().saturating_add(value.len());
+    // One scan gives both the current usage and every reclaim candidate.
+    let snapshot = scan_storage(key);
+    let base = snapshot.total_usage.saturating_sub(snapshot.old_size);
+    let goal = STORAGE_LIMIT_BYTES
+        .saturating_sub(STORAGE_HEADROOM_BYTES)
+        .max(value_size);
+    let to_free = base
+        .saturating_add(value_size)
+        .saturating_sub(goal)
+        .max(1);
+    let (_, evicted) = reclaim_from_snapshot(snapshot, to_free);
+    match crate::host::storage::set(key, value) {
+        Ok(()) => Ok(evicted),
+        Err(error) => {
+            crate::host::log(
+                crate::LogLevel::Warn,
+                &format!("agent-gui: could not save storage entry {key}: {error}"),
+            );
+            Err(error)
+        }
+    }
+}
+
 /// Permission modes the General preference accepts, least to most access.
 pub const PERMISSION_MODES: [&str; 4] = ["chat", "ask", "workspace-write", "full"];
 
@@ -1233,8 +1549,35 @@ pub fn load_state(project: &str) -> ProjectState {
 }
 
 pub fn save_state(project: &str, state: &ProjectState) -> Result<(), crate::Error> {
-    let json = serde_json::to_string(state).map_err(|e| crate::Error::Failed(e.to_string()))?;
-    crate::host::storage::set(&state_key(project), &json)
+    let key = state_key(project);
+    // If reclaim had to evict a history entry of this project, the serialized
+    // value still carries its metadata. Keep the state's cache consistent by
+    // removing the evicted entries and writing again (the stored state was
+    // already trimmed during reclamation).
+    let mut current = state.clone();
+    for _ in 0..2 {
+        let json = serde_json::to_string(&current).map_err(|e| crate::Error::Failed(e.to_string()))?;
+        let evicted = set_with_reclaim(&key, &json)?;
+        let mut changed = false;
+        for (evicted_project, id) in evicted {
+            if evicted_project == project {
+                current.chats.retain(|chat| chat.id != id);
+                current.tabs.retain(|tab| tab != &id);
+                if current.active.as_deref() == Some(id.as_str()) {
+                    current.active = current
+                        .tabs
+                        .first()
+                        .cloned()
+                        .or_else(|| current.chats.first().map(|chat| chat.id.clone()));
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 pub fn load_chat(project: &str, chat: &str) -> Option<Chat> {
@@ -1273,7 +1616,7 @@ pub fn save_chat(project: &str, chat: &mut Chat) -> Result<(), crate::Error> {
     };
     chat.trim();
     let json = serde_json::to_string(chat).map_err(|e| crate::Error::Failed(e.to_string()))?;
-    crate::host::storage::set(&chat_key(project, &chat.id), &json)?;
+    let _ = set_with_reclaim(&chat_key(project, &chat.id), &json)?;
     // Transcripts trimmed to their cap no longer reference the dropped turns;
     // their before/after blobs must not keep occupying the storage budget.
     for message_id in dropped {
@@ -1517,6 +1860,54 @@ fn split_attachment_references(text: &str) -> (&str, &str) {
     (body, references)
 }
 
+/// Length in bytes of one attachment reference at the start of `rest`, if it
+/// is the `[Image #N: `path`]` / `[File #N: `path`]` shape generated by
+/// `op_send`.
+fn attachment_reference_len(rest: &str) -> Option<usize> {
+    let after_bracket = rest.strip_prefix('[')?;
+    let after_kind = after_bracket
+        .strip_prefix("Image #")
+        .or_else(|| after_bracket.strip_prefix("File #"))?;
+    let digits = after_kind.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let after_digits = after_kind[digits..].strip_prefix(": `")?;
+    let close = after_digits.find("`]")?;
+    if after_digits[..close].contains(['\n', '\r']) {
+        return None;
+    }
+    Some(rest.len() - after_digits.len() + close + 2)
+}
+
+/// Removes attachment references wherever they sit in the text and returns the
+/// remaining body plus the references in order. Used when a reference was
+/// spliced into the middle of a message at the composer caret.
+fn strip_attachment_references(text: &str) -> (String, Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut body = String::with_capacity(text.len());
+    let mut refs = Vec::new();
+    let mut cursor = 0usize;
+    let mut copied = 0usize;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'[' {
+            if let Some(len) = attachment_reference_len(&text[cursor..]) {
+                body.push_str(&text[copied..cursor]);
+                refs.push(text[cursor..cursor + len].to_owned());
+                cursor += len;
+                copied = cursor;
+                continue;
+            }
+        }
+        cursor += 1;
+    }
+    if refs.is_empty() {
+        return (text.to_owned(), refs);
+    }
+    body.push_str(&text[copied..]);
+    (body, refs)
+}
+
 fn truncate(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
@@ -1707,6 +2098,7 @@ mod tests {
                 context_window: Some(200_000),
                 max_output: Some(32_000),
                 thinking: vec!["low".into(), "high".into()],
+                images: true,
                 enabled: false,
             }],
             enabled: true,
@@ -1949,6 +2341,27 @@ mod tests {
     }
 
     #[test]
+    fn trimming_keeps_attachment_references_spliced_mid_text() {
+        let limit = max_message_text();
+        let reference = "[Image #1: `/plugin/pasted-1-0-shot.png`]";
+        let mut message = Message::user(
+            "u1".into(),
+            format!("look {reference} {}", "x".repeat(limit + 200)),
+        );
+        message.trim();
+        assert!(
+            message.text.ends_with(reference),
+            "a mid-text reference is kept: {}",
+            &message.text[message.text.len().saturating_sub(80)..]
+        );
+        assert!(message.text.len() <= limit);
+        assert!(message.text.contains("(truncated)"));
+        let (stripped, refs) = strip_attachment_references("看看 [Image #1: `/plugin/a.png`]这个");
+        assert_eq!(stripped, "看看 这个");
+        assert_eq!(refs, vec!["[Image #1: `/plugin/a.png`]".to_owned()]);
+    }
+
+    #[test]
     fn oversized_tool_output_is_cut_at_a_char_boundary() {
         let mut message = Message::assistant("a1".into());
         message.tools.push(Tool {
@@ -1980,6 +2393,7 @@ mod tests {
                 context_window: Some(200_000),
                 max_output: Some(8_192),
                 thinking: vec!["low".into(), "high".into()],
+                images: false,
                 enabled: false,
             }],
             enabled: false,
@@ -2033,6 +2447,7 @@ mod tests {
         assert_eq!(loaded.models[0].context_window, Some(200_000));
         assert_eq!(loaded.models[0].max_output, Some(8_192));
         assert_eq!(loaded.models[0].thinking, vec!["low".to_owned(), "high".to_owned()]);
+        assert!(!loaded.models[0].images);
         assert!(!loaded.models[0].enabled);
         let settings = load_panel_settings();
         assert_eq!(settings.commit_agent, "claude");
@@ -2165,7 +2580,7 @@ pub fn load_providers() -> Vec<Provider> {
 
 pub fn save_providers(providers: &[Provider]) -> Result<(), crate::Error> {
     let json = serde_json::to_string(providers).map_err(|e| crate::Error::Failed(e.to_string()))?;
-    crate::host::storage::set(providers_key(), &json)
+    set_with_reclaim(providers_key(), &json).map(|_| ())
 }
 
 /// The panel's global preferences — the ones that are not per project. Kept in
@@ -2249,7 +2664,7 @@ pub fn save_permission_rules(
     rules: &[PermissionRule],
 ) -> Result<(), crate::Error> {
     let json = serde_json::to_string(rules).map_err(|e| crate::Error::Failed(e.to_string()))?;
-    crate::host::storage::set(&permission_rules_key(project), &json)
+    set_with_reclaim(&permission_rules_key(project), &json).map(|_| ())
 }
 
 pub fn load_panel_settings() -> PanelSettings {
@@ -2262,7 +2677,7 @@ pub fn load_panel_settings() -> PanelSettings {
 
 pub fn save_panel_settings(settings: &PanelSettings) -> Result<(), crate::Error> {
     let json = serde_json::to_string(settings).map_err(|e| crate::Error::Failed(e.to_string()))?;
-    crate::host::storage::set(panel_settings_key(), &json)
+    set_with_reclaim(panel_settings_key(), &json).map(|_| ())
 }
 
 /// Whether a finished turn should notify. A failure to read the record keeps
@@ -2654,6 +3069,7 @@ fn imported_model(item: &Value) -> Option<ProviderModel> {
                 context_window: token_limit("contextWindow"),
                 max_output: token_limit("maxOutput"),
                 thinking,
+                images: map.get("images").and_then(Value::as_bool).unwrap_or(true),
                 enabled: map.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             })
             .map(model_with_defaults)
@@ -2743,7 +3159,7 @@ pub fn load_version_cache() -> VersionCache {
 
 pub fn save_version_cache(cache: &VersionCache) {
     if let Ok(json) = serde_json::to_string(cache) {
-        let _ = crate::host::storage::set(VERSIONS_KEY, &json);
+        let _ = set_with_reclaim(VERSIONS_KEY, &json);
     }
 }
 
@@ -2844,12 +3260,82 @@ pub fn load_detection() -> DetectionCache {
 
 pub fn save_detection(cache: &DetectionCache) {
     if let Ok(json) = serde_json::to_string(cache) {
-        let _ = crate::host::storage::set(DETECTION_KEY, &json);
+        let _ = set_with_reclaim(DETECTION_KEY, &json);
     }
 }
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+
+    // `take_evicted_chats` drains process-wide state, so these two tests must
+    // not run against each other.
+    static RECLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn reclaiming_storage_deletes_diff_texts_before_transcripts() {
+        use openidea_plugin::mock::MockHost;
+        let _guard = RECLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let _ = take_evicted_chats();
+        let mut state = ProjectState::default();
+        let mut chat = Chat::new("recent".into(), "claude", "ask");
+        chat.updated = 5;
+        state.touch_meta(&chat);
+        state.tabs = vec!["recent".into()];
+        state.active = Some("recent".into());
+        save_state("/project", &state).unwrap();
+        save_chat("/project", &mut chat).unwrap();
+        let diff_key = "agent-gui/change-text//project/recent::m1::/a.txt".to_owned();
+        crate::host::storage::set(&diff_key, &"x".repeat(4096)).unwrap();
+
+        let freed = reclaim_storage(&chat_key("/project", "recent"), 1);
+        assert!(freed.0 > 0);
+        assert!(
+            crate::host::storage::get(&diff_key).unwrap().is_none(),
+            "auxiliary diff text is reclaimed first"
+        );
+        assert!(
+            load_chat("/project", "recent").is_some(),
+            "the transcript stays"
+        );
+    }
+
+    #[test]
+    fn reclaiming_storage_drops_oldest_history_and_keeps_tabs_and_current_chat() {
+        use openidea_plugin::mock::MockHost;
+        let _guard = RECLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _mock = MockHost::install().with_capabilities(&["storage"]);
+        let _ = take_evicted_chats();
+        let mut state = ProjectState::default();
+        for (id, updated) in [("tab", 1u64), ("old", 2), ("recent", 5)] {
+            let mut chat = Chat::new(id.into(), "claude", "ask");
+            chat.updated = updated;
+            chat.messages.push(Message::user("m".into(), id.to_owned()));
+            state.touch_meta(&chat);
+            save_chat("/project", &mut chat).unwrap();
+        }
+        state.tabs = vec!["tab".into()];
+        state.active = Some("tab".into());
+        save_state("/project", &state).unwrap();
+        let orphan_key = chat_key("/project", "orphan");
+        crate::host::storage::set(&orphan_key, "{}").unwrap();
+
+        reclaim_storage(&chat_key("/project", "recent"), 10_000);
+
+        assert!(crate::host::storage::get(&orphan_key).unwrap().is_none());
+        assert!(load_chat("/project", "old").is_none(), "oldest history goes first");
+        assert!(load_chat("/project", "recent").is_some(), "the chat being saved stays");
+        assert!(load_chat("/project", "tab").is_some(), "open tabs are never evicted");
+        let stored = load_state("/project");
+        assert!(stored.chats.iter().all(|chat| chat.id != "old"));
+        assert!(stored.chats.iter().any(|chat| chat.id == "recent"));
+        assert_eq!(stored.tabs, ["tab"]);
+        assert!(take_evicted_chats().contains(&("/project".into(), "old".into())));
+    }
 
     #[test]
     fn segments_are_trimmed_with_the_same_cap_as_the_text() {

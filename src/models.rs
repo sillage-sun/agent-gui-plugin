@@ -822,6 +822,7 @@ fn model_of(item: &Value) -> Option<ProviderModel> {
         context_window: context,
         max_output,
         thinking,
+        images: true,
         enabled: true,
     })
 }

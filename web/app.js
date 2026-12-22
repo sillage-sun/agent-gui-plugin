@@ -5935,6 +5935,7 @@ function openProviderForm(provider) {
     contextWindow: model.contextWindow ?? null,
     maxOutput: model.maxOutput ?? null,
     thinking: [...(model.thinking || [])],
+    images: model.images !== false,
     enabled: model.enabled !== false,
   }));
   els.providerExtraFormats.replaceChildren();
@@ -6035,8 +6036,8 @@ function showProviderFetchError(text) {
   els.providerFetchError.textContent = text;
 }
 
-/** Draws the editable model rows: name, context, output, thinking, enabled,
- * delete, and a drag handle for ordering.
+/** Draws the editable model rows: name, context, output, image input,
+ * thinking, enabled, delete, and a drag handle for ordering.
  *
  * Rows are keyed and patched, never rebuilt: the table used to be replaced on
  * every thinking-chip click, every enable toggle and every add/remove, which
@@ -6066,13 +6067,12 @@ function buildModelRow(row) {
   const item = document.createElement("div");
   item.className = `model-row${row.enabled ? "" : " off"}`;
   item.setAttribute("role", "listitem");
+  item.dataset.uid = row.uid || "";
 
   const handle = document.createElement("span");
   handle.className = "model-drag";
   handle.textContent = "⋮⋮";
-  // Only the handle drags: making the whole row `draggable` stopped the browser
-  // from letting the pointer select text inside the name/context/output inputs.
-  handle.draggable = true;
+  handle.title = t("provider.drag");
   item.appendChild(handle);
 
   const fields = document.createElement("div");
@@ -6119,8 +6119,26 @@ function buildModelRow(row) {
   fieldsLine.appendChild(outField);
   fields.appendChild(fieldsLine);
 
-  // The thinking levels: a second line of chips, so a narrow tool window keeps
-  // every control visible instead of scrolling sideways.
+  // The image toggle and thinking levels share a second line: image support
+  // sits to the left of the thinking chips so a narrow tool window keeps every
+  // control visible instead of scrolling sideways.
+  const optionsLine = document.createElement("div");
+  optionsLine.className = "model-options-line";
+
+  const imagesLabel = document.createElement("label");
+  imagesLabel.className = "model-images";
+  imagesLabel.title = t("provider.modelImagesHint");
+  const imagesBox = document.createElement("input");
+  imagesBox.type = "checkbox";
+  imagesBox.checked = row.images !== false;
+  imagesBox.addEventListener("change", () => {
+    row.images = imagesBox.checked;
+  });
+  const imagesText = document.createElement("span");
+  imagesText.textContent = t("provider.modelImages");
+  imagesLabel.append(imagesBox, imagesText);
+  optionsLine.appendChild(imagesLabel);
+
   const thinkingWrap = document.createElement("div");
   thinkingWrap.className = "model-thinking";
   const chips = new Map();
@@ -6142,14 +6160,17 @@ function buildModelRow(row) {
   thinkingLine.className = "model-thinking-line";
   thinkingLine.dataset.label = t("provider.thinkingLabel");
   thinkingLine.appendChild(thinkingWrap);
-  fields.appendChild(thinkingLine);
+  optionsLine.appendChild(thinkingLine);
+  fields.appendChild(optionsLine);
   item.appendChild(fields);
 
   const enabledLabel = document.createElement("label");
   enabledLabel.className = "model-enabled";
+  enabledLabel.title = t("provider.enableModel");
   const enabledBox = document.createElement("input");
   enabledBox.type = "checkbox";
   enabledBox.checked = row.enabled;
+  enabledBox.setAttribute("aria-label", t("provider.enableModel"));
   enabledBox.addEventListener("change", () => {
     row.enabled = enabledBox.checked;
     item.classList.toggle("off", !row.enabled);
@@ -6172,43 +6193,208 @@ function buildModelRow(row) {
   actions.append(enabledLabel, remove);
   item.appendChild(actions);
 
-  // Reorder by dragging the handle onto another row (dropped before or after
-  // it). The row owns the drop listeners; only the handle starts a drag.
-  handle.addEventListener("dragstart", (event) => {
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", row.uid);
-    item.classList.add("dragging");
-  });
-  handle.addEventListener("dragend", () => {
-    item.classList.remove("dragging");
-    list_modelRows().forEach((node) => node.classList.remove("drop-before", "drop-after"));
-  });
-  item.addEventListener("dragover", (event) => {
+  // Reorder by dragging the handle. Pointer events keep the gesture reliable
+  // inside the web view (native HTML5 drag-and-drop was unreliable there).
+  // The row itself stays in the list as an empty slot: as the lifted card
+  // crosses another slot's centre the slot swaps places, and the rows in
+  // between glide over with a FLIP transition so the landing spot opens up
+  // before the drop.
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    const rect = item.getBoundingClientRect();
-    const after = event.clientY > rect.top + rect.height / 2;
-    item.classList.toggle("drop-after", after);
-    item.classList.toggle("drop-before", !after);
-  });
-  item.addEventListener("dragleave", () => item.classList.remove("drop-before", "drop-after"));
-  item.addEventListener("drop", (event) => {
-    event.preventDefault();
-    const uid = event.dataTransfer.getData("text/plain");
-    const from = state.editingModels.findIndex((entry) => entry.uid === uid);
-    const to = state.editingModels.indexOf(row);
-    if (from < 0 || to < 0 || from === to) return;
-    const rect = item.getBoundingClientRect();
-    const after = event.clientY > rect.top + rect.height / 2;
-    const moved = state.editingModels.splice(from, 1)[0];
-    let target = after ? to + 1 : to;
-    if (from < target) target -= 1;
-    state.editingModels.splice(target, 0, moved);
-    renderModelRows();
+    const pointerId = event.pointerId;
+    const startY = event.clientY;
+    let dragging = false;
+    let captured = false;
+    let finished = false;
+    let ghost = null;
+    let grabX = 0;
+    let grabY = 0;
+    let cardHeight = 0;
+    const list = els.providerModels;
+    const rowsInDom = () => [...list.querySelectorAll(".model-row")];
+    const clearRowMotion = (nodes) => {
+      for (const node of nodes) {
+        node.style.transition = "";
+        node.style.transform = "";
+        node.style.willChange = "";
+      }
+    };
+    const liftCard = (startEvent) => {
+      const rect = item.getBoundingClientRect();
+      cardHeight = rect.height;
+      grabX = startEvent.clientX - rect.left;
+      grabY = startEvent.clientY - rect.top;
+      ghost = item.cloneNode(true);
+      ghost.classList.remove("dragging");
+      ghost.classList.add("model-row-ghost");
+      for (const control of ghost.querySelectorAll("input, button, select, textarea")) {
+        control.tabIndex = -1;
+      }
+      const liveInputs = item.querySelectorAll("input");
+      const ghostInputs = ghost.querySelectorAll("input");
+      for (let i = 0; i < liveInputs.length; i += 1) {
+        if (!ghostInputs[i]) break;
+        ghostInputs[i].value = liveInputs[i].value;
+        ghostInputs[i].checked = liveInputs[i].checked;
+      }
+      ghost.style.width = `${rect.width}px`;
+      ghost.style.height = `${rect.height}px`;
+      ghost.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
+      document.body.appendChild(ghost);
+      document.body.classList.add("model-drag-active");
+      item.classList.add("dragging");
+    };
+    const moveGhost = (moveEvent) => {
+      if (!ghost) return;
+      const x = moveEvent.clientX - grabX;
+      const y = moveEvent.clientY - grabY;
+      ghost.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    };
+    const moveSlot = (centerY) => {
+      const nodes = rowsInDom();
+      if (nodes.length < 2) return;
+      const style = getComputedStyle(list);
+      const gap = parseFloat(style.rowGap || style.gap) || 0;
+      let top = list.getBoundingClientRect().top +
+        (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.paddingTop) || 0);
+      let nearest = 0;
+      let best = Infinity;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const height = nodes[i].getBoundingClientRect().height;
+        const distance = Math.abs(centerY - (top + height / 2));
+        if (distance < best) {
+          best = distance;
+          nearest = i;
+        }
+        top += height + gap;
+      }
+      const current = nodes.indexOf(item);
+      if (current < 0 || nearest === current) return;
+
+      // Record where each row is right now (including any glide still in
+      // flight), then settle inline transforms so the new layout can be
+      // measured cleanly.
+      const beforeTop = new Map();
+      for (const node of nodes) beforeTop.set(node, node.getBoundingClientRect().top);
+      clearRowMotion(nodes);
+
+      const others = nodes.filter((node) => node !== item);
+      const reference = others[nearest] || null;
+      if (reference) list.insertBefore(item, reference);
+      else list.appendChild(item);
+
+      // Invert the layout jump: pin every row where it just was, then release
+      // the transform so the rows between old and new slot slide over.
+      for (const node of nodes) {
+        if (node === item) continue;
+        const delta = beforeTop.get(node) - node.getBoundingClientRect().top;
+        if (Math.abs(delta) < 0.5) continue;
+        node.style.transition = "none";
+        node.style.transform = `translateY(${delta}px)`;
+      }
+      void list.offsetHeight;
+      for (const node of nodes) {
+        if (node === item || !node.style.transform) continue;
+        node.style.willChange = "transform";
+        node.style.transition = "transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+        node.style.transform = "";
+      }
+    };
+    const move = (moveEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (!dragging) {
+        if (Math.abs(moveEvent.clientY - startY) < 4) return;
+        dragging = true;
+        liftCard(moveEvent);
+        if (!captured) {
+          try {
+            handle.setPointerCapture(pointerId);
+            captured = true;
+          } catch {
+            // Window listeners below still receive the gesture inside the window.
+          }
+        }
+      }
+      moveEvent.preventDefault();
+      moveGhost(moveEvent);
+      // Aim the slot with the card's own centre, so a grab near the handle's
+      // top edge still lands where the card visually sits.
+      moveSlot(moveEvent.clientY - grabY + cardHeight / 2);
+    };
+    const cleanup = (commit) => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("pointercancel", onPointerCancel, true);
+      window.removeEventListener("blur", onBlur, true);
+      handle.removeEventListener("lostpointercapture", onLostCapture);
+      if (captured) {
+        captured = false;
+        try {
+          handle.releasePointerCapture(pointerId);
+        } catch {
+          // Already released.
+        }
+      }
+      if (ghost) {
+        ghost.remove();
+        ghost = null;
+      }
+      document.body.classList.remove("model-drag-active");
+      if (!dragging) return;
+      const nodes = rowsInDom();
+      clearRowMotion(nodes);
+      item.classList.remove("dragging");
+      if (!commit) {
+        renderModelRows();
+        return;
+      }
+      const order = nodes.map((node) => node.dataset.uid || "");
+      const byUid = new Map(state.editingModels.map((row) => [row.uid, row]));
+      const next = [];
+      for (const uid of order) {
+        const movedRow = byUid.get(uid);
+        if (!movedRow) continue;
+        byUid.delete(uid);
+        next.push(movedRow);
+      }
+      for (const remaining of state.editingModels) {
+        if (byUid.has(remaining.uid)) next.push(remaining);
+      }
+      state.editingModels = next;
+      renderModelRows();
+    };
+    const onPointerUp = (upEvent) => {
+      if (upEvent.pointerId === pointerId) cleanup(true);
+    };
+    const onPointerCancel = (cancelEvent) => {
+      if (cancelEvent.pointerId === pointerId) cleanup(false);
+    };
+    const onBlur = () => cleanup(false);
+    const onLostCapture = (lostEvent) => {
+      if (lostEvent.pointerId === pointerId) cleanup(false);
+    };
+    // Capture immediately so pointerup/pointermove still reach us when the
+    // pointer leaves the window (a missed pointerup used to leave the ghost
+    // card and a hidden row behind).
+    try {
+      handle.setPointerCapture(pointerId);
+      captured = true;
+    } catch {
+      // Window listeners still cover gestures inside the window.
+    }
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onPointerCancel, true);
+    window.addEventListener("blur", onBlur, true);
+    handle.addEventListener("lostpointercapture", onLostCapture);
   });
 
   // What `refreshModelRow` needs to repaint without rebuilding inputs.
   item._modelChips = chips;
+  item._modelImages = imagesBox;
   return item;
 }
 
@@ -6216,6 +6402,7 @@ function buildModelRow(row) {
  * place. Inputs, listeners and the caret are untouched. */
 function refreshModelRow(item, row) {
   item.classList.toggle("off", !row.enabled);
+  if (item._modelImages) item._modelImages.checked = row.images !== false;
   const chips = item._modelChips;
   if (!chips) return;
   for (const [level, chip] of chips) {
@@ -6225,24 +6412,21 @@ function refreshModelRow(item, row) {
   }
 }
 
-function list_modelRows() {
-  return els.providerModels.querySelectorAll(".model-row");
-}
-
-/** Adds an empty model row, or brings back one the API listed but the user
- * removed, so a fetch result is never lost to a click. */
+/** Adds an empty model row at the top of the list, or brings back one the API
+ * listed but the user removed, so a fetch result is never lost to a click. */
 function addModelRow(name = "") {
-  state.editingModels.push({
+  state.editingModels.unshift({
     uid: `model-${++modelRowSeq}`,
     name,
     contextWindow: 1048576,
     maxOutput: 131072,
     thinking: [],
+    images: true,
     enabled: true,
   });
   renderModelRows();
   const inputs = els.providerModels.querySelectorAll(".model-name");
-  inputs[inputs.length - 1]?.focus();
+  inputs[0]?.focus();
 }
 
 /** Counter for model-row identities, so a row keeps its DOM while the list is
@@ -6256,6 +6440,7 @@ function saveProvider() {
       contextWindow: model.contextWindow,
       maxOutput: model.maxOutput,
       thinking: model.thinking,
+      images: model.images !== false,
       enabled: model.enabled,
     }))
     .filter((model) => model.name);
@@ -6323,12 +6508,14 @@ function mergeFetchedModels(fetched) {
       if (existing.contextWindow == null) existing.contextWindow = model.contextWindow ?? null;
       if (existing.maxOutput == null) existing.maxOutput = model.maxOutput ?? null;
       if (!existing.thinking.length) existing.thinking = [...(model.thinking || [])];
+      if (existing.images === undefined) existing.images = model.images !== false;
     } else {
       state.editingModels.push({
         name: model.name,
         contextWindow: model.contextWindow ?? null,
         maxOutput: model.maxOutput ?? null,
         thinking: [...(model.thinking || [])],
+        images: model.images !== false,
         enabled: model.enabled !== false,
       });
     }
@@ -7881,31 +8068,62 @@ function escapeRegExp(text) {
 /** Expands each inline chip present in `text`: path chips become the absolute
  * path reference the agent expects, and selection chips also carry the code
  * the user actually selected (including part of a line) while the composer
- * only showed the compact file + line chip. */
-function expandSelectionRefs(text, pane) {
+ * only showed the compact file + line chip. `caret` (UTF-16 offset in the
+ * composer value) is mapped through the same replacements so the attachment
+ * references the plugin splices in land at the reader's cursor. */
+function expandSelectionRefsWithCursor(text, pane, caret) {
   const selections = pane?.selectionTexts;
   const paths = pane?.pathRefs;
-  if (!text) return text;
+  if (!text) return { text, cursor: caret ?? 0 };
   const tokens = new Set();
   for (const token of paths?.keys() || []) tokens.add(token);
   for (const token of selections?.keys() || []) tokens.add(token);
   const ordered = [...tokens]
     .filter((token) => token && (paths?.get(token) || selections?.get(token)))
     .sort((a, b) => b.length - a.length);
-  if (!ordered.length) return text;
+  if (!ordered.length) return { text, cursor: caret ?? text.length };
   const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "g");
-  return text.replace(pattern, (token, offset, whole) => {
+  let delta = 0;
+  let cursor = caret ?? text.length;
+  let cursorInside = false;
+  const expanded = text.replace(pattern, (token, offset, whole) => {
     const outgoing = paths?.get(token) || token;
     const selected = selections?.get(token);
-    if (!selected) return outgoing;
-    const longest = (selected.match(/`+/g) || []).reduce((n, run) => Math.max(n, run.length), 0);
-    const fence = "`".repeat(Math.max(3, longest + 1));
-    // The closing fence must stand on its own line, or text following the chip
-    // would be swallowed into (or break) the code block.
-    const after = whole[offset + token.length] ?? "";
-    const tail = after === "" || after === "\n" ? "" : "\n";
-    return `${outgoing}\n\n${fence}\n${selected}\n${fence}${tail}`;
+    let replacement = outgoing;
+    if (selected) {
+      const longest = (selected.match(/`+/g) || []).reduce((n, run) => Math.max(n, run.length), 0);
+      const fence = "`".repeat(Math.max(3, longest + 1));
+      // The closing fence must stand on its own line, or text following the chip
+      // would be swallowed into (or break) the code block.
+      const after = whole[offset + token.length] ?? "";
+      const tail = after === "" || after === "\n" ? "" : "\n";
+      replacement = `${outgoing}\n\n${fence}\n${selected}\n${fence}${tail}`;
+    }
+    if (caret !== null && caret !== undefined && !cursorInside) {
+      if (offset + token.length <= caret) {
+        cursor += replacement.length - token.length;
+      } else if (offset < caret) {
+        cursor = offset + delta + replacement.length;
+        cursorInside = true;
+      }
+    }
+    delta += replacement.length - token.length;
+    return replacement;
   });
+  return { text: expanded, cursor };
+}
+
+/** The composer's current text plus the caret mapped into the trimmed text the
+ * turn is built from. */
+function composerDraftCaret() {
+  const value = els.input.value;
+  const rawText = value.trim();
+  const leading = value.length - value.trimStart().length;
+  const caret = Math.max(
+    0,
+    Math.min(rawText.length, (els.input.selectionStart ?? value.length) - leading),
+  );
+  return { rawText, caret };
 }
 
 /** The ranges of the inline reference chips rendered inside `value` (the same
@@ -8103,7 +8321,7 @@ function sendMessage() {
   const pendingRewrite = pane.pendingRewrite;
   const rewriteFrom = pendingRewrite?.rewriteFrom || "";
   const carryAttachments = pendingRewrite?.carryAttachments || [];
-  const rawText = els.input.value.trim();
+  const { rawText, caret } = composerDraftCaret();
   const attachments = pendingAttachments(pane);
   if (!rawText && !attachments.length && !carryAttachments.length) return;
   if (!pane.agent) {
@@ -8112,7 +8330,7 @@ function sendMessage() {
   }
   // Inline selection chips carry their exact selected code; expand them into
   // the turn the agent receives while the composer showed the compact chip.
-  const body = expandSelectionRefs(rawText, pane);
+  const { text: body, cursor } = expandSelectionRefsWithCursor(rawText, pane, caret);
   const displayBody = attachmentDisplayText(body, attachments);
   // The composer empties at once either way: the text is now the tab's turn.
   closeMention();
@@ -8136,16 +8354,40 @@ function sendMessage() {
       attachments,
       rewriteFrom,
       carryAttachments,
+      cursor,
     };
     return;
   }
-  dispatchTurn(pane, body, attachments, displayBody, rewriteFrom, carryAttachments);
+  dispatchTurn(pane, body, attachments, displayBody, rewriteFrom, carryAttachments, cursor);
+}
+
+/** Whether a turn's attachments (pasted or carried over by an edit) include an
+ * image. */
+function turnHasImage(attachments, carryAttachments = []) {
+  return [...(attachments || []), ...(carryAttachments || [])].some((item) => {
+    const kind = String(item?.kind || "");
+    const mime = String(item?.mime || "").toLowerCase();
+    return kind === "image" || mime.startsWith("image/") || item?.image === true;
+  });
+}
+
+/** Warns when the chosen model has image input switched off and the content
+ * being sent contains images. The turn still goes out; the hint says why the
+ * model may not understand the attachments. */
+function warnIfImagesUnsupported(pane, attachments, carryAttachments = []) {
+  if (!turnHasImage(attachments, carryAttachments)) return;
+  const provider = providerFor(pane.agent, pane);
+  const model = provider?.models?.find((entry) => entry.name === pane.model);
+  if (model && model.images === false) {
+    toast("warning", t("composer.imagesUnsupported", { model: model.name }));
+  }
 }
 
 /** Posts a ready turn and paints it optimistically. `body` already carries the
  * attached file references; `attachments` are pasted image/file bytes for the
  * plugin to materialise and reference by path. */
-function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteFrom = "", carryAttachments = []) {
+function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteFrom = "", carryAttachments = [], cursor = null) {
+  warnIfImagesUnsupported(pane, attachments, carryAttachments);
   const message = {
     op: "send",
     text: body,
@@ -8159,6 +8401,7 @@ function dispatchTurn(pane, body, attachments = [], displayBody = body, rewriteF
     provider: pane.provider || "",
     apiFormat: pane.apiFormat || "",
   };
+  if (typeof cursor === "number") message.cursor = cursor;
   if (attachments.length) message.attachments = attachments;
   if (rewriteFrom) {
     // Editing a question rewrites the branch from that turn: everything from
@@ -8704,6 +8947,7 @@ function applyTabChat(pane, chat) {
         queued.display || queued.body,
         queued.rewriteFrom || "",
         queued.carryAttachments || [],
+        queued.cursor ?? null,
       );
     }
   }
@@ -9167,19 +9411,20 @@ function enqueueMessage(pane) {
   const pendingRewrite = pane.pendingRewrite;
   const rewriteFrom = pendingRewrite?.rewriteFrom || "";
   const carryAttachments = pendingRewrite?.carryAttachments || [];
-  const rawText = els.input.value.trim();
+  const { rawText, caret } = composerDraftCaret();
   const attachments = pendingAttachments(pane);
   if (!rawText && !attachments.length && !carryAttachments.length) return;
   if (!pane.agent) {
     toast("warning", t("agent.noneSelected"));
     return;
   }
-  const body = expandSelectionRefs(rawText, pane);
+  const { text: body, cursor } = expandSelectionRefsWithCursor(rawText, pane, caret);
   const display = attachmentDisplayText(body, attachments);
   pane.queue.push({
     id: `${pane.id}-q${++pane.seq}`,
     text: body,
     raw: rawText,
+    cursor,
     selectionTexts: new Map(pane.selectionTexts),
     pathRefs: new Map(pane.pathRefs),
     display: display || attachmentDisplayText("", carryAttachments),
@@ -9207,7 +9452,7 @@ function drainQueue(pane) {
   const next = pane.queue.shift();
   if (!next) return;
   if (pane === currentPane()) renderQueue();
-  dispatchTurn(pane, next.text, next.attachments || [], next.display || next.text, next.rewriteFrom || "", next.carryAttachments || []);
+  dispatchTurn(pane, next.text, next.attachments || [], next.display || next.text, next.rewriteFrom || "", next.carryAttachments || [], next.cursor ?? null);
 }
 
 function relativePath(path) {
