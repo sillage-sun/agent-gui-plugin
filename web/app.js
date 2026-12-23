@@ -52,7 +52,7 @@ import {
   renderMarkdownInto,
   setProjectRoot,
 } from "./markdown.js";
-import { clearKnownPaths, pathExists, setKnownPaths } from "./paths.js";
+import { clearKnownPaths, pathExists, setKnownPaths, shortenPathLabels } from "./paths.js";
 import { applyTranslations, getLocale, setLocale, t } from "./i18n.js";
 import { agentIcon } from "./icons.js";
 import { codeDialog, confirmDialog, promptDialog, textDialog } from "./dialog.js";
@@ -2295,7 +2295,7 @@ function latestChangesMessage(pane = shownPane) {
 
 /** One changed-file row: the path area opens the file, the actions sit at its
  * right end. A row is a div, not a button, because it nests its own buttons. */
-function changeRow(change, message) {
+function changeRow(change, message, label = change.path) {
   const status = change.status || "modified";
   const kept = new Set(message?.changesKept || []);
   const reverted = new Set(message?.changesReverted || []);
@@ -2313,7 +2313,17 @@ function changeRow(change, message) {
   badge.textContent = status === "added" ? "A" : status === "deleted" ? "D" : status === "renamed" ? "R" : "M";
   const path = document.createElement("span");
   path.className = "change-path";
-  path.textContent = change.path;
+  path.title = change.path;
+  const labelText = String(label ?? change.path);
+  const cut = Math.max(labelText.lastIndexOf("/"), labelText.lastIndexOf("\\"));
+  if (cut > 0) {
+    const dir = document.createElement("span");
+    dir.className = "change-dir";
+    dir.textContent = labelText.slice(0, cut + 1);
+    path.append(dir, document.createTextNode(labelText.slice(cut + 1)));
+  } else {
+    path.textContent = labelText;
+  }
   open.append(badge, path);
   if (typeof change.added === "number" || typeof change.removed === "number") {
     const stat = document.createElement("span");
@@ -2458,7 +2468,8 @@ function renderChangesContent(message) {
 
   const list = document.createElement("div");
   list.className = "status-list";
-  for (const change of changes) list.appendChild(changeRow(change, message));
+  const labels = shortenPathLabels(changes.map((change) => change.path));
+  changes.forEach((change, index) => list.appendChild(changeRow(change, message, labels[index])));
   frag.appendChild(list);
   return frag;
 }

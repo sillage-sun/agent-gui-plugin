@@ -35,6 +35,7 @@ import {
   resolveProjectPath,
   setKnownPaths,
   setProjectRoot,
+  shortenPathLabels,
 } from "../web/paths.js";
 
 function translator(lang = "en") {
@@ -687,4 +688,26 @@ test("only existing project paths are clickable", () => {
   // `../` is not a `./` prefix and must survive for normalizePath to resolve.
   assert.equal(resolveProjectPath("../src/a.ts"), "D:\\repo\\..\\src\\a.ts");
   setProjectRoot("");
+});
+
+test("changed-file labels use the shortest unique path suffix", () => {
+  assert.deepEqual(
+    shortenPathLabels(["README.md", "src/app.ts", "docs/guide.md"]),
+    ["README.md", "app.ts", "guide.md"],
+  );
+  assert.deepEqual(
+    shortenPathLabels(["src/a/index.ts", "src/b/index.ts", "README.md"]),
+    ["a/index.ts", "b/index.ts", "README.md"],
+  );
+  assert.deepEqual(
+    shortenPathLabels(["x/src/index.ts", "y/src/index.ts", "src/other.ts"]),
+    ["x/src/index.ts", "y/src/index.ts", "other.ts"],
+  );
+  // Windows separators are preserved in labels; duplicates still differ.
+  assert.deepEqual(
+    shortenPathLabels(["a\\util.ts", "b\\util.ts"]),
+    ["a\\util.ts", "b\\util.ts"],
+  );
+  // Identical paths cannot be disambiguated; they simply keep their full text.
+  assert.deepEqual(shortenPathLabels(["src/a.ts", "src/a.ts"]), ["src/a.ts", "src/a.ts"]);
 });

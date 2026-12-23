@@ -1848,6 +1848,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.change-dir { color: var(--fg-muted); }
 .change-stat { flex: none; display: flex; gap: 6px; font-family: var(--font-mono); font-size: 10.5px; }
 .change-stat .add { color: var(--success); }
 .change-stat .del { color: var(--danger); }

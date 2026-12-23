@@ -73,6 +73,50 @@ export function setKnownPaths(files, options = {}) {
   return { added, removed };
 }
 
+/**
+ * Display labels for a list of changed files: each path is shortened to its
+ * file name, and only paths whose file name collides grow extra parent
+ * directories until every label is unique (or the whole path is shown).
+ * Returns labels in the same order as `paths`.
+ */
+export function shortenPathLabels(paths) {
+  const list = Array.isArray(paths) ? paths : [];
+  const parsed = list.map((value) => {
+    const raw = String(value ?? "");
+    const sep = raw.includes("\\") && !raw.includes("/") ? "\\" : "/";
+    const parts = raw.split(/[\\/]/).filter(Boolean);
+    return { parts, sep };
+  });
+  const labels = new Array(parsed.length).fill("");
+  let pending = parsed.map((_, index) => index).filter((index) => parsed[index].parts.length > 0);
+  let depth = 1;
+  while (pending.length > 0) {
+    const groups = new Map();
+    for (const index of pending) {
+      const { parts } = parsed[index];
+      const take = Math.min(depth, parts.length);
+      const key = parts.slice(parts.length - take).join("/");
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(index);
+    }
+    const next = [];
+    for (const [key, indexes] of groups) {
+      if (indexes.length === 1 || indexes.every((index) => parsed[index].parts.length <= depth)) {
+        for (const index of indexes) {
+          const { parts, sep } = parsed[index];
+          const take = Math.min(depth, parts.length);
+          labels[index] = parts.slice(parts.length - take).join(sep);
+        }
+      } else {
+        next.push(...indexes);
+      }
+    }
+    pending = next;
+    depth += 1;
+  }
+  return labels;
+}
+
 /** Drops the existence index (project closed / switched). */
 export function clearKnownPaths() {
   knownPaths = null;
