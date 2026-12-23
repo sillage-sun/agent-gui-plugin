@@ -2085,7 +2085,7 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
    inline reference spans add colour and a background without changing width. */
 .input-mirror {
   position: absolute;
-  z-index: 0;
+  z-index: 2;
   top: 0;
   left: 0;
   overflow: hidden;
@@ -2100,15 +2100,33 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   pointer-events: none;
   user-select: none;
 }
+/* Reference chips are atomic, button-like units over the transparent field:
+   the mirror stays transparent to pointer events except for the chip itself
+   (click to open the file) and its × control (click to remove). */
 .input-ref {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--fg-strong);
   border-radius: var(--radius-small);
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+.input-ref.clickable:hover {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
 }
 .input-ref-tick { color: transparent; }
-.input-ref-line { color: var(--fg-muted); }
+.input-ref-line { color: var(--fg-muted); pointer-events: none; }
+.input-ref-remove {
+  color: var(--fg-muted);
+  cursor: pointer;
+  border-radius: var(--radius-small);
+}
+.input-ref-remove:hover {
+  color: var(--fg-strong);
+  background: color-mix(in srgb, var(--fg) 16%, transparent);
+}
 
 /* The control row stays on one line: the merged configuration + model picker
    and the remaining dropdowns shrink with ellipsis labels instead of dropping

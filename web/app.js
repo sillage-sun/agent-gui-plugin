@@ -493,9 +493,13 @@ function createPane(id) {
      * the token text. The composer renders the compact file+line chip; the
      * turn sent to the agent carries this selected text as a code block. */
     selectionTexts: new Map(),
-    /** Inline path/selection chips displayed with a project-relative path,
-     * keyed by the token text, mapped to the absolute token the agent receives. */
+    /** Inline path/selection chips displayed with a short file name, keyed by
+     * the token text, mapped to the absolute token the agent receives. */
     pathRefs: new Map(),
+    /** Mappings of inline chips removed from the draft, keyed by token text so
+     * a native undo (Ctrl+Z) that restores the token also restores its target
+     * file and selected code. */
+    refHistory: new Map(),
     /** The chat's latest task list and subagent list (from the snapshot and
      * live stream updates), and the combined status panel's open state. */
     todos: [],
@@ -7965,8 +7969,41 @@ function autoGrow() {
 }
 
 /** Matches one inline reference token: a backtick path or a backtick path
- * followed by `(line N)` / `(lines A-B)`. */
-const INLINE_REF_PATTERN = "`([^`\\n]+)`(?: \\((?:line|lines) \\d+(?:-\\d+)?\\))?";
+ * followed by `(line N)` / `(lines A-B)`, optionally followed by the remove
+ * button marker (` ×`) every reference inserted by the composer carries. */
+const INLINE_REF_PATTERN = "`([^`\\n]+)`(?: \\((?:line|lines) \\d+(?:-\\d+)?\\))?(?: ×)?";
+const INLINE_REMOVE_MARK = " ×";
+
+/** Splits a matched token into its optional line suffix and remove marker. */
+function parseInlineRefToken(full, inner) {
+  let rest = full.slice(inner.length + 2);
+  let removable = false;
+  if (rest.endsWith(INLINE_REMOVE_MARK)) {
+    removable = true;
+    rest = rest.slice(0, -INLINE_REMOVE_MARK.length);
+  }
+  let startLine = 0;
+  let endLine = 0;
+  const range = /^ \((?:line|lines) (\d+)(?:-(\d+))?\)$/.exec(rest);
+  if (range) {
+    startLine = Number(range[1]);
+    endLine = range[2] ? Number(range[2]) : startLine;
+  }
+  return { suffix: rest, removable, startLine, endLine };
+}
+
+/** Parses a plain or composer token (`path` / `path` (lines A-B) [×]) for its
+ * target path and line range. Returns null when the text is not a reference. */
+function parseRefSource(source) {
+  const match = /^`([^`\n]+)`(?: \((?:line|lines) (\d+)(?:-(\d+))?\))?(?: ×)?$/.exec(String(source || ""));
+  if (!match) return null;
+  const startLine = match[2] ? Number(match[2]) : 0;
+  return {
+    path: match[1],
+    startLine,
+    endLine: match[3] ? Number(match[3]) : startLine,
+  };
+}
 
 /** Whether a backtick span in the composer is a reference chip rather than
  * ordinary Markdown inline code (`npm test`). A selection suffix or a token
@@ -7989,7 +8026,9 @@ function looksLikePath(text) {
 /** Paints the composer mirror with the same text as the field, styling every
  * backtick reference (`path` / `path` (line N)) as an inline chip. The spans
  * keep the exact token text (only the backtick ticks are transparent), so
- * wrapping and the caret keep matching the textarea byte for byte. */
+ * wrapping and the caret keep matching the textarea byte for byte. Each chip
+ * also carries its click target and, when the composer inserted it, the ×
+ * remove control after the rendered label. */
 function syncInputMirror() {
   const mirror = els.inputMirror;
   if (!mirror) return;
@@ -8002,27 +8041,10 @@ function syncInputMirror() {
   while ((match = ref.exec(value))) {
     const full = match[0];
     const inner = match[1];
-    const suffix = full.slice(inner.length + 2);
-    if (!isInlineRefToken(full, inner, suffix, pane)) continue;
+    const info = parseInlineRefToken(full, inner);
+    if (!isInlineRefToken(full, inner, info.suffix, pane)) continue;
     if (match.index > last) frag.appendChild(document.createTextNode(value.slice(last, match.index)));
-    const chip = document.createElement("span");
-    chip.className = "input-ref";
-    const tickOpen = document.createElement("span");
-    tickOpen.className = "input-ref-tick";
-    tickOpen.textContent = "`";
-    const body = document.createElement("span");
-    body.textContent = inner;
-    const tickClose = document.createElement("span");
-    tickClose.className = "input-ref-tick";
-    tickClose.textContent = "`";
-    chip.append(tickOpen, body, tickClose);
-    if (suffix) {
-      const lines = document.createElement("span");
-      lines.className = "input-ref-line";
-      lines.textContent = suffix;
-      chip.appendChild(lines);
-    }
-    frag.appendChild(chip);
+    frag.appendChild(createInlineRefChip(full, inner, info, match.index, pane));
     last = match.index + full.length;
   }
   if (last < value.length) frag.appendChild(document.createTextNode(value.slice(last)));
@@ -8036,6 +8058,127 @@ function syncInputMirror() {
   mirror.scrollTop = els.input.scrollTop;
 }
 
+/** One rendered inline reference chip. Its glyphs match the token characters
+ * one for one (ticks hidden, × visible), so the mirror keeps the field's
+ * wrapping and caret geometry; the chip itself is an atomic, clickable unit. */
+function createInlineRefChip(full, inner, info, start, pane) {
+  const chip = document.createElement("span");
+  chip.className = "input-ref";
+  const tickOpen = document.createElement("span");
+  tickOpen.className = "input-ref-tick";
+  tickOpen.textContent = "`";
+  const body = document.createElement("span");
+  body.className = "input-ref-body";
+  body.textContent = inner;
+  const tickClose = document.createElement("span");
+  tickClose.className = "input-ref-tick";
+  tickClose.textContent = "`";
+  chip.append(tickOpen, body, tickClose);
+  if (info.suffix) {
+    const lines = document.createElement("span");
+    lines.className = "input-ref-line";
+    lines.textContent = info.suffix;
+    chip.appendChild(lines);
+  }
+  const target = inlineRefTarget(pane, full);
+  if (target) {
+    chip.classList.add("clickable");
+    chip.title = target.path;
+    chip.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    chip.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      post({ op: "open", path: target.path, line: target.startLine || 0, column: 0 });
+    });
+  }
+  if (info.removable) {
+    const gap = document.createTextNode(" ");
+    const remove = document.createElement("span");
+    remove.className = "input-ref-remove";
+    remove.setAttribute("role", "button");
+    remove.setAttribute("aria-label", t("attachments.remove"));
+    remove.textContent = "×";
+    remove.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    remove.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      removeInlineChip(start, start + full.length, full);
+    });
+    chip.append(gap, remove);
+  }
+  return chip;
+}
+
+/** Resolves a relative reference path against the open project so the hover
+ * path and open action always use an absolute location. */
+function resolveRefPath(path) {
+  if (!path) return path;
+  if (/^[A-Za-z]:[\\/]/.test(path) || /^(?:\\\\|\/\/|\/)/.test(path)) return path;
+  const project = String(state.project || "").replace(/[\\/]+$/, "");
+  if (!project) return path;
+  if (state.project.includes("\\")) return `${project}\\${path.replace(/\//g, "\\")}`;
+  return `${project}/${path.replace(/\\/g, "/")}`;
+}
+
+/** The absolute target of one inline chip: the outgoing token registered by
+ * the composer when present, otherwise the displayed path itself. */
+function inlineRefTarget(pane, token) {
+  const outgoing = pane?.pathRefs?.get(token);
+  const parsed = parseRefSource(outgoing || token);
+  if (!parsed) return null;
+  return { ...parsed, path: resolveRefPath(parsed.path) };
+}
+
+/** Deletes a draft range through the browser's editing command stack when
+ * available, so Ctrl+Z can restore the removed chip text (and the archived
+ * reference mapping with it); falls back to assigning `value` directly. */
+function deleteComposerRange(start, end) {
+  const input = els.input;
+  const value = input.value;
+  input.focus();
+  input.setSelectionRange(start, end);
+  try {
+    document.execCommand("delete", false);
+  } catch {
+    // Older or restricted web views: fall back to a direct value edit.
+  }
+  if (input.value !== value) return true;
+  input.value = value.slice(0, start) + value.slice(end);
+  const caret = Math.min(start, input.value.length);
+  input.selectionStart = input.selectionEnd = caret;
+  return false;
+}
+
+/** Removes one inline chip from the draft by its value range (falling back to
+ * its token text if the offsets have gone stale), archiving its registered
+ * metadata and leaving the caret where the chip was. */
+function removeInlineChip(start, end, token) {
+  const input = els.input;
+  const value = input.value;
+  let from = start;
+  let to = end;
+  if (value.slice(from, to) !== token) {
+    const at = value.indexOf(token);
+    if (at < 0) return;
+    from = at;
+    to = at + token.length;
+  }
+  const pane = currentPane();
+  archiveInlineRef(pane, token);
+  deleteComposerRange(from, to);
+  restoreArchivedInlineRefs(pane, input.value);
+  input.selectionStart = input.selectionEnd = Math.min(from, input.value.length);
+  autoGrow();
+  updateMention();
+  input.focus();
+}
+
 function pathRefToken(path) {
   return `\`${path}\``;
 }
@@ -8045,10 +8188,42 @@ function selectionRefToken(path, startLine, endLine) {
   return `\`${path}\` (${lines})`;
 }
 
-/** Registers a path chip whose displayed token uses the project-relative path
- * while the outgoing turn carries the absolute path. */
+/** The token the composer holds: the plain reference plus the visible ×
+ * marker the mirror renders as its remove button (kept in the token so the
+ * textarea keeps matching the mirror width). */
+function composerRefToken(token) {
+  return `${token}${INLINE_REMOVE_MARK}`;
+}
+
+/** The shortest project-relative display name for a file that does not clash
+ * with another file already referenced in the draft: its basename, growing to
+ * the parent path only when two attached files share a filename. */
+function refDisplayName(pane, absolute) {
+  const rel = relativePath(absolute).replace(/\\/g, "/");
+  const parts = rel.split("/").filter(Boolean);
+  if (!parts.length) return rel || absolute;
+  for (let take = 1; take <= parts.length; take++) {
+    const candidate = parts.slice(parts.length - take).join("/");
+    let clash = false;
+    for (const token of pane?.pathRefs?.keys() || []) {
+      const displayed = parseRefSource(token);
+      if (!displayed || displayed.path !== candidate) continue;
+      const outgoing = parseRefSource(pane.pathRefs.get(token));
+      if (outgoing && outgoing.path !== absolute) {
+        clash = true;
+        break;
+      }
+    }
+    if (!clash) return candidate;
+  }
+  return rel || absolute;
+}
+
+/** Registers a path chip whose displayed token uses the file name (or a
+ * disambiguated relative name) while the outgoing turn carries the absolute
+ * path. */
 function registerPathRef(pane, absolute) {
-  const token = pathRefToken(relativePath(absolute));
+  const token = composerRefToken(pathRefToken(refDisplayName(pane, absolute)));
   pane.pathRefs.set(token, pathRefToken(absolute));
   return token;
 }
@@ -8056,7 +8231,9 @@ function registerPathRef(pane, absolute) {
 /** Registers a selection chip like `registerPathRef`, including its line
  * suffix, and keeps the selected code under the displayed token. */
 function registerSelectionRef(pane, absolute, startLine, endLine) {
-  const token = selectionRefToken(relativePath(absolute), startLine, endLine);
+  const token = composerRefToken(
+    selectionRefToken(refDisplayName(pane, absolute), startLine, endLine),
+  );
   pane.pathRefs.set(token, selectionRefToken(absolute, startLine, endLine));
   return token;
 }
@@ -8137,11 +8314,120 @@ function inlineChipRanges(value, pane) {
   while ((match = ref.exec(value))) {
     const full = match[0];
     const inner = match[1];
-    const suffix = full.slice(inner.length + 2);
-    if (!isInlineRefToken(full, inner, suffix, pane)) continue;
-    ranges.push({ start: match.index, end: match.index + full.length });
+    const info = parseInlineRefToken(full, inner);
+    if (!isInlineRefToken(full, inner, info.suffix, pane)) continue;
+    ranges.push({ start: match.index, end: match.index + full.length, token: full });
   }
   return ranges;
+}
+
+/** Removes an inline chip's mapping from the draft maps, keeping it in the
+ * tab's history so a native undo that restores the token re-attaches it. */
+function archiveInlineRef(pane, token) {
+  if (!pane || !token) return;
+  const outgoing = pane.pathRefs?.get(token);
+  const selected = pane.selectionTexts?.get(token);
+  if (outgoing === undefined && selected === undefined) return;
+  const history = pane.refHistory instanceof Map ? pane.refHistory : (pane.refHistory = new Map());
+  history.delete(token);
+  history.set(token, { outgoing, selected });
+  if (history.size > 200) {
+    history.delete(history.keys().next().value);
+  }
+  pane.pathRefs?.delete(token);
+  pane.selectionTexts?.delete(token);
+}
+
+/** Re-attaches archived mappings for tokens that are back in the draft value
+ * (native undo/redo restored them). Active mappings win over archived ones. */
+function restoreArchivedInlineRefs(pane, value) {
+  const history = pane?.refHistory;
+  if (!(history instanceof Map) || !history.size || !value) return;
+  for (const [token, entry] of [...history]) {
+    if (!value.includes(token)) continue;
+    if (entry.outgoing !== undefined && pane.pathRefs && !pane.pathRefs.has(token)) {
+      pane.pathRefs.set(token, entry.outgoing);
+    }
+    if (entry.selected !== undefined && pane.selectionTexts && !pane.selectionTexts.has(token)) {
+      pane.selectionTexts.set(token, entry.selected);
+    }
+    history.delete(token);
+  }
+}
+
+/** Drops registered chip metadata whose token is no longer in the draft (for
+ * example after a selection containing whole chips was replaced by typing),
+ * while remembering it for a possible undo; also re-attaches metadata for
+ * chips that an undo just brought back. */
+function pruneStaleInlineRefs(pane, value) {
+  if (!pane) return;
+  const tokens = new Set();
+  for (const token of pane.pathRefs?.keys() || []) tokens.add(token);
+  for (const token of pane.selectionTexts?.keys() || []) tokens.add(token);
+  for (const token of tokens) {
+    if (!value.includes(token)) archiveInlineRef(pane, token);
+  }
+  restoreArchivedInlineRefs(pane, value);
+}
+
+let composerComposing = false;
+
+/** Moves the caret over a whole inline chip on Left / Right, so a chip reads
+ * as one button-like unit and the caret only rests before or after it. */
+function moveCaretAcrossInlineChip(event) {
+  if (event.isComposing || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) {
+    return false;
+  }
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return false;
+  const input = els.input;
+  if (input.selectionStart !== input.selectionEnd) return false;
+  const value = input.value;
+  if (!value || !value.includes("`")) return false;
+  const chips = inlineChipRanges(value, currentPane());
+  if (!chips.length) return false;
+  const pos = input.selectionStart ?? 0;
+  if (event.key === "ArrowLeft") {
+    const chip = chips.find((item) => item.start < pos && pos <= item.end);
+    if (!chip) return false;
+    event.preventDefault();
+    input.selectionStart = input.selectionEnd = chip.start;
+    return true;
+  }
+  const chip = chips.find((item) => item.start <= pos && pos < item.end);
+  if (!chip) return false;
+  event.preventDefault();
+  input.selectionStart = input.selectionEnd = chip.end;
+  return true;
+}
+
+/** Snaps a collapsed caret out of an inline chip after mouse / vertical
+ * navigation, and widens a range boundary that cuts into a chip, so the caret
+ * can never sit in the middle of a rendered reference. */
+function snapCaretOutOfInlineChip() {
+  const input = els.input;
+  if (!input || composerComposing) return;
+  if (document.activeElement !== input) return;
+  const value = input.value;
+  if (!value || !value.includes("`")) return;
+  const start = input.selectionStart ?? 0;
+  const end = input.selectionEnd ?? start;
+  const chips = inlineChipRanges(value, currentPane());
+  if (!chips.length) return;
+  if (start !== end) {
+    let nextStart = start;
+    let nextEnd = end;
+    for (const chip of chips) {
+      if (chip.end <= nextStart || chip.start >= nextEnd) continue;
+      if (chip.start < nextStart) nextStart = chip.start;
+      if (chip.end > nextEnd) nextEnd = chip.end;
+    }
+    if (nextStart !== start || nextEnd !== end) input.setSelectionRange(nextStart, nextEnd);
+    return;
+  }
+  const chip = chips.find((item) => item.start < start && start < item.end);
+  if (!chip) return;
+  const target = start - chip.start <= chip.end - start ? chip.start : chip.end;
+  input.setSelectionRange(target, target);
 }
 
 /** Handles Delete / Backspace over a rendered inline chip (a selected file
@@ -8190,11 +8476,11 @@ function deleteInlineChip(event) {
   for (const chip of chips) {
     if (chip.end <= start || chip.start >= end) continue;
     const token = value.slice(chip.start, chip.end);
-    pane?.pathRefs?.delete(token);
-    pane?.selectionTexts?.delete(token);
+    archiveInlineRef(pane, token);
   }
-  input.value = value.slice(0, start) + value.slice(end);
-  input.selectionStart = input.selectionEnd = start;
+  deleteComposerRange(start, end);
+  restoreArchivedInlineRefs(pane, input.value);
+  input.selectionStart = input.selectionEnd = Math.min(start, input.value.length);
   autoGrow();
   updateMention();
   return true;
@@ -8339,6 +8625,7 @@ function sendMessage() {
   pane.attached = [];
   pane.selectionTexts = new Map();
   pane.pathRefs = new Map();
+  pane.refHistory = new Map();
   pane.pendingRewrite = null;
   renderFilebar();
   setComposerExpanded(false);
@@ -8665,6 +8952,7 @@ function unloadPaneChat(pane) {
   pane.attached = [];
   pane.selectionTexts = new Map();
   pane.pathRefs = new Map();
+  pane.refHistory = new Map();
   pane.queued = null;
   pane.queue = [];
   pane.pendingRewrite = null;
@@ -9436,6 +9724,7 @@ function enqueueMessage(pane) {
   pane.attached = [];
   pane.selectionTexts = new Map();
   pane.pathRefs = new Map();
+  pane.refHistory = new Map();
   pane.pendingRewrite = null;
   renderFilebar();
   setComposerExpanded(false);
@@ -9819,10 +10108,21 @@ async function copyText(text, button, iconOnly = false) {
 // ---------------------------------------------------------------- wiring
 
 els.input.addEventListener("input", () => {
+  pruneStaleInlineRefs(currentPane(), els.input.value);
   autoGrow();
   updateMention();
 });
 els.input.addEventListener("scroll", syncInputMirror);
+els.input.addEventListener("compositionstart", () => {
+  composerComposing = true;
+});
+els.input.addEventListener("compositionend", () => {
+  composerComposing = false;
+  snapCaretOutOfInlineChip();
+});
+els.input.addEventListener("keyup", snapCaretOutOfInlineChip);
+els.input.addEventListener("mouseup", snapCaretOutOfInlineChip);
+document.addEventListener("selectionchange", snapCaretOutOfInlineChip);
 els.input.addEventListener("paste", handleComposerPaste);
 els.input.addEventListener("dragover", (event) => {
   if (event.dataTransfer && Array.from(event.dataTransfer.types || []).includes("Files")) {
@@ -9858,6 +10158,7 @@ els.input.addEventListener("keydown", (event) => {
     closeMention();
     return;
   }
+  if (moveCaretAcrossInlineChip(event)) return;
   if (deleteInlineChip(event)) return;
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();

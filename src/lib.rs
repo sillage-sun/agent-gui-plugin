@@ -7988,7 +7988,7 @@ impl AgentGui {
                         .trim()
                         .to_owned()
                 };
-                if let Err(error) = store::set_commit_config(
+                match store::set_commit_config(
                     field("agent"),
                     field("provider"),
                     field("model"),
@@ -7997,7 +7997,17 @@ impl AgentGui {
                         .unwrap_or_default()
                         .to_owned(),
                 ) {
-                    self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+                    Ok(()) => {
+                        let text = if detect_locale() == "zh" {
+                            "提交信息设置已保存"
+                        } else {
+                            "Commit message settings saved"
+                        };
+                        self.send_to_page(&json!({ "op": "toast", "level": "info", "text": text }));
+                    }
+                    Err(error) => {
+                        self.send_to_page(&json!({ "op": "toast", "level": "error", "text": error.to_string() }));
+                    }
                 }
                 self.snapshot(json!({}));
                 Ok(())
