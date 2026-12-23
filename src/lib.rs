@@ -24,7 +24,7 @@ use agents::{Permission, Prompt};
 use openidea_plugin::host::{self, Command};
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    CommitChange, Error, HttpRequest, Invocation, LogLevel, NotificationAction,
+    CommitChange, Error, FileKind, HttpRequest, Invocation, LogLevel, NotificationAction,
     NotificationLevel, Plugin, StatusItem, register_plugin,
 };
 use parsers::Event as AgentEvent;
@@ -219,6 +219,9 @@ pub struct AgentGui {
     runs: std::collections::BTreeMap<String, Run>,
     /// Project files for @-mentions, read once per project.
     files: Option<Vec<String>>,
+    /// Whether the cached `files` list is the whole project (not truncated or
+    /// failed), so the page knows whether an absent path is really missing.
+    files_complete: bool,
     /// Installed agents and their versions, from the persisted cache.
     detected: Option<Vec<Detected>>,
     /// Agents waiting to be probed. Several probes run at once (up to
@@ -1363,6 +1366,7 @@ impl AgentGui {
         self.project = Some(root.to_owned());
         self.chat = None;
         self.files = None;
+        self.files_complete = false;
         self.tabs.clear();
         // Idle background chats of the old project are already in storage;
         // running ones stay so the pump can keep writing to them.
@@ -1387,6 +1391,7 @@ impl AgentGui {
         self.states.remove(&active);
         self.chat = None;
         self.files = None;
+        self.files_complete = false;
         self.tabs.clear();
         let runs = &self.runs;
         self.background.retain(|id, _| runs.contains_key(id));
@@ -4405,48 +4410,144 @@ impl AgentGui {
         self.snapshot(json!({}));
     }
 
-    fn op_files(&mut self, ctx: &Invocation) {
+    fn op_files(&mut self, ctx: &Invocation, refresh: bool) {
         let Ok(project) = self.ensure_project(ctx) else {
             return;
         };
-        if self.files.is_none() {
+        if self.files.is_none() || refresh {
             // `**/*` does not match files at the project root, and some
             // project indexes return nothing for it; `*` covers those.
+            const LIMIT: u32 = 3000;
             let mut files = Vec::new();
+            let mut complete = false;
             if let Some(project) = ctx.project() {
-                if let Ok(found) = project.find_files("**/*", 3000) {
-                    files = found;
+                match project.find_files("**/*", LIMIT) {
+                    Ok(found) => {
+                        complete = found.len() < LIMIT as usize;
+                        files = found;
+                    }
+                    Err(_) => {}
                 }
                 if files.is_empty() {
-                    files = project.find_files("*", 3000).unwrap_or_default();
+                    match project.find_files("*", LIMIT) {
+                        Ok(found) => {
+                            complete = found.len() < LIMIT as usize;
+                            files = found;
+                        }
+                        Err(_) => complete = false,
+                    }
                 }
             }
+            let root_prefix = format!("{}/", project.replace('\\', "/").trim_end_matches('/'));
+            // Windows paths compare case-insensitively, so a root returned in
+            // a different case than the file list must still strip.
+            let windows = {
+                let bytes = root_prefix.as_bytes();
+                (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                    || root_prefix.starts_with("//")
+            };
+            let prefix_lower = root_prefix.to_ascii_lowercase();
             files.retain(|path| {
                 let normalized = path.replace('\\', "/");
-                let normalized = normalized.trim_start_matches("./");
-                !normalized.starts_with(".git/")
-                    && !normalized.contains("/.git/")
-                    && !normalized.starts_with("node_modules/")
-                    && !normalized.contains("/node_modules/")
-                    && !normalized.starts_with("target/")
-                    && !normalized.contains("/target/")
+                let stripped;
+                let rel = if windows {
+                    let lower = normalized.to_ascii_lowercase();
+                    if lower.starts_with(&prefix_lower) {
+                        stripped = normalized[prefix_lower.len()..].to_owned();
+                        stripped.as_str()
+                    } else {
+                        normalized.as_str()
+                    }
+                } else {
+                    normalized.strip_prefix(&root_prefix).unwrap_or(&normalized)
+                };
+                let rel = rel.trim_start_matches("./");
+                !rel.starts_with(".git/")
+                    && !rel.contains("/.git/")
+                    && !rel.starts_with("node_modules/")
+                    && !rel.contains("/node_modules/")
+                    && !rel.starts_with("target/")
+                    && !rel.contains("/target/")
             });
+            if files.len() >= LIMIT as usize {
+                complete = false;
+            }
             self.files = Some(files);
+            self.files_complete = complete;
         }
         // Serialized straight from the cache: the file list is up to 3000 paths and
-    // the old clone copied every one of them on each `files` request.
-    let files = self.files.as_deref().unwrap_or(&[]);
-    let _ = project;
-    let _ = host::post_view_message(VIEW, &json!({ "op": "files", "files": files }).to_string());
+        // the old clone copied every one of them on each `files` request.
+        let files = self.files.as_deref().unwrap_or(&[]);
+        let _ = host::post_view_message(
+            VIEW,
+            &json!({
+                "op": "files",
+                "files": files,
+                "project": project,
+                "complete": self.files_complete,
+            })
+            .to_string(),
+        );
     }
 
-    fn op_open_location(&mut self, msg: &Value) {
-        let Some(path) = msg.get("path").and_then(Value::as_str) else {
+    /// Opens a path reference from the transcript. A file opens in the editor
+    /// at its line/column. A directory has no editor document and a missing
+    /// path cannot be opened, so those fall back to showing the location: the
+    /// project explorer is focused on the folder/file when the host can reveal
+    /// it, otherwise a toast names the path (with its line) so the click never
+    /// fails silently.
+    fn op_open_location(&mut self, ctx: &Invocation, msg: &Value) {
+        let Some(raw) = msg.get("path").and_then(Value::as_str) else {
             return;
         };
+        let path = raw.trim();
+        if path.is_empty() {
+            return;
+        }
         let line = msg.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
         let column = msg.get("column").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let _ = host::open_location(path, line, column);
+        if let Some(project) = ctx.project() {
+            match project.stat(path) {
+                Ok(stat) if matches!(stat.kind, FileKind::Directory) => {
+                    // A folder cannot be displayed in an editor: open the
+                    // explorer at it instead.
+                    if host::select_in_project_view("project", path, Some(true)).is_err() {
+                        self.notify_open_location(path, line, None);
+                    }
+                    return;
+                }
+                Err(Error::NotFound(_)) => {
+                    self.notify_open_location(path, line, None);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Err(error) = host::open_location(path, line, column) {
+            // A path the editor cannot open (outside the project, removed,
+            // denied) falls back to the explorer; if that cannot show it either,
+            // report its location.
+            if host::select_in_project_view("project", path, Some(true)).is_err() {
+                self.notify_open_location(path, line, Some(&error));
+            }
+        }
+    }
+
+    /// Reports a reference that could not be displayed in an editor (missing,
+    /// outside the project, denied, or a folder the explorer could not show):
+    /// sends a toast naming the path and its 1-based line so the user can still
+    /// locate it.
+    fn notify_open_location(&self, path: &str, line: u32, error: Option<&Error>) {
+        let zh = detect_locale() == "zh";
+        let location = if line > 0 { format!("{path}:{}", line + 1) } else { path.to_owned() };
+        let detail = error.map(ToString::to_string).unwrap_or_default();
+        let text = match (zh, detail.is_empty()) {
+            (true, true) => format!("无法在编辑器中显示，位置：{location}"),
+            (true, false) => format!("无法在编辑器中显示，位置：{location}（{detail}）"),
+            (false, true) => format!("Cannot display in editor. Location: {location}"),
+            (false, false) => format!("Cannot display in editor. Location: {location} ({detail})"),
+        };
+        self.send_to_page(&json!({ "op": "toast", "level": "warning", "text": text }));
     }
 
     /// Opens one changed file's before/after in the IDE's diff viewer (read-only;
@@ -7931,11 +8032,14 @@ impl AgentGui {
                 );
             }),
             "files" => {
-                self.op_files(ctx);
+                self.op_files(
+                    ctx,
+                    msg.get("refresh").and_then(Value::as_bool).unwrap_or(false),
+                );
                 Ok(())
             }
             "open" => {
-                self.op_open_location(&msg);
+                self.op_open_location(ctx, &msg);
                 Ok(())
             }
             // A changed file's before/after in the diff viewer, and a roll-back
@@ -15002,6 +15106,60 @@ mod provider_tests {
         let snapshot: Value =
             serde_json::from_str(&mock.view_messages().last().expect("snapshot").1).unwrap();
         assert_eq!(snapshot["agent"], json!("claude"));
+    }
+
+    #[test]
+    fn opening_a_file_reference_lands_in_the_editor_at_its_line_and_column() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_file("src/app.ts", "const a = 1;\n");
+        let mut gui = AgentGui::default();
+        gui.handle_message(
+            &mock.invocation(),
+            r#"{"op":"open","path":"/project/src/app.ts","line":4,"column":2}"#,
+        );
+        assert_eq!(
+            mock.opened_locations(),
+            vec![("/project/src/app.ts".to_owned(), 4, 2)]
+        );
+        assert!(mock.project_view_selections().is_empty());
+    }
+
+    #[test]
+    fn opening_a_directory_reveals_it_in_the_project_explorer_instead() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_dir("src");
+        let mut gui = AgentGui::default();
+        gui.handle_message(&mock.invocation(), r#"{"op":"open","path":"src","line":0,"column":0}"#);
+        assert!(mock.opened_locations().is_empty(), "an editor cannot display a folder");
+        assert_eq!(
+            mock.project_view_selections(),
+            vec![("project".to_owned(), "src".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn opening_a_missing_path_shows_its_location_instead_of_failing_silently() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let mut gui = AgentGui::default();
+        gui.handle_message(
+            &mock.invocation(),
+            r#"{"op":"open","path":"src/gone.ts","line":6,"column":0}"#,
+        );
+        assert!(mock.opened_locations().is_empty());
+        let toast = mock
+            .view_messages()
+            .into_iter()
+            .filter_map(|(_, text)| serde_json::from_str::<Value>(&text).ok())
+            .find(|value| value["op"] == json!("toast"))
+            .expect("a toast reports the location");
+        let text = toast["text"].as_str().unwrap();
+        assert!(text.contains("src/gone.ts:7"), "1-based line in the toast: {text}");
     }
 
 }

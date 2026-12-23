@@ -26,6 +26,16 @@ import {
   formatToolBody,
 } from "../web/render/tools.js";
 import { buildTranscript, groupStartsOpen, turnProcessState } from "../web/render/transcript.js";
+import {
+  clearKnownPaths,
+  findPathRefs,
+  parsePathText,
+  pathExists,
+  pathIndexReady,
+  resolveProjectPath,
+  setKnownPaths,
+  setProjectRoot,
+} from "../web/paths.js";
 
 function translator(lang = "en") {
   const table = MESSAGES[lang];
@@ -585,4 +595,96 @@ test("turn duration measures the whole turn, not just the wait for first text", 
     thinkingMs: 0,
   });
   assert.equal(turnProcessState(unmeasured, buildTranscript(unmeasured), policy, en, (s) => `${s}s`).label, "Worked");
+});
+
+test("path references cover relative, absolute, code-span and line forms", () => {
+  const refs = findPathRefs("See src/app.ts:42:5, ./lib/a_b.py#L10-L20 and D:\\repo\\src\\a.ts:7.");
+  assert.deepEqual(refs.map((ref) => [ref.path, ref.line, ref.column]), [
+    ["src/app.ts", 42, 5],
+    ["./lib/a_b.py", 10, 0],
+    ["D:\\repo\\src\\a.ts", 7, 0],
+  ]);
+  // Chinese prose directly around a path still isolates the ASCII path.
+  assert.deepEqual(findPathRefs("修改src/a.ts文件，位置./lib/a.py").map((ref) => ref.path), [
+    "src/a.ts",
+    "./lib/a.py",
+  ]);
+  // Bracketed/parenthesised path segments and compiler line suffixes bind the
+  // whole path, not a tail fragment such as `/page.tsx`.
+  assert.deepEqual(
+    findPathRefs("app/[locale]/page.tsx:12:3 and src/components/(auth)/login.tsx").map((ref) => [ref.path, ref.line, ref.column]),
+    [
+      ["app/[locale]/page.tsx", 12, 3],
+      ["src/components/(auth)/login.tsx", 0, 0],
+    ],
+  );
+  const compiler = findPathRefs("src/app.ts(12,5): error TS2304")[0];
+  assert.deepEqual([compiler.path, compiler.line, compiler.column], ["src/app.ts", 12, 5]);
+  // A path with spaces binds as a whole when quoted, and a quoted command is
+  // not turned into one bogus path.
+  const quoted = findPathRefs('File "C:\\Program Files\\app\\main.ts", line 10');
+  assert.deepEqual(quoted.map((ref) => [ref.path, ref.line]), [["C:\\Program Files\\app\\main.ts", 10]]);
+  assert.equal(findPathRefs('"cat src/a.ts"').length, 0);
+  // A file:// URL resolves to the file path, not a tail `/project/...`.
+  const fileUrl = findPathRefs("file:///D:/project/src/a.ts:12")[0];
+  assert.deepEqual([fileUrl.path, fileUrl.line], ["D:/project/src/a.ts", 12]);
+  // Whole code spans accept known bare filenames and spaces, but reject code
+  // identifiers and ordinary phrases.
+  assert.equal(parsePathText("package.json")?.path, "package.json");
+  assert.equal(parsePathText("src/my file.ts:7")?.line, 7);
+  assert.equal(parsePathText("console.log"), null);
+  assert.equal(parsePathText("npm test"), null);
+  // URLs and prose slashes are not file references.
+  assert.equal(findPathRefs("https://example.com/src/a.ts and and/or").length, 0);
+  assert.equal(findPathRefs("(src/a.ts) and src/a.ts").map((ref) => ref.path).join(","), "src/a.ts,src/a.ts");
+
+  setProjectRoot("D:\\repo");
+  assert.equal(resolveProjectPath("src/app.ts"), "D:\\repo\\src\\app.ts");
+  assert.equal(resolveProjectPath("C:\\other\\a.ts"), "C:\\other\\a.ts");
+  setProjectRoot("");
+});
+
+test("only existing project paths are clickable", () => {
+  setProjectRoot("D:\\repo");
+  // Before the project file list loads nothing is clickable.
+  clearKnownPaths();
+  assert.equal(pathIndexReady(), false);
+  assert.equal(pathExists("src/app.ts"), false);
+  setKnownPaths(["src/app.ts", "D:\\repo\\src\\lib\\util.ts"]);
+  assert.equal(pathIndexReady(), true);
+  assert.equal(pathExists("src/app.ts"), true);
+  assert.equal(pathExists("./src/lib/util.ts"), true);
+  assert.equal(pathExists("d:\\repo\\src\\app.ts"), true, "Windows paths compare case-insensitively");
+  assert.equal(pathExists("src"), true, "parent directories exist");
+  assert.equal(pathExists("src/lib"), true);
+  assert.equal(pathExists("src/missing.ts"), false);
+  assert.equal(pathExists("/api/users/1"), false, "API routes are not files");
+  assert.equal(pathExists("C:\\outside\\file.ts"), false);
+  // A project switch clears the old index.
+  setProjectRoot("D:\\other");
+  assert.equal(pathIndexReady(), false);
+  assert.equal(pathExists("src/app.ts"), false);
+  // A truncated/failed scan cannot prove absence: plausible paths stay
+  // clickable and the plugin reports truly missing targets on click.
+  clearKnownPaths();
+  setKnownPaths([], { complete: false });
+  assert.equal(pathExists("src/not-in-truncated-list.ts"), true);
+  assert.equal(pathExists("package.json"), true);
+  assert.equal(pathExists("https://example.com/a.ts"), false, "URLs are never file links");
+  assert.equal(pathExists(""), false);
+  // Index changes report what appeared/disappeared so only affected messages repaint.
+  setProjectRoot("D:\\repo");
+  clearKnownPaths();
+  setKnownPaths(["src/app.ts"], { complete: true });
+  const unchanged = setKnownPaths(["src/app.ts"], { complete: true });
+  assert.deepEqual([unchanged.added.length, unchanged.removed.length], [0, 0]);
+  const changed = setKnownPaths(["src/app.ts", "src/new.ts"], { complete: true });
+  assert.ok(changed.added.some((key) => key.endsWith("/src/new.ts")));
+  assert.equal(changed.removed.length, 0);
+  const removed = setKnownPaths(["src/new.ts"], { complete: true });
+  assert.ok(removed.removed.some((key) => key.endsWith("/src/app.ts")));
+  assert.equal(removed.added.length, 0);
+  // `../` is not a `./` prefix and must survive for normalizePath to resolve.
+  assert.equal(resolveProjectPath("../src/a.ts"), "D:\\repo\\..\\src\\a.ts");
+  setProjectRoot("");
 });

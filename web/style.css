@@ -1383,6 +1383,32 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
 .tool[data-status="error"] .t-detail { color: var(--danger); }
 
 /* Typed tool card bodies (terminal, diff, read, search, web, generic). */
+/* Paths in tool cards (read/search/diff/terminal/generic output) are links
+   too: inherit the row's typography, and hint with the link color on hover. */
+.t-card .file-link,
+.t-card .md-file-link {
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+.t-card .file-link:hover,
+.t-card .md-file-link:hover {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-style: dotted;
+}
+.t-card .read-line.file-link:hover,
+.t-card .search-line.file-link:hover {
+  color: inherit;
+  text-decoration: none;
+  background: var(--bg-hover);
+  border-radius: 3px;
+}
+.search-file.file-link,
+.search-path.file-link { display: block; }
+.t-card .term-cwd.file-link { color: var(--fg-faint); }
+
 .t-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .t-card pre {
   margin: 0;
@@ -1846,19 +1872,10 @@ details[open] > summary > .fold-chev { transform: rotate(90deg); }
   50% { opacity: 0.25; }
 }
 
-/* Streaming arrival (markdown.js): the text each batch added eases in with a
-   single short fade per text node. There is no scheduled per-word delay, so
-   already-laid-out text can never sit at `opacity: 0` waiting its turn and
-   leave a blank stretch at the bottom of the reply. The span is unwrapped once
-   the animation finishes, keeping the settled DOM plain text. */
-.md-fresh { animation: md-fresh-in 120ms ease-out; }
-@keyframes md-fresh-in {
-  from { opacity: 0; }
-}
-
+/* Streaming text lands immediately with no per-batch opacity fade; a fade
+   from zero made each polling interval's chunk blink in separately. */
 @media (prefers-reduced-motion: reduce) {
   .caret { animation: none; opacity: 0.85; }
-  .md-fresh { animation: none; }
 }
 
 .msg-foot {

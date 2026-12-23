@@ -44,7 +44,15 @@
  *   {op:"focus"}                                     focus the composer
  *   {op:"new-chat"}                                  start a fresh chat in the tab on screen
  */
-import { escapeHtml, MarkdownView, renderMarkdownInto, setProjectRoot } from "./markdown.js";
+import {
+  escapeHtml,
+  createPathLink,
+  fillPathLinks,
+  MarkdownView,
+  renderMarkdownInto,
+  setProjectRoot,
+} from "./markdown.js";
+import { clearKnownPaths, pathExists, setKnownPaths } from "./paths.js";
 import { applyTranslations, getLocale, setLocale, t } from "./i18n.js";
 import { agentIcon } from "./icons.js";
 import { codeDialog, confirmDialog, promptDialog, textDialog } from "./dialog.js";
@@ -199,6 +207,15 @@ const state = {
   model: "",
   thinking: "medium",
   files: null,
+  /** Project whose file list was requested, so a snapshot does not ask again. */
+  filesProject: "",
+  /** Signature of the last loaded file list: unchanged refreshes skip a DOM repaint. */
+  filesSignature: null,
+  /** Whether the last file list is the whole project (not truncated/failed). */
+  filesComplete: null,
+  filesPending: false,
+  /** Pending debounced refresh of the file list after a turn may have changed it. */
+  filesRefreshTimer: 0,
   mention: { open: false, query: "", items: [], index: 0 },
   /** The last composer-action `seq` applied, so a replayed IDE command (the
    * plugin re-sends it on `ready` until acknowledged) is not inserted twice. */
@@ -1042,10 +1059,10 @@ function renderMessages(force = false, pane = shownPane) {
  * paragraph can never re-render (so no flicker, no lost selection, no re-run
  * code highlighter).
  *
- * New words fade in by scheduled `transition-delay` (see markdown.js). The text
- * is complete in the DOM on the first frame — height, copy, selection and search
- * are always right — and only opacity animates, which is ZCode's rule and the
- * reason its reveal never disturbs the scroll position. */
+ * New text lands immediately (no per-batch fade) so streaming reasoning and
+ * replies never blink a piece at a time. The text is complete in the DOM on
+ * the first frame — height, copy, selection and search are always right, and
+ * only the tail block is rebuilt per batch. */
 function paintReply(entry, message, text, complete) {
   const bubble = entry.block;
   const shownText = text || "";
@@ -1092,9 +1109,8 @@ function appendSegment(message, kind, text) {
     last.text = (last.text || "") + text;
     return;
   }
-  // A newly opened stretch is streamed from nothing: mark it so its reveal
-  // starts at zero even though the page may already hold other text.
-  message.segments.push({ kind, text, group: null, fresh: true });
+  // A newly opened stretch is streamed from nothing.
+  message.segments.push({ kind, text, group: null });
 }
 
 /** Records a tool call's stretch in the ordered segments, the same rule as the
@@ -2571,13 +2587,15 @@ function buildTerminalCard(view, entry) {
   const card = renderEl("div", "t-card t-card-terminal");
   const head = renderEl("div", "term-head");
   head.append(renderEl("span", "term-prompt", "$"), renderEl("span", "term-cmd", view.card.command));
-  if (view.card.cwd) head.appendChild(renderEl("span", "term-cwd", view.card.cwd));
+  if (view.card.cwd) {
+    head.appendChild(createPathLink("term-cwd", view.card.cwd, 0, 0, view.card.cwd));
+  }
   const out = renderEl("pre", "term-out");
   const foot = renderEl("div", "card-foot");
   const badge = renderEl("span", "card-badge");
   foot.appendChild(badge);
   card.append(head, out, foot);
-  entry.cardRefs = { termOut: out, termBadge: badge };
+  entry.cardRefs = { termOut: out, termBadge: badge, termText: null };
   return card;
 }
 
@@ -2586,7 +2604,7 @@ function buildDiffCard(view) {
   const rows = [];
   for (const file of view.card.files) {
     const head = renderEl("div", "diff-file");
-    head.append(renderEl("span", "diff-path", file.path));
+    head.append(createPathLink("diff-path", file.path, 0, 0, file.path));
     const stat = renderEl("span", "diff-file-stat");
     stat.append(renderEl("span", "diff-add", `+${file.additions}`), document.createTextNode(" "));
     stat.append(renderEl("span", "diff-del", `-${file.deletions}`));
@@ -2616,13 +2634,17 @@ function buildDiffCard(view) {
 function buildReadCard(view) {
   const card = renderEl("div", "t-card t-card-read");
   const head = renderEl("div", "read-file");
-  head.append(renderEl("span", "read-path", view.card.path));
+  const firstLine = view.card.lines[0]?.number || 0;
+  head.append(createPathLink("read-path", view.card.path, firstLine, 0, view.card.path));
   card.appendChild(head);
-  const rows = view.card.lines.map((line) => {
-    const row = renderEl("div", "read-line");
-    row.append(renderEl("span", "read-num", String(line.number)), renderEl("span", "read-text", line.text));
-    return row;
-  });
+  const rows = view.card.lines.map((line) => createPathLink(
+    "read-line",
+    view.card.path,
+    line.number,
+    0,
+    renderEl("span", "read-num", String(line.number)),
+    renderEl("span", "read-text", line.text),
+  ));
   const extra = Math.max(0, rows.length - READ_MAX_LINES);
   appendLimitedRows(card, rows, READ_MAX_LINES, t("tool.read.expandRest", { count: extra }));
   if (view.card.totalKnown === true && view.card.totalLines > view.card.lines.length) {
@@ -2647,19 +2669,23 @@ function buildSearchCard(view) {
       files: view.card.files.length,
     })));
     for (const file of view.card.files) {
-      rows.push(renderEl("div", "search-file", file.path));
+      rows.push(createPathLink("search-file", file.path, 0, 0, file.path));
       for (const match of file.matches) {
-        const row = renderEl("div", "search-line");
-        row.append(
+        rows.push(createPathLink(
+          "search-line",
+          file.path,
+          match.lineNumber,
+          0,
           renderEl("span", "search-num", String(match.lineNumber)),
           renderEl("span", "search-text", match.line),
-        );
-        rows.push(row);
+        ));
       }
     }
   } else {
     card.appendChild(renderEl("div", "card-note", t("tool.search.paths", { shown: view.card.paths.length })));
-    for (const path of view.card.paths) rows.push(renderEl("div", "search-path", path));
+    for (const path of view.card.paths) {
+      rows.push(createPathLink("search-path", path, 0, 0, path));
+    }
   }
   const extra = Math.max(0, rows.length - SEARCH_MAX_LINES);
   appendLimitedRows(card, rows, SEARCH_MAX_LINES, t("tool.search.expandRest", { count: extra }));
@@ -2716,7 +2742,7 @@ function buildGenericCard(view, entry) {
     if (text === null || text === undefined) return;
     const sec = renderEl("div", `t-section t-section-${key}`);
     sec.appendChild(renderEl("div", "t-label", label));
-    const pre = renderEl("pre", `t-pre io-${key}-text`, text);
+    const pre = renderEl("pre", `t-pre io-${key}-text`);
     sec.appendChild(pre);
     card.appendChild(sec);
     refs[key] = pre;
@@ -2793,7 +2819,10 @@ function updateToolCard(entry, view) {
     if (refs.termOut) {
       const output = view.card.output || "";
       const text = output === "" ? t("tool.terminal.noOutput") : output;
-      if (refs.termOut.textContent !== text) refs.termOut.textContent = text;
+      if (refs.termText !== text) {
+        refs.termText = text;
+        fillPathLinks(refs.termOut, text);
+      }
     }
     if (refs.termBadge) {
       let label;
@@ -2814,12 +2843,19 @@ function updateToolCard(entry, view) {
       refs.termBadge.dataset.state = stateName;
     }
   } else if (view.card.kind === "generic") {
-    if (refs.input && refs.input.textContent !== (view.card.inputText || "")) {
-      refs.input.textContent = view.card.inputText || "";
+    if (refs.input) {
+      const text = view.card.inputText || "";
+      if (refs.inputText !== text) {
+        refs.inputText = text;
+        fillPathLinks(refs.input, text);
+      }
     }
     if (refs.output) {
       const text = view.card.outputText || "";
-      if (refs.output.textContent !== text) refs.output.textContent = text;
+      if (refs.outputText !== text) {
+        refs.outputText = text;
+        fillPathLinks(refs.output, text);
+      }
       if (view.state === "error") refs.output.dataset.error = "1";
       else delete refs.output.dataset.error;
     }
@@ -2888,7 +2924,9 @@ function updateToolNode(rawTool, entry, settled = false) {
   }
   if (entry.name.textContent !== view.title) entry.name.textContent = view.title;
   if (entry.detail.textContent !== view.summary) entry.detail.textContent = view.summary;
-  const filePath = view.filePath && view.state !== "error" ? view.filePath : "";
+  const filePath = view.filePath && view.state !== "error" && pathExists(view.filePath)
+    ? view.filePath
+    : "";
   if ((entry.detail.dataset.filePath || "") !== filePath) {
     if (filePath) {
       entry.detail.dataset.filePath = filePath;
@@ -3085,6 +3123,13 @@ function resetForNewProject() {
   state.activeChatId = null;
   state.tabsRestored = false;
   state.files = null;
+  state.filesProject = "";
+  state.filesSignature = null;
+  state.filesComplete = null;
+  state.filesPending = false;
+  if (state.filesRefreshTimer) clearTimeout(state.filesRefreshTimer);
+  state.filesRefreshTimer = 0;
+  clearKnownPaths();
   state.historySelecting = false;
   state.historySelected = new Set();
   state.historyDirty = true;
@@ -3150,6 +3195,13 @@ function applySnapshot(message) {
   const light = message.light === true;
   state.project = message.project || "";
   setProjectRoot(state.project);
+  if (state.project && state.filesProject !== state.project) {
+    state.filesProject = state.project;
+    state.files = null;
+    state.filesSignature = null;
+    state.filesComplete = null;
+    requestProjectFiles(false);
+  }
   state.chats = message.chats || [];
   state.agent = message.agent || "";
   state.permission = message.permission || "workspace-write";
@@ -7008,8 +7060,7 @@ function handleStream(message) {
     };
     pane.messages.push(target);
   }
-  // A stretch opened by this batch and not yet on screen is typed from nothing:
-  // `appendSegment` marks it fresh, and `updateReply` starts its reveal at zero.
+  // A stretch opened by this batch and not yet on screen is typed from nothing.
   // A restored chat's stretches carry no flag and are painted whole.
   // A retried model attempt took text back, so this batch carries the reply as
   // it stands instead of more to append. The backend built `rewrote` from the
@@ -9751,6 +9802,110 @@ function relativePath(path) {
   return path;
 }
 
+/** Loads the project file list used both by @-mentions and by path-link
+ * verification. `refresh` re-scans the project after a turn may have created
+ * or deleted files. */
+function requestProjectFiles(refresh = false) {
+  if (!state.project) return;
+  if (!refresh && state.filesPending) return;
+  state.filesPending = true;
+  post({ op: "files", refresh: refresh === true });
+}
+
+/** Coalesces refresh requests after a burst of finished turns/reverts into one
+ * project scan instead of one scan per event. */
+function scheduleProjectFilesRefresh(delay = 350) {
+  if (!state.project) return;
+  if (state.filesRefreshTimer) clearTimeout(state.filesRefreshTimer);
+  state.filesRefreshTimer = setTimeout(() => {
+    state.filesRefreshTimer = 0;
+    requestProjectFiles(true);
+  }, delay);
+}
+
+/** Whether a finished turn could have created or deleted files. A text-only
+ * answer touched nothing on disk, so the file list need not be rescanned. */
+function turnMayChangeFiles(message) {
+  if (!message.messageId) return true;
+  for (const pane of panes) {
+    const target = pane.messages.find((m) => m.id === message.messageId);
+    if (!target) continue;
+    return (target.changes || []).length > 0 || (target.tools || []).length > 0;
+  }
+  return true;
+}
+
+/** Lower-case basenames of changed paths: a rendered reference can only change
+ * clickability if its text mentions one of the path's own segments. */
+function changedPathNeedles(added, removed) {
+  const needles = new Set();
+  for (const key of [...(added || []), ...(removed || [])]) {
+    const base = String(key || "").split("/").filter(Boolean).pop() || "";
+    if (base) needles.add(base.toLowerCase());
+  }
+  return [...needles];
+}
+
+function messageMentionsAnyPath(message, needles) {
+  const parts = [message.text, message.thinking, message.error];
+  for (const seg of message.segments || []) parts.push(seg.text);
+  for (const tool of message.tools || []) parts.push(tool.name, tool.input, tool.output);
+  for (const change of message.changes || []) parts.push(change.path);
+  for (const attachment of message.attachments || []) parts.push(attachment.path, attachment.name);
+  const haystack = parts.filter(Boolean).join("\n").toLowerCase();
+  return needles.some((needle) => mentionsPathNeedle(haystack, needle));
+}
+
+/** Whether `needle` appears as a path segment rather than inside a longer word
+ * (`repo` must not match `repository`). False positives only repaint an
+ * unchanged message; false negatives would leave a stale link. */
+function mentionsPathNeedle(haystack, needle) {
+  const join = /[A-Za-z0-9_-]/;
+  let from = 0;
+  while (true) {
+    const at = haystack.indexOf(needle, from);
+    if (at < 0) return false;
+    const before = haystack[at - 1] || "";
+    const after = haystack[at + needle.length] || "";
+    if (!join.test(before) && !join.test(after)) return true;
+    from = at + 1;
+  }
+}
+
+/** Rebuilds only the message nodes whose rendered references may have changed
+ * with the file list, so untouched messages keep their folds, selections and
+ * any in-progress edit. */
+function rebuildPathDependentRendering(added, removed) {
+  const needles = changedPathNeedles(added, removed);
+  if (!needles.length) return;
+  for (const pane of panes) {
+    let removedAny = false;
+    for (const message of pane.messages) {
+      const node = pane.nodes.get(message.id);
+      if (!node || node.editing) continue;
+      if (!messageMentionsAnyPath(message, needles)) continue;
+      node.wrap.remove();
+      pane.nodes.delete(message.id);
+      removedAny = true;
+    }
+    if (removedAny) renderMessages(false, pane);
+  }
+}
+
+/** Degraded mode (file list truncated or failed) flips every plausible path
+ * between plain text and a link at once, so the transcript is rebuilt whole;
+ * in-progress edits are kept alive. */
+function rebuildAllPathRendering() {
+  for (const pane of panes) {
+    for (const [id, node] of [...pane.nodes]) {
+      if (node.editing) continue;
+      node.wrap.remove();
+      pane.nodes.delete(id);
+    }
+    renderMessages(true, pane);
+  }
+}
+
 // ---------------------------------------------------------------- @mentions
 
 function updateMention() {
@@ -9765,7 +9920,7 @@ function updateMention() {
   const query = match[2].toLowerCase();
   if (!state.files) {
     state.files = [];
-    post({ op: "files" });
+    requestProjectFiles(false);
   }
   const all = state.files || [];
   const matches = [];
@@ -10583,11 +10738,13 @@ function installTranscriptClicks(pane) {
     const link = event.target.closest(".md-file-link, .file-link");
     if (link) {
       event.preventDefault();
+      const path = link.dataset.path || "";
+      if (!path) return;
       post({
         op: "open",
-        path: link.dataset.path,
+        path,
         line: Math.max(0, Number(link.dataset.line || 0) - 1),
-        column: 0,
+        column: Math.max(0, Number(link.dataset.column || 0) - 1),
       });
       return;
     }
@@ -10734,6 +10891,7 @@ if (window.openidea) {
         break;
       case "done":
         handleDone(message);
+        if (turnMayChangeFiles(message)) scheduleProjectFilesRefresh();
         break;
       case "permission-request": {
         const pane = paneForChat(message.chatId) || shownPane;
@@ -10903,10 +11061,30 @@ if (window.openidea) {
           }
         }
         break;
-      case "files":
-        state.files = message.files || [];
+      case "files": {
+        if (!state.project || (message.project && message.project !== state.project)) break;
+        const files = Array.isArray(message.files) ? message.files : [];
+        const complete = message.complete !== false;
+        state.filesPending = false;
+        state.files = files;
+        const signature = `${complete ? "1" : "0"}\n${files.join("\n")}`;
+        if (state.filesSignature !== signature) {
+          state.filesSignature = signature;
+          const previousComplete = state.filesComplete;
+          state.filesComplete = complete;
+          if (!complete || previousComplete === false) {
+            setKnownPaths(files, { complete });
+            // In degraded mode linkability is not index membership, so a
+            // truncated/failed scan changes every plausible path at once.
+            if (complete || previousComplete !== false) rebuildAllPathRendering();
+          } else {
+            const { added, removed } = setKnownPaths(files, { complete: true });
+            rebuildPathDependentRendering(added, removed);
+          }
+        }
         if (state.mention.open) renderMention();
         break;
+      }
       case "reverted": {
         // A file rolled back: mark its row reverted (buttons gone, badge dimmed)
         // and repaint the composer's bar when this tab's latest turn changed it.
@@ -10916,6 +11094,7 @@ if (window.openidea) {
           target.changesReverted = [...new Set([...(target.changesReverted || []), message.path])];
         }
         refreshStatusPanel();
+        scheduleProjectFilesRefresh();
         toast("info", t("changes.revertedToast", { path: message.path }));
         break;
       }

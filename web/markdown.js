@@ -17,32 +17,25 @@
  * rebuilt per batch. A 40 KB reply therefore costs the same per update as a
  * 4 KB one, and a settled block can never flicker.
  *
- * Newly arrived streaming text eases in with one short opacity fade per text
- * node (`.md-fresh`). There is deliberately no per-word/per-character delay
- * queue: the old scheduled reveal could hold hundreds of newly laid-out words
- * at `opacity: 0` for up to ~1.8 s, which left a large blank stretch below the
- * visible reply while the scroll box already followed the full height, and gave
- * CJK output a span and a timer per character. The text is in the DOM on the
- * first frame — so height, copy, selection, search and screen readers always
- * see the whole reply — and the fade is short enough that it never masks a
- * batch for more than a few frames.
+ * Newly arrived text appears immediately — there is no per-batch opacity
+ * animation. A fade from `opacity: 0` on each poll's chunk made streaming
+ * replies and reasoning visibly blink a piece at a time.
  */
+
+import {
+  findPathRefs,
+  isPathBoundary,
+  matchPathRefAt,
+  parsePathText,
+  pathExists,
+  resolveProjectPath,
+  setProjectRoot,
+} from "./paths.js";
+
+export { setProjectRoot };
 
 export const escapeHtml = (text) =>
   String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-
-/* ---------------------------------------------------------------- project */
-
-/** Absolute path for a `path:line` reference, from the snapshot's root. */
-let projectRoot = "";
-export function setProjectRoot(root) {
-  projectRoot = root || "";
-}
-
-function absolutePath(rel) {
-  if (!projectRoot) return String(rel);
-  return `${projectRoot.replace(/[\\/]$/, "")}/${String(rel).replace(/\\/g, "/")}`;
-}
 
 /* ------------------------------------------------------------------ nodes */
 
@@ -71,10 +64,6 @@ const SAFE_HREF = /^(?:https?:\/\/|mailto:)/i;
 const AUTOLINK = /^<((?:https?:\/\/|mailto:)[^>\s]+)>/i;
 const BARE_URL = /^https?:\/\/[^\s<>"'`]+/i;
 const ESCAPABLE = /[\\`*_{}[\]()#+\-.!~|>]/;
-// A `./src/a.ts` / `src/a/b.ts:42` / `a.ts#L10-L20` workspace reference. It has
-// to start a token so it never eats the middle of an identifier or a URL.
-const FILE_REF =
-  /^((?:\.{1,2}\/)?(?:[\w.@-]+\/)+[\w.@-]+\.[A-Za-z0-9]{1,8})(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L?(\d+))?)?/;
 
 /** A link target the panel may open, or null. Agent output is untrusted, so
  * `javascript:` and friends stay inert text. */
@@ -89,13 +78,68 @@ function externalLink(labelNodes, href) {
   return a;
 }
 
-function fileLink(label, rel, line) {
-  const target = absolutePath(rel);
-  return el(
-    "a",
-    { class: "md-file-link", href: "#", dataset: { path: target, line: line ? String(line) : "0" } },
-    label,
-  );
+/** Builds one clickable file reference. `path` may be project-relative or
+ * absolute; the delegated click handler posts `{op:"open"}` and the plugin
+ * falls back to revealing it in the project explorer when the editor cannot
+ * display it. */
+export function createPathLink(className, path, line, column, ...children) {
+  const target = resolveProjectPath(path);
+  const lineNumber = Number(line) || 0;
+  const columnNumber = Number(column) || 0;
+  // Only a path that exists in the project gets link styling and a click
+  // target; anything else (an API route, a stripped URL path, a deleted file)
+  // stays plain text.
+  if (!pathExists(path)) {
+    const span = el("span", { class: className || "" });
+    for (const child of children.flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      span.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return span;
+  }
+  const classes = [className, "md-file-link", "file-link"].filter(Boolean).join(" ");
+  const a = el("a", {
+    class: classes,
+    href: "#",
+    dataset: {
+      path: target,
+      line: String(lineNumber),
+      column: String(columnNumber),
+    },
+    title: lineNumber > 0 ? `${target}:${lineNumber}` : target,
+  });
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    a.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+  }
+  return a;
+}
+
+function fileLink(label, rel, line, column, options = {}) {
+  if (options.code) {
+    return createPathLink("md-file-code", rel, line, column, el("code", { class: "md-code", text: label }));
+  }
+  return createPathLink("", rel, line, column, label);
+}
+
+/** Paints plain text with clickable path references (terminal and tool output).
+ * The text content itself is preserved verbatim; only references become links. */
+export function fillPathLinks(container, text, options = {}) {
+  const source = String(text ?? "");
+  const refs = findPathRefs(source, options).filter((ref) => pathExists(ref.path));
+  container.replaceChildren();
+  if (refs.length === 0) {
+    container.textContent = source;
+    return container;
+  }
+  let last = 0;
+  for (const ref of refs) {
+    if (ref.index > last) container.appendChild(document.createTextNode(source.slice(last, ref.index)));
+    container.appendChild(createPathLink("", ref.path, ref.line, ref.column, ref.label));
+    last = ref.end;
+  }
+  if (last < source.length) container.appendChild(document.createTextNode(source.slice(last)));
+  return container;
 }
 
 /**
@@ -122,7 +166,7 @@ function labelNodes(text, ctx) {
   const cells = scanInline(String(text), ctx).map((cell) =>
     cell.type === "link" ? { type: "text", value: cell.label } :
     cell.type === "image" ? { type: "text", value: cell.value } :
-    cell.type === "file" ? { type: "text", value: cell.value } :
+    cell.type === "file" ? { type: "text", value: cell.label || cell.value } :
     cell,
   );
   return emphasisCells(cells, ctx);
@@ -142,14 +186,6 @@ function scanInline(text, ctx) {
   const n = text.length;
   while (i < n) {
     const ch = text[i];
-
-    // A backslash escape makes the next character literal. Because it lands in
-    // a text cell, it is never read as a delimiter again.
-    if (ch === "\\" && i + 1 < n && ESCAPABLE.test(text[i + 1])) {
-      plain += text[i + 1];
-      i += 2;
-      continue;
-    }
 
     // A newline inside a paragraph is a soft space; two trailing spaces or a
     // trailing backslash is a deliberate hard break. With `breaks` (user
@@ -177,7 +213,15 @@ function scanInline(text, ctx) {
         let code = text.slice(i + run, close).replace(/\n/g, " ");
         if (code.startsWith(" ") && code.endsWith(" ") && code.trim()) code = code.slice(1, -1);
         flush();
-        cells.push({ type: "code", value: code });
+        // A code span holding nothing but a path is a reference too:
+        // `` `src/app.ts:42` `` or `` `package.json` ``. Other code spans
+        // (`npm test`) stay opaque code.
+        const ref = parsePathText(code, { singleSegment: true });
+        if (ref && pathExists(ref.path)) {
+          cells.push({ type: "file", value: ref.path, line: ref.line, column: ref.column, code: true, label: code });
+        } else {
+          cells.push({ type: "code", value: code });
+        }
         i = close + run;
         continue;
       }
@@ -232,16 +276,27 @@ function scanInline(text, ctx) {
       }
     }
 
-    // A workspace file reference, checked before emphasis so `src/a_b.ts`
-    // keeps its underscores.
-    if (i === 0 || /[\s(`"'\[]/.test(text[i - 1])) {
-      const ref = FILE_REF.exec(text.slice(i, i + 256));
-      if (ref) {
+    // A workspace path reference starts a token: `src/a.ts:42`, `./a.ts`,
+    // `/repo/a.ts`, `C:\repo\a.ts`, `app/[id]/page.tsx`, `file.ts#L10`.
+    // Checked after code spans, links and URLs (so `[src/a.ts](https://…)`
+    // stays one external link) but before backslash escaping (so Windows paths
+    // keep their separators) and emphasis (so `src/a_b.ts` keeps its
+    // underscores).
+    if (isPathBoundary(text, i)) {
+      const ref = matchPathRefAt(text, i, { singleSegment: false });
+      if (ref && pathExists(ref.path)) {
         flush();
-        cells.push({ type: "file", value: ref[1], line: ref[2] || ref[4] });
-        i += ref[0].length;
+        cells.push({ type: "file", value: ref.path, label: ref.label, line: ref.line, column: ref.column });
+        i = ref.end;
         continue;
       }
+    }
+
+    // A backslash escape makes the next character literal.
+    if (ch === "\\" && i + 1 < n && ESCAPABLE.test(text[i + 1])) {
+      plain += text[i + 1];
+      i += 2;
+      continue;
     }
 
     plain += ch;
@@ -319,7 +374,7 @@ function cellToNode(cell, ctx) {
     case "image":
       return el("span", { class: "md-image" }, cell.value);
     case "file":
-      return fileLink(cell.value, cell.value, cell.line);
+      return fileLink(cell.label || cell.value, cell.value, cell.line, cell.column, { code: cell.code === true });
     case "link":
       return externalLink(labelNodes(cell.label, ctx), cell.href);
     default:
@@ -993,10 +1048,6 @@ function highlightInto(code, source, lang) {
 
 /* --------------------------------------------------------------- the view */
 
-/** Only a pure append of a modest batch is a live delta; a restore, a retried
- * attempt or a jump to another message must not fade the old text in again. */
-const REVEAL_MAX_DELTA = 4000;
-
 /**
  * One reply's Markdown, patched in place.
  *
@@ -1009,6 +1060,10 @@ const REVEAL_MAX_DELTA = 4000;
  * open fold never re-parses while later text streams), and only the tail is
  * rebuilt. When the turn ends, `streaming: false` rebuilds nothing that did not
  * change — the final Markdown is already on screen.
+ *
+ * Newly arrived text is inserted immediately with no opacity fade. A per-batch
+ * fade from `opacity: 0` made each polling interval's chunk blink in
+ * separately, which read as the reply and reasoning flashing a piece at a time.
  */
 /** Cheap content signature for block reuse. Stored instead of the block's
  * source text: keeping every block's source in the view doubled a reply's
@@ -1027,13 +1082,11 @@ function blockSignature(block) {
 export class MarkdownView {
   constructor() {
     this.el = el("div", { class: "md" });
-    /** @type {Array<{sig: string, node: Node, plain: number, kind: string, lang: string}>} */
+    /** @type {Array<{sig: string, node: Node, kind: string, lang: string}>} */
     this.blocks = [];
     this.source = "";
     this.streaming = false;
     this.hasRefDefs = false;
-    /** Readable length of the previous tail, so this batch marks only what is new. */
-    this.tailPlain = 0;
     /** Character offset where the previous tail block starts in `source`. */
     this.tailStart = 0;
     this.caret = null;
@@ -1057,18 +1110,15 @@ export class MarkdownView {
       this.source = source;
       this.streaming = streaming;
       this.hasRefDefs = false;
-      this.tailPlain = 0;
       this.tailStart = 0;
       this.caret = null;
       return;
     }
 
-    // A pure append of a modest batch is live typing; anything else (a restore,
-    // a rewrite, a jump) replaces the reply and must not animate.
     const previousSource = this.source;
     const delta = source.length - previousSource.length;
     const hasRefDefs = source.includes("]:");
-    const incremental = streaming && delta > 0 && delta <= REVEAL_MAX_DELTA
+    const incremental = streaming && delta > 0
       && !hasRefDefs && !this.hasRefDefs
       && this.blocks.length > 0
       && this.tailStart >= 0 && this.tailStart < source.length
@@ -1095,11 +1145,7 @@ export class MarkdownView {
 
     const blockCount = keepPrefix + parsedBlocks.length;
     const lastIndex = blockCount - 1;
-    // A new paragraph/block at the tail has no previous fade offset of its
-    // own; only a continuing tail starts after the characters already shown.
-    const sameTail = this.blocks.length === blockCount;
     const next = [];
-    const freshNodes = [];
     let cursor = this.el.firstChild;
     let nextTailStart = this.tailStart;
     if (parsedBlocks.length > 0) {
@@ -1145,12 +1191,9 @@ export class MarkdownView {
           patchCodeBlock(previous.node, block, info);
           node = previous.node;
           reuse = true;
-          const codeBase = previous.codeBase ?? (previous.plain - previousCode.length);
           entry = {
             sig,
             node,
-            plain: codeBase + nextCode.length,
-            codeBase,
             kind: "code",
             lang: block.lang || "",
           };
@@ -1159,22 +1202,9 @@ export class MarkdownView {
 
       if (!reuse) {
         node = renderBlock(block, { defs });
-        const from = streaming && isTail && incremental ? (sameTail ? this.tailPlain : 0) : Infinity;
-        const marked = markFreshText(node, from);
-        for (const span of marked.created) freshNodes.push(span);
-        // Only the tail's readable length is needed (for the next batch's fade
-        // offset); measuring every settled block serialized its whole DOM.
-        const plain = isTail
-          ? (marked.walked ? marked.plain : node.textContent.length)
-          : 0;
-        const codeBase = block.kind === "code"
-          ? (isTail ? plain - (block.code || "").length : node.textContent.length - (block.code || "").length)
-          : 0;
         entry = {
           sig,
           node,
-          plain,
-          codeBase,
           kind: block.kind,
           lang: block.kind === "code" ? (block.lang || "") : "",
         };
@@ -1197,15 +1227,7 @@ export class MarkdownView {
     this.source = source;
     this.streaming = streaming;
     this.hasRefDefs = hasRefDefs;
-    this.tailPlain = next.length ? next[next.length - 1].plain : 0;
     this.tailStart = next.length ? nextTailStart : 0;
-
-    // The fade spans are visual scaffolding: once a batch's short fade has
-    // played they unwrap to plain text, so a settled reply holds no extra
-    // elements (clean copy, clean find-in-page). A span still fading stays
-    // until its own timer fires or the turn settles.
-    if (!streaming) unwrapFreshSpans(this.el);
-    else scheduleFreshCleanup(freshNodes);
 
     this.setCaret(caretVisible);
   }
@@ -1278,75 +1300,6 @@ function sameReply(previous, next) {
   if (index === limit) return true;
   const tail = previous.slice(index);
   return tail.length <= 8 && !/[\p{L}\p{N}]/u.test(tail);
-}
-
-/**
- * Wraps the fresh suffix of each text node at or after readable offset `from`
- * in one `.md-fresh` span, so only the text this batch added eases in. Text
- * before `from` stays plain (already visible), and one span per text node
- * replaces the old per-word/per-character spans: CJK streaming no longer
- * creates a DOM element and a delayed transition per character.
- *
- * Block code (`pre`) and tables are skipped: they grow as whole structural
- * cells/blocks and should appear at once rather than flash inside.
- */
-function markFreshText(node, from) {
-  if (from === Infinity) return { created: [], plain: 0, walked: false };
-
-  /** @type {Array<{text: Text, value: string, localFrom: number}>} */
-  const targets = [];
-  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-  let offset = 0;
-  while (walker.nextNode()) {
-    const text = walker.currentNode;
-    const value = text.nodeValue || "";
-    const nodeEnd = offset + value.length;
-    // `textContent` order is readable order; offsets include skipped code and
-    // table text so the previous render's `textContent.length` stays
-    // comparable across a rebuild of the same block.
-    if (nodeEnd > from) {
-      const skip = text.parentElement?.closest("pre, .md-table") !== null;
-      const localFrom = Math.max(0, from - offset);
-      if (!skip && localFrom < value.length && /\S/.test(value.slice(localFrom))) {
-        targets.push({ text, value, localFrom });
-      }
-    }
-    offset = nodeEnd;
-  }
-  const plain = offset;
-  if (!targets.length) return { created: [], plain, walked: true };
-
-  const created = [];
-  for (const { text, value, localFrom } of targets) {
-    const fragment = document.createDocumentFragment();
-    if (localFrom > 0) fragment.appendChild(document.createTextNode(value.slice(0, localFrom)));
-    const span = el("span", { class: "md-fresh" });
-    span.textContent = value.slice(localFrom);
-    fragment.appendChild(span);
-    text.parentNode.replaceChild(fragment, text);
-    created.push(span);
-  }
-  return { created, plain, walked: true };
-}
-
-/** Collapses one fade span back to plain text once its short fade has played. */
-function clearFreshNode(node) {
-  if (!node?.parentNode) return;
-  node.replaceWith(document.createTextNode(node.textContent || ""));
-}
-
-/** Removes every fade span in a settled reply, keeping its DOM plain text. */
-function unwrapFreshSpans(root) {
-  for (const node of root.querySelectorAll(".md-fresh")) clearFreshNode(node);
-}
-
-/** Unwraps the spans one batch created after its short fade has played. Each
- * span still carries its own text, so a later batch's spans are never touched. */
-function scheduleFreshCleanup(nodes) {
-  if (!nodes.length) return;
-  setTimeout(() => {
-    for (const node of nodes) clearFreshNode(node);
-  }, 200);
 }
 
 /** Renders a whole reply into `container` in one go. Used for user messages,
