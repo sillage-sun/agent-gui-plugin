@@ -1,3 +1,16 @@
+## 0.3.2 (OpenIDEA API 1.21)
+
+**Improvements**
+
+- File references in replies, tool cards and terminal output are clickable and open at the referenced line and column; directories are revealed in the project explorer and missing paths show a location toast.
+- Recognized path forms include inline code paths, quoted paths with spaces, `file://` URLs, Windows paths, `line:column` suffixes and compiler diagnostics.
+- The project file list refreshes after turns that may have changed files, repainting only the affected messages.
+
+**Fixes**
+
+- Removed the per-batch streaming fade that made replies and reasoning blink.
+- Fixed stale file links after files are created or deleted, and kept references clickable when the file list is truncated or unavailable.
+
 ## 0.3.1 (OpenIDEA API 1.21)
 
 **Improvements**
